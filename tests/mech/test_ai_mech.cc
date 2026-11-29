@@ -1,0 +1,910 @@
+// 06 机制测（01 事件循环 + 02 环回 + 04 定时 + 06 门面全真跑，ASR/TTS/LLM 三引擎换 mock）：
+// ASR 切句/丢块/取消/失败、LLM 流式/首增量超时/断连/坏流/取消、TTS 出块/取消/失败、
+// 同引擎串行与 64 流 × 1000 拍并发对账、stop 在飞任务 kBroken 结案。
+// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
+#include <catch2/catch_test_macros.hpp>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ai.h"
+#include "ai_internal.h"
+#include "common/fixture.h"
+#include "ipc_internal.h"
+
+using namespace doll::test;
+
+namespace {
+
+std::atomic<int> g_ai_sock{0};
+
+constexpr auto kWait = std::chrono::milliseconds(3000);
+constexpr auto kStressWait = std::chrono::milliseconds(20000);
+constexpr uint32_t kStreamCount = 64;
+constexpr uint32_t kBlocksPerStream = 1000;
+constexpr size_t kStressBlockSamples = 8;   // 8 × 2B = 16B/拍；1000 拍恰为整句上限
+
+VoiceMeta meta_for(uint32_t sequence, bool is_final) {
+    VoiceMeta meta{};
+    meta.sample_rate = 16000;
+    meta.channels = 1;
+    meta.bits_per_sample = 16;
+    meta.sequence = sequence;
+    meta.is_final = is_final ? 1 : 0;
+    return meta;
+}
+
+std::vector<uint8_t> pcm_block(size_t samples, int16_t value) {
+    std::vector<uint8_t> out;
+    out.reserve(samples * 2);
+    for (size_t i = 0; i < samples; ++i) {
+        out.push_back(uint8_t(uint16_t(value) & 0xff));
+        out.push_back(uint8_t(uint16_t(value) >> 8));
+    }
+    return out;
+}
+
+std::span<const std::byte> as_bytes(const std::vector<uint8_t>& pcm) {
+    return std::span<const std::byte>(reinterpret_cast<const std::byte*>(pcm.data()), pcm.size());
+}
+
+struct MockAsr : AsrEngine {
+    std::atomic<int> calls{0};
+    std::atomic<int> concurrent{0};
+    std::atomic<int> max_concurrent{0};
+    std::atomic<int> delay_ms{0};
+    std::atomic<int> err{0};
+    std::string text = "hello";
+
+    std::expected<AsrDecoded, int32_t> decode(std::span<const std::byte>,
+                                                  const AudioFormat&) override {
+        const int running = concurrent.fetch_add(1) + 1;
+        int seen = max_concurrent.load();
+        while (running > seen &&
+               !max_concurrent.compare_exchange_weak(seen, running)) {
+        }
+        if (delay_ms.load() > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms.load()));
+        calls.fetch_add(1);
+        concurrent.fetch_sub(1);
+        if (err.load() != 0) return std::unexpected(err.load());
+        return AsrDecoded{text, 0.9f};
+    }
+};
+
+struct MockTts : TtsEngine {
+    std::atomic<bool> gate{true};
+    std::atomic<int> block_count{3};
+    std::atomic<int> block_bytes{4};
+    std::atomic<int> err{0};
+
+    std::expected<void, int32_t> synthesize(std::string_view, const TtsSpec&,
+                                            const TtsBlockSink& emit) override {
+        while (!gate.load()) std::this_thread::yield();
+        const int count = block_count.load();
+        const int bytes = block_bytes.load();
+        for (int i = 0; i < count; ++i) {
+            TtsBlock block;
+            block.pcm.assign(size_t(bytes), std::byte(uint8_t(i)));
+            block.is_final = (i == count - 1);
+            if (!emit(std::move(block))) return {};
+        }
+        if (err.load() != 0) return std::unexpected(err.load());
+        return {};
+    }
+};
+
+struct MockLlm : LlmTransport {
+    Dispatcher* d = nullptr;
+    PipeId      events = kNoPipe;
+    uint64_t    conn = 0;
+    std::mutex  mu;
+    std::vector<std::string> sent;
+
+    uint64_t open(PipeId pipe) override {
+        events = pipe;
+        conn = 1;
+        return conn;
+    }
+    bool send_text(uint64_t, std::string_view body) override {
+        std::lock_guard lk(mu);
+        sent.emplace_back(body);
+        return true;
+    }
+    void close(uint64_t) override {}
+
+    size_t sent_count() {
+        std::lock_guard lk(mu);
+        return sent.size();
+    }
+    std::string sent_at(size_t index) {
+        std::lock_guard lk(mu);
+        return sent.at(index);
+    }
+    void push(std::string text) {
+        disp::post(*d, Event{ai::kTypeAiLlmText, 0, events, clock_ns(),
+                             ai::LlmText{conn, std::move(text)}, &ai::kTypeAiLlmText});
+    }
+    void down() {
+        disp::post(*d, Event{ai::kTypeAiLlmDown, 0, events, clock_ns(),
+                             ai::LlmDown{conn, 0}, &ai::kTypeAiLlmDown});
+    }
+};
+
+struct AiHarness {
+    LoopFixture f;
+    TimerPtr    t;
+    IpcPtr      ip;
+    EventBox    box;
+    std::shared_ptr<MockAsr> asr = std::make_shared<MockAsr>();
+    std::shared_ptr<MockTts> tts = std::make_shared<MockTts>();
+    MockLlm     llm;
+    ai::AiPtr   ai;
+    std::string path;
+    PeerId      peer = 0;
+    bool        peers_up = false;
+
+    AiHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), box(*f.d) {
+        path = "/tmp/doll-ai-" + std::to_string(::getpid()) + "-" +
+               std::to_string(g_ai_sock.fetch_add(1)) + ".sock";
+        ipc::listen(*ip, path, box.pipe());
+        peer = ipc::connect(*ip, path, box.pipe());
+        peers_up = wait_until([&] { return ipc::peer_ids(*ip).size() == 2; }, kWait);
+        llm.d = f.d.get();
+        AiDeps deps;
+        deps.asr = asr;
+        deps.tts = tts;
+        deps.llm = &llm;
+        deps.data_peer = peer;
+        ai = ai::create(*f.d, *t, *ip, std::move(deps));
+    }
+
+    ~AiHarness() {
+        ai::stop(*ai);
+        tts->gate.store(true);   // 放行可能还在 gate 上的 mock TTS
+        ai.reset();
+        ipc::stop(*ip);
+        ::unlink(path.c_str());
+    }
+
+    std::optional<Event> find(EventType type, size_t skip = 0) const {
+        size_t matched = 0;
+        for (const auto& ev : box.all())
+            if (ev.type == type && matched++ == skip) return ev;
+        return std::nullopt;
+    }
+
+    void feed(uint32_t src, uint32_t sequence, bool is_final,
+              std::span<const uint8_t> pcm = {}) {
+        const std::vector<uint8_t> fallback = pcm_block(8, 1000);
+        const std::span<const uint8_t> data =
+            pcm.empty() ? std::span<const uint8_t>(fallback) : pcm;
+        ai::feed_audio(*ai, src, meta_for(sequence, is_final),
+                       as_bytes(std::vector<uint8_t>(data.begin(), data.end())));
+    }
+};
+
+AsrSpec make_asr_spec(uint32_t src, uint8_t seg_mode) {
+    return AsrSpec{src, AudioFormat{16000, 1, 16, 160}, seg_mode, "zh"};
+}
+
+TtsSpec make_tts_spec(uint32_t route) {
+    return TtsSpec{route, AudioFormat{16000, 1, 16, 4}, "default"};
+}
+
+LlmRequest make_llm_request() {
+    return LlmRequest{R"({"role":"user","content":"hi"})", R"({"temperature":0.2})"};
+}
+
+std::vector<SpeechSeg> segs_of(const EventBox& box, EventType type) {
+    std::vector<SpeechSeg> out;
+    for (const auto& ev : box.all())
+        if (ev.type == type) out.push_back(std::any_cast<SpeechSeg>(ev.payload));
+    return out;
+}
+
+std::vector<AsrResult> asr_results_of(const EventBox& box) {
+    std::vector<AsrResult> out;
+    for (const auto& ev : box.all())
+        if (ev.type == kTypeAsrFinal) out.push_back(std::any_cast<AsrResult>(ev.payload));
+    return out;
+}
+
+std::vector<LlmDelta> deltas_of(const EventBox& box) {
+    std::vector<LlmDelta> out;
+    for (const auto& ev : box.all())
+        if (ev.type == kTypeLlmDelta) out.push_back(std::any_cast<LlmDelta>(ev.payload));
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("06：上游切句两句话各产一次边界与一次 AsrFinal（seg_seq 0/1）", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool got_finals = false;
+        std::vector<SpeechSeg> begins;
+        std::vector<SpeechSeg> ends;
+        std::vector<AsrResult> finals;
+    };
+
+    auto build_upstream_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_feed_two_sentences = [](Fx& fx) {
+        uint32_t seq = 0;
+        for (int sentence = 0; sentence < 2; ++sentence) {
+            for (int block = 0; block < 3; ++block) {
+                const bool last = block == 2;
+                fx.h->feed(7, seq++, last);
+            }
+        }
+        fx.got_finals = wait_until([&] { return fx.h->box.count(kTypeAsrFinal) == 2; }, kWait);
+        fx.begins = segs_of(fx.h->box, kTypeSpeechBegin);
+        fx.ends = segs_of(fx.h->box, kTypeSpeechEnd);
+        fx.finals = asr_results_of(fx.h->box);
+        std::sort(fx.finals.begin(), fx.finals.end(),
+                  [](const AsrResult& a, const AsrResult& b) { return a.seg_seq < b.seg_seq; });
+    };
+    auto expect_two_segments = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.got_finals);
+        REQUIRE(fx.begins.size() == 2);
+        REQUIRE(fx.ends.size() == 2);
+        REQUIRE(fx.finals.size() == 2);
+        REQUIRE(fx.finals[0].seg_seq == 0);
+        REQUIRE(fx.finals[1].seg_seq == 1);
+        REQUIRE(fx.finals[0].text == "hello");
+    };
+
+    auto fx = build_upstream_stream();
+    run_feed_two_sentences(*fx);
+    expect_two_segments(*fx);
+}
+
+TEST_CASE("06：VAD 自切——有声开始、尾静音 300ms 收整句", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool got_final = false;
+        std::vector<SpeechSeg> begins;
+        std::vector<SpeechSeg> ends;
+    };
+
+    constexpr uint32_t kSilenceBlocksAtCut = 30;
+
+    auto build_vad_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegVad), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_voice_then_silence = [](Fx& fx) {
+        uint32_t seq = 0;
+        fx.h->feed(7, seq++, false, pcm_block(160, 2000));
+        for (uint32_t i = 0; i < kSilenceBlocksAtCut; ++i)
+            fx.h->feed(7, seq++, false, pcm_block(160, 0));
+        fx.got_final = wait_until([&] { return fx.h->box.count(kTypeAsrFinal) == 1; }, kWait);
+        fx.begins = segs_of(fx.h->box, kTypeSpeechBegin);
+        fx.ends = segs_of(fx.h->box, kTypeSpeechEnd);
+    };
+    auto expect_one_segment = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.got_final);
+        REQUIRE(fx.begins.size() == 1);
+        REQUIRE(fx.ends.size() == 1);
+        REQUIRE(fx.begins[0].seg_seq == 0);
+        REQUIRE(fx.ends[0].seg_seq == 0);
+    };
+
+    auto fx = build_vad_stream();
+    run_voice_then_silence(*fx);
+    expect_one_segment(*fx);
+}
+
+TEST_CASE("06：入流 sequence 跳号报 kLost，整句作废不产 AsrFinal", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool got_error = false;
+        std::optional<AiErrorInfo> error;
+        size_t finals = 1;
+    };
+
+    auto build_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_feed_with_gap = [](Fx& fx) {
+        fx.h->feed(7, 0, false);
+        fx.h->feed(7, 2, true);   // seq 1 被丢
+        fx.got_error = wait_until([&] { return fx.h->box.count(kTypeAiError) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeAiError))
+            fx.error = std::any_cast<AiErrorInfo>(ev->payload);
+        fx.finals = fx.h->box.count(kTypeAsrFinal);
+    };
+    auto expect_lost_segment_voided = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.got_error);
+        REQUIRE(fx.error.has_value());
+        REQUIRE(fx.error->err == int32_t(AiErr::kLost));
+        REQUIRE(fx.finals == 0);
+    };
+
+    auto fx = build_stream();
+    run_feed_with_gap(*fx);
+    expect_lost_segment_voided(*fx);
+}
+
+TEST_CASE("06：ASR 取消后迟到代跑回流丢弃，不产 AsrFinal 且回 501", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool cancelled = false;
+        bool late_seen = false;
+        size_t finals = 1;
+        uint64_t late = 0;
+    };
+
+    auto build_slow_decode_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->asr->delay_ms.store(50);
+        fx->task = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_feed_then_cancel = [](Fx& fx) {
+        fx.h->feed(7, 0, true);
+        fx.h->box.wait_type(kTypeSpeechEnd, kWait);
+        fx.cancelled = ai::cancel(*fx.h->ai, fx.task);
+        fx.late_seen = wait_until([&] { return ai::late_drops(*fx.h->ai) >= 1; }, kWait);
+        fx.finals = fx.h->box.count(kTypeAsrFinal);
+        fx.late = ai::late_drops(*fx.h->ai);
+    };
+    auto expect_late_result_dropped = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.cancelled);
+        REQUIRE(fx.late_seen);
+        REQUIRE(fx.late >= 1);
+        REQUIRE(fx.finals == 0);
+        REQUIRE(fx.h->box.count(kTypeAiCancelDone) == 1);
+    };
+
+    auto fx = build_slow_decode_stream();
+    run_feed_then_cancel(*fx);
+    expect_late_result_dropped(*fx);
+}
+
+TEST_CASE("06：ASR 引擎失败报 kAiError(kEngine) 并摘流", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool got_error = false;
+        std::optional<AiErrorInfo> error;
+        size_t streams = 1;
+    };
+
+    auto build_failing_engine_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->asr->err.store(int32_t(AiErr::kEngine));
+        fx->task = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_feed_final = [](Fx& fx) {
+        fx.h->feed(7, 0, true);
+        fx.got_error = wait_until([&] { return fx.h->box.count(kTypeAiError) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeAiError))
+            fx.error = std::any_cast<AiErrorInfo>(ev->payload);
+        fx.streams = ai::stream_count(*fx.h->ai);
+    };
+    auto expect_engine_error = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.got_error);
+        REQUIRE(fx.error.has_value());
+        REQUIRE(fx.error->err == int32_t(AiErr::kEngine));
+        REQUIRE(fx.streams == 0);
+    };
+
+    auto fx = build_failing_engine_stream();
+    run_feed_final(*fx);
+    expect_engine_error(*fx);
+}
+
+TEST_CASE("06：LLM 正常流——报文送达、增量保序、usage 透传、Done(0)", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool sent_seen = false;
+        bool done_seen = false;
+        std::string sent_body;
+        std::vector<LlmDelta> deltas;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_llm_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(),
+                                   std::chrono::seconds(1).count() * 1'000'000'000ull);
+        return fx;
+    };
+    auto run_push_stream = [](Fx& fx) {
+        fx.sent_seen = wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        if (fx.sent_seen) fx.sent_body = fx.h->llm.sent_at(0);
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n");
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n");
+        fx.h->llm.push("data: {\"usage\":{\"total_tokens\":42}}\n");
+        fx.h->llm.push("data: [DONE]\n");
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        fx.deltas = deltas_of(fx.h->box);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_stream_result = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.sent_seen);
+        REQUIRE(fx.sent_body.find("\"messages\"") != std::string::npos);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.deltas.size() == 2);
+        REQUIRE(fx.deltas[0].text == "Hel");
+        REQUIRE(fx.deltas[1].text == "lo");
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == 0);
+        REQUIRE(fx.done->usage.find("42") != std::string::npos);
+    };
+
+    auto fx = build_llm_request();
+    run_push_stream(*fx);
+    expect_stream_result(*fx);
+}
+
+TEST_CASE("06：LLM 首增量超时结案 Done(kTimeout)，迟到增量丢弃", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::optional<LlmDone> done;
+        bool late_seen = false;
+        size_t deltas = 1;
+    };
+
+    constexpr uint64_t kFirstDeltaTimeout = 50ull * 1'000'000ull;
+
+    auto build_timeout_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(),
+                                   kFirstDeltaTimeout);
+        return fx;
+    };
+    auto run_wait_timeout_then_push = [](Fx& fx) {
+        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n");
+        fx.late_seen = wait_until([&] { return ai::late_drops(*fx.h->ai) >= 1; }, kWait);
+        fx.deltas = fx.h->box.count(kTypeLlmDelta);
+    };
+    auto expect_timeout_and_late_drop = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kTimeout));
+        REQUIRE(fx.late_seen);
+        REQUIRE(fx.deltas == 0);
+    };
+
+    auto fx = build_timeout_request();
+    run_wait_timeout_then_push(*fx);
+    expect_timeout_and_late_drop(*fx);
+}
+
+TEST_CASE("06：LLM 连接断开未决任务以 Done(kBroken) 结案", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_down = [](Fx& fx) {
+        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        fx.h->llm.down();
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_broken_done = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kBroken));
+    };
+
+    auto fx = build_request();
+    run_down(*fx);
+    expect_broken_done(*fx);
+}
+
+TEST_CASE("06：LLM 坏流以 Done(kBadStream) 结案", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_push_bad_chunk = [](Fx& fx) {
+        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        fx.h->llm.push("data: {bad}\n");
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_bad_stream_done = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kBadStream));
+    };
+
+    auto fx = build_request();
+    run_push_bad_chunk(*fx);
+    expect_bad_stream_done(*fx);
+}
+
+TEST_CASE("06：LLM 取消后停收增量，迟到文本丢弃且回 501", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool first_delta_seen = false;
+        bool cancelled = false;
+        bool late_seen = false;
+        size_t deltas = 0;
+        size_t done = 1;
+    };
+
+    auto build_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_cancel_between_chunks = [](Fx& fx) {
+        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n");
+        fx.first_delta_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDelta) == 1; }, kWait);
+        fx.cancelled = ai::cancel(*fx.h->ai, fx.task);
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n");
+        fx.late_seen = wait_until([&] { return ai::late_drops(*fx.h->ai) >= 1; }, kWait);
+        fx.deltas = fx.h->box.count(kTypeLlmDelta);
+        fx.done = fx.h->box.count(kTypeLlmDone);
+    };
+    auto expect_stopped_after_cancel = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.first_delta_seen);
+        REQUIRE(fx.cancelled);
+        REQUIRE(fx.late_seen);
+        REQUIRE(fx.deltas == 1);
+        REQUIRE(fx.done == 0);
+        REQUIRE(fx.h->box.count(kTypeAiCancelDone) == 1);
+    };
+
+    auto fx = build_request();
+    run_cancel_between_chunks(*fx);
+    expect_stopped_after_cancel(*fx);
+}
+
+TEST_CASE("06：TTS 正常出块——Begin、块头 route/seq/is_final、Done", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::vector<ai::VoiceBlockHeader> headers;
+        std::vector<std::vector<uint8_t>> payloads;
+        size_t begins = 0;
+        size_t dones = 0;
+    };
+
+    auto build_tts_task = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::synthesize(*fx->h->ai, make_tts_spec(7), "hello", fx->h->box.pipe());
+        return fx;
+    };
+    auto run_collect_blocks = [](Fx& fx) {
+        fx.done_seen = wait_until(
+            [&] { return fx.h->box.count(kTypeTtsDone) == 1 &&
+                         fx.h->box.count(kTypeIpcDataReady) == 3; },
+            kWait);
+        for (const auto& ev : fx.h->box.all()) {
+            if (ev.type != kTypeIpcDataReady) continue;
+            auto view = std::any_cast<DataBlockView>(ev.payload);
+            ai::VoiceBlockHeader header{};
+            std::memcpy(&header, view.data, sizeof(header));
+            fx.headers.push_back(header);
+            const uint8_t* pcm = static_cast<const uint8_t*>(view.data) + sizeof(header);
+            fx.payloads.emplace_back(pcm, pcm + header.pcm_len);
+            ipc::release(*fx.h->ip, view);
+        }
+        fx.begins = fx.h->box.count(kTypeTtsBegin);
+        fx.dones = fx.h->box.count(kTypeTtsDone);
+    };
+    auto expect_three_blocks = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.begins == 1);
+        REQUIRE(fx.dones == 1);
+        REQUIRE(fx.headers.size() == 3);
+        for (size_t i = 0; i < fx.headers.size(); ++i) {
+            REQUIRE(fx.headers[i].peer == 7);
+            REQUIRE(fx.headers[i].meta.sequence == i);
+            REQUIRE(fx.headers[i].meta.is_final == (i == 2 ? 1 : 0));
+            REQUIRE(fx.headers[i].pcm_len == 4);
+            REQUIRE(fx.payloads[i].size() == 4);
+            REQUIRE(fx.payloads[i][0] == uint8_t(i));
+        }
+    };
+
+    auto fx = build_tts_task();
+    run_collect_blocks(*fx);
+    expect_three_blocks(*fx);
+}
+
+TEST_CASE("06：TTS 取消后不再出块、不投 Done，回 501", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool begin_seen = false;
+        bool cancelled = false;
+        bool late_seen = false;
+        size_t blocks = 1;
+        size_t dones = 1;
+    };
+
+    auto build_gated_tts = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->tts->gate.store(false);
+        fx->task = ai::synthesize(*fx->h->ai, make_tts_spec(7), "hello", fx->h->box.pipe());
+        return fx;
+    };
+    auto run_cancel_then_release = [](Fx& fx) {
+        fx.begin_seen = wait_until([&] { return fx.h->box.count(kTypeTtsBegin) == 1; }, kWait);
+        fx.cancelled = ai::cancel(*fx.h->ai, fx.task);
+        fx.h->tts->gate.store(true);
+        fx.late_seen = wait_until([&] { return ai::late_drops(*fx.h->ai) >= 1; }, kWait);
+        fx.blocks = fx.h->box.count(kTypeIpcDataReady);
+        fx.dones = fx.h->box.count(kTypeTtsDone);
+    };
+    auto expect_no_blocks_after_cancel = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.begin_seen);
+        REQUIRE(fx.cancelled);
+        REQUIRE(fx.late_seen);
+        REQUIRE(fx.blocks == 0);
+        REQUIRE(fx.dones == 0);
+        REQUIRE(fx.h->box.count(kTypeAiCancelDone) == 1);
+    };
+
+    auto fx = build_gated_tts();
+    run_cancel_then_release(*fx);
+    expect_no_blocks_after_cancel(*fx);
+}
+
+TEST_CASE("06：TTS 引擎失败报 kAiError(kEngine) 且不投 Done", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool got_error = false;
+        std::optional<AiErrorInfo> error;
+        size_t dones = 1;
+    };
+
+    auto build_failing_tts = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->tts->err.store(int32_t(AiErr::kEngine));
+        fx->task = ai::synthesize(*fx->h->ai, make_tts_spec(7), "hello", fx->h->box.pipe());
+        return fx;
+    };
+    auto run_synthesize = [](Fx& fx) {
+        fx.got_error = wait_until([&] { return fx.h->box.count(kTypeAiError) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeAiError))
+            fx.error = std::any_cast<AiErrorInfo>(ev->payload);
+        fx.dones = fx.h->box.count(kTypeTtsDone);
+    };
+    auto expect_tts_engine_error = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.got_error);
+        REQUIRE(fx.error.has_value());
+        REQUIRE(fx.error->err == int32_t(AiErr::kEngine));
+        REQUIRE(fx.dones == 0);
+    };
+
+    auto fx = build_failing_tts();
+    run_synthesize(*fx);
+    expect_tts_engine_error(*fx);
+}
+
+TEST_CASE("06：同 ASR 引擎任务串行，解码不交错", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId first = 0;
+        TaskId second = 0;
+        bool got_two = false;
+        int max_concurrent = 0;
+        int calls = 0;
+    };
+
+    auto build_two_streams = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->asr->delay_ms.store(20);
+        fx->first = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        fx->second = ai::asr_open(*fx->h->ai, make_asr_spec(8, kSegUpstream), fx->h->box.pipe());
+        return fx;
+    };
+    auto run_feed_both_finals = [](Fx& fx) {
+        fx.h->feed(7, 0, true);
+        fx.h->feed(8, 0, true);
+        fx.got_two = wait_until([&] { return fx.h->box.count(kTypeAsrFinal) == 2; }, kWait);
+        fx.max_concurrent = fx.h->asr->max_concurrent.load();
+        fx.calls = fx.h->asr->calls.load();
+    };
+    auto expect_serialized = [](const Fx& fx) {
+        REQUIRE(fx.first != 0);
+        REQUIRE(fx.second != 0);
+        REQUIRE(fx.got_two);
+        REQUIRE(fx.calls == 2);
+        REQUIRE(fx.max_concurrent == 1);
+    };
+
+    auto fx = build_two_streams();
+    run_feed_both_finals(*fx);
+    expect_serialized(*fx);
+}
+
+TEST_CASE("06：64 流 × 1000 拍并发投递，全部整句识别无丢失（seed=20261130）", "[06][mech][concurrency]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        std::vector<TaskId> tasks;
+        bool all_done = false;
+        size_t finals = 0;
+        size_t calls = 0;
+        size_t lost_streams = 0;
+    };
+
+    constexpr uint64_t kStressSeed = 20261130;
+
+    auto build_64_streams = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        for (uint32_t src = 0; src < kStreamCount; ++src)
+            fx->tasks.push_back(ai::asr_open(*fx->h->ai, make_asr_spec(src, kSegUpstream),
+                                             fx->h->box.pipe()));
+        return fx;
+    };
+    auto run_parallel_feed = [](Fx& fx) {
+        std::vector<std::thread> producers;
+        producers.reserve(kStreamCount);
+        for (uint32_t src = 0; src < kStreamCount; ++src) {
+            producers.emplace_back([&fx, src] {
+                std::mt19937 rng(uint32_t(kStressSeed) + src);
+                std::uniform_int_distribution<int> jitter(0, 3);
+                std::vector<uint8_t> block = pcm_block(kStressBlockSamples, 1000);
+                for (uint32_t seq = 0; seq < kBlocksPerStream; ++seq) {
+                    const bool last = seq + 1 == kBlocksPerStream;
+                    for (int n = jitter(rng); n > 0; --n) std::this_thread::yield();
+                    fx.h->feed(src, seq, last, block);
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+        fx.all_done = wait_until(
+            [&] { return fx.h->box.count(kTypeAsrFinal) == kStreamCount; }, kStressWait);
+        fx.finals = fx.h->box.count(kTypeAsrFinal);
+        fx.calls = size_t(fx.h->asr->calls.load());
+        for (uint32_t src = 0; src < kStreamCount; ++src) {
+            auto info = ai::speech_info(*fx.h->ai, src);
+            if (!info || info->lost != 0 || info->segments != 1) ++fx.lost_streams;
+        }
+    };
+    auto expect_full_reconciliation = [](const Fx& fx) {
+        REQUIRE(fx.tasks.size() == kStreamCount);
+        REQUIRE(fx.all_done);
+        REQUIRE(fx.finals == kStreamCount);
+        REQUIRE(fx.calls == kStreamCount);
+        REQUIRE(fx.lost_streams == 0);
+    };
+
+    auto fx = build_64_streams();
+    run_parallel_feed(*fx);
+    expect_full_reconciliation(*fx);
+}
+
+TEST_CASE("06：stop 时在飞 ASR/LLM/TTS 全部以 kBroken 结案", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId asr = 0;
+        TaskId llm = 0;
+        TaskId tts = 0;
+        bool errors_seen = false;
+        bool done_seen = false;
+        std::vector<AiErrorInfo> errors;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_three_inflight = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->asr->delay_ms.store(200);
+        fx->h->tts->gate.store(false);
+        fx->asr = ai::asr_open(*fx->h->ai, make_asr_spec(7, kSegUpstream), fx->h->box.pipe());
+        fx->llm = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        fx->tts = ai::synthesize(*fx->h->ai, make_tts_spec(7), "hello", fx->h->box.pipe());
+        return fx;
+    };
+    auto run_stop_and_collect = [](Fx& fx) {
+        wait_until([&] { return fx.h->box.count(kTypeTtsBegin) == 1; }, kWait);
+        ai::stop(*fx.h->ai);
+        fx.h->tts->gate.store(true);
+        fx.errors_seen = wait_until([&] { return fx.h->box.count(kTypeAiError) == 2; }, kWait);
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        for (const auto& ev : fx.h->box.all())
+            if (ev.type == kTypeAiError)
+                fx.errors.push_back(std::any_cast<AiErrorInfo>(ev.payload));
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_all_broken = [](const Fx& fx) {
+        REQUIRE(fx.asr != 0);
+        REQUIRE(fx.llm != 0);
+        REQUIRE(fx.tts != 0);
+        REQUIRE(fx.errors_seen);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.errors.size() == 2);
+        for (const auto& error : fx.errors)
+            REQUIRE(error.err == int32_t(AiErr::kBroken));
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kBroken));
+    };
+
+    auto fx = build_three_inflight();
+    run_stop_and_collect(*fx);
+    expect_all_broken(*fx);
+}

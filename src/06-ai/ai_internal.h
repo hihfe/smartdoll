@@ -1,0 +1,170 @@
+#pragma once
+
+// ===== ai_internal.h：06 内脏头（纯函数 + 任务账本 + 白盒观测口） =====
+// tests 白盒可见；应用层只 include ai.h（封装靠文件边界）。
+//
+// 落地偏移（相对 doc/modules/06-ai.md）：
+//   · 任务账本用 take() 原子销账（一把锁内查 + 摘），不落 settle 切面——settle 协议的
+//     find() 返回裸指针跨线程会被 cancel/stop 摘掉；并发用例要求终态唯一化在锁内完成。
+//   · 03 文本流事件先用内部形 kTypeAiLlmText / kTypeAiLlmDown（506/507）承接，
+//     LlmTransport mock 与测试直接投递；03 落地后换 kTypeNetText / kTypeNetDown。
+//   · 509 = 进程内音频注入（feed_audio）：等价 02 数据面块，绕过环；仅测试/调试用。
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+#include "ai.h"
+
+namespace ai {
+
+// ===== 内部事件（只回 06 自己的 inbox） =====
+inline constexpr EventDef kTypeAiLlmText{506, kAi, Qos::kBlock};  // 03 文本流块（NetText 落位前的内部形）
+inline constexpr EventDef kTypeAiLlmDown{507, kAi, Qos::kBlock};  // 03 断连（NetDown 落位前的内部形）
+inline constexpr EventDef kTypeAiAudioFeed{509, kAi, Qos::kBlock}; // 进程内音频注入（测试/调试）
+
+struct AudioFeed {          // kTypeAiAudioFeed 负载
+    uint32_t               src;
+    VoiceMeta              meta;
+    std::vector<std::byte> pcm;
+};
+
+struct LlmText {            // kTypeAiLlmText 负载（03 NetText 的落位形）
+    uint64_t    conn;
+    std::string text;
+};
+
+struct LlmDown {            // kTypeAiLlmDown 负载（03 NetDown 的落位形）
+    uint64_t conn;
+    int32_t  why;
+};
+
+struct AsrRunDone {         // kTypeAsrRunDone 负载
+    TaskId      task;
+    uint32_t    seg_seq;
+    int32_t     err;
+    std::string text;
+    float       confidence;
+};
+
+struct TtsRunDone {         // kTypeTtsRunDone 负载
+    TaskId  task;
+    int32_t err;
+};
+
+// ===== 任务账本（TaskId → 在飞任务） =====
+struct TaskEntry {
+    TaskId      id = 0;
+    uint8_t     kind = 0;
+    PipeId      events = kNoPipe;
+    uint32_t    tag = 0;          // ASR = AsrSpec.src；TTS = TtsSpec.route；LLM = 0
+    TimerHandle th = 0;           // 04：LLM 首增量超时（出首增量即撤）
+};
+
+class TaskTable {
+public:
+    using entry_type = TaskEntry;
+    using id_type = TaskId;
+
+    TaskId add(uint8_t kind, PipeId events, uint32_t tag);
+    std::optional<TaskEntry> find(TaskId) const;     // 只读快照（不持锁返回指针）
+    std::optional<TaskEntry> take(TaskId);           // 找到即摘除（终态唯一化）
+    bool has(TaskId) const;
+    void set_timer(TaskId, TimerHandle);
+    std::vector<TaskEntry> take_all();
+    std::vector<TaskEntry> take_kind(uint8_t kind);
+    size_t size() const;
+    uint64_t late_drops() const;
+    void note_late();
+
+private:
+    mutable std::mutex mu_;
+    std::map<TaskId, TaskEntry> rows_;
+    std::atomic<uint64_t> next_id_{1};   // 0 保留为无效
+    std::atomic<uint64_t> late_{0};      // 迟到/落空销账计数
+};
+
+// ===== 语音前端状态（每 ASR 流一份） =====
+struct SpeechState {
+    TaskId      task = 0;
+    AsrSpec     spec{};
+    PipeId      events = kNoPipe;   // 业务事件收件管道（登记时定，切句不查账本）
+    uint32_t    next_seg = 0;       // 下一个整句序号
+    uint64_t    expect_seq = 0;     // sequence 对账：跳号 = 丢块
+    bool        in_speech = false;  // kSegVad 状态机；kSegUpstream 首拍即置位
+    uint64_t    silence_ns = 0;     // 尾静音累计（kSegVad 的整句判定）
+    bool        began = false;       // 本句是否已投 SpeechBegin
+    std::vector<uint8_t> seg_buf;   // 当前整句 PCM（归一化后）
+    uint64_t    blocks = 0;         // 已消费音频块数（白盒观测）
+    uint64_t    segments = 0;       // 已切出的整句数（白盒观测）
+    uint64_t    lost = 0;           // 丢块次数（白盒观测）
+};
+
+struct LlmParseState {              // 每 LLM 任务一份：流断句缓冲
+    std::string acc;
+    std::string usage;
+    bool        done = false;
+    uint64_t    deltas = 0;
+};
+
+// ===== 纯函数：查询 / 变换，无副作用，可直接单测 =====
+constexpr AudioFormat kModelAudioFormat{16000, 1, 16, 0};   // 模型输入规格（归一化目标）
+constexpr uint64_t    kVadSilenceCutNs = 300'000'000;        // 尾静音 300ms 判整句结束
+constexpr size_t      kSegMaxPcmBytes  = 16'000;             // 整句缓冲上限（0.5s @ 16k mono 16bit）
+constexpr int32_t     kVadEnergyThreshold = 300;             // 有声判定（int16 平均振幅）
+
+std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte> pcm,
+                                                      const VoiceMeta& meta,
+                                                      const AudioFormat& target);
+std::vector<uint8_t> enhance(std::span<const uint8_t> pcm);   // AEC/AGC/降噪桩位：一期恒等透传
+
+bool     seg_is_voiced(std::span<const uint8_t> pcm16);
+uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_final);
+bool     accept_sequence(SpeechState& state, uint64_t sequence);   // true = 连续；false = 跳号（已作废在攒整句）
+    // 返回：0 无变化 / 1 语音开始 / 2 整句结束 / 3 整句超上限强制切句
+struct SpeechInfo {             // 白盒观测
+    TaskId   task;
+    uint32_t next_seg;
+    uint64_t expect_seq;
+    bool     in_speech;
+    size_t   buffered;
+    uint64_t blocks;
+    uint64_t segments;
+    uint64_t lost;
+};
+std::optional<SpeechInfo> speech_info(Ai&, uint32_t src);     // 未登记 = nullopt
+size_t   stream_count(Ai&);
+uint64_t late_drops(Ai&);                                     // 迟到/落空销账累计
+PipeId   inbox(Ai&);                                          // 06 收件管道（测试投内部事件用）
+
+std::expected<std::string, int32_t> encode_llm_request(const LlmRequest&, uint8_t dialect);
+std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState&, std::string_view);
+std::string decode_llm_usage(std::string_view payload);       // 从一条 SSE JSON 里摘 usage 对象
+
+struct VoiceBlockHeader {       // 02 数据面块：定长头 + 裸 PCM（TTS 出块用）
+    uint32_t  peer;
+    VoiceMeta meta;
+    uint32_t  pcm_len;
+};
+static_assert(std::is_trivially_copyable_v<VoiceBlockHeader>);
+
+std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta, std::span<const std::byte> pcm);
+
+Event make_seg_event(TaskId, uint32_t seg_seq, EventType, PipeId, uint64_t now_ns);
+Event to_event(const AsrResult&, PipeId, uint64_t now_ns);
+Event make_cancel_event(TaskId, PipeId, uint64_t now_ns);
+Event make_llm_done_event(TaskId, int32_t status, std::string usage, PipeId, uint64_t now_ns);
+Event make_ai_error_event(TaskId, int32_t err, std::string what, PipeId, uint64_t now_ns);
+
+// ===== 白盒驱动口：音频帧投进 06 inbox（等价 02 数据面块） =====
+void feed_audio(Ai&, uint32_t src, const VoiceMeta&, std::span<const std::byte> pcm);
+
+}  // namespace ai

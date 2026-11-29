@@ -6,7 +6,8 @@ set(DOLL_WHITEBOX_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/01-dispatcher
     ${CMAKE_SOURCE_DIR}/src/04-timer
     ${CMAKE_SOURCE_DIR}/src/02-ipc
-    ${CMAKE_SOURCE_DIR}/src/05-device-io)
+    ${CMAKE_SOURCE_DIR}/src/05-device-io
+    ${CMAKE_SOURCE_DIR}/src/06-ai)
 
 add_executable(test_with unit/test_with.cc)
 target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS})
@@ -65,3 +66,22 @@ target_include_directories(test_stio_mech PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h / common/fake_pcm.h
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_stio_mech)
+
+add_executable(test_ai_contracts unit/test_ai_contracts.cc)
+target_link_libraries(test_ai_contracts PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_include_directories(test_ai_contracts PRIVATE ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_contracts)
+
+add_executable(test_ai_pure unit/test_ai_pure.cc)
+target_link_libraries(test_ai_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_include_directories(test_ai_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_pure)
+
+add_executable(test_ai_mech mech/test_ai_mech.cc)
+target_link_libraries(test_ai_mech PRIVATE ${DOLL_TEST_LIBS} ai06 ipc tmr disp)
+target_include_directories(test_ai_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_mech)

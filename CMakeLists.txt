@@ -55,5 +55,10 @@ add_library(stio STATIC src/05-device-io/stio.cc)
 target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${ASOUND_LIB})
 target_include_directories(stio PRIVATE src/05-device-io)
 
+# AI 域（ASR/TTS/LLM 引擎经注入缝；一期全 mock，真机壳后补）
+add_library(ai06 STATIC src/06-ai/ai.cc)
+target_link_libraries(ai06 PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
+target_include_directories(ai06 PRIVATE src/06-ai)
+
 enable_testing()
 add_subdirectory(tests)
