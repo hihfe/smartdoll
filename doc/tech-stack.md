@@ -12,7 +12,7 @@
 | 无锁队列（queue / 管道） | **moodycamel::ConcurrentQueue** | BSD-2 / CC0 | header-only | 多生产者多消费者无锁队列，事实标准 |
 | 线程池 | **BS::thread_pool** | MIT | header-only | 消费管道任务，极简任务队列 + 工作线程模型 |
 | 定时器（时间堆） | **Boost.Heap** | BSL-1.0 | header-only | `d_ary_heap` + 句柄，支持到期项删除/更新；到期唤醒用 timerfd 设时 + 常驻读申请单与事件循环集成 |
-| IPC：控制指令 | Unix Domain Socket | — | 原生 | 主进程 ↔ AI 进程 / 仿生进程的控制指令 |
+| IPC：控制指令 | Unix Domain Socket | — | 原生 | 主进程 ↔ 对话/仿生/AI 等子进程的控制指令（含对话 ↔ 仿生联动事件的中转） |
 | IPC：音频流等大数据 | memfd_create + mmap 共享内存 | — | 原生 | Zero-copy，共享内存内放无锁环形队列（薄层自研，语义对齐 moodycamel） |
 | IPC：事件唤醒 | eventfd | — | 原生 | 唤醒事件循环，约 20 行封装，不引库 |
 | 定时唤醒 | timerfd | — | 原生 | 04 按堆顶 `timerfd_settime` 设时，01 常驻读申请单，到期读完成进统一收货口 |

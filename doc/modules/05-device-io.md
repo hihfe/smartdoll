@@ -244,7 +244,7 @@ void on_edge_done(TxnIo&, IoId);          // 边沿读完成（rearm）：翻 kT
 
 ## 接口与流水线
 
-两进程各自一套 01+02+04（独立事件循环、时间堆、IPC 端点），05 门面在**设备 IO 进程内**驱动硬件；主进程/07/06 等消费方经 02 收发（控制面 notify/request 载语义事件，数据面载音频块），负载结构与本节契约同形。
+两进程各自一套 01+02+04（独立事件循环、时间堆、IPC 端点），05 门面在**设备 IO 进程内**驱动硬件；对话进程/07/06 等消费方经 02 收发（控制面 notify/request 载语义事件，数据面载音频块），负载结构与本节契约同形。
 
 ### 门面操作集
 
@@ -281,7 +281,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    BIZ["业务（07 仿生 / M2）"] -->|txio::read / command / watch / watch_edge| SIO["事务侧 05 门面<br/>组 IoTicket"]
+    BIZ["业务（对话进程 · 仿生进程）"] -->|txio::read / command / watch / watch_edge| SIO["事务侧 05 门面<br/>组 IoTicket"]
     SIO -->|disp::submit 代跑| POOL["01 线程池<br/>libperiphery 阻塞 ioctl"]
     POOL -->|"post() 完成回流"| Q["01 队列 → 管道"]
     Q -->|kTypeSensorSample / kTypeActuatorDone| BIZ
@@ -369,7 +369,7 @@ IoId id = txio::read（*io, 体温计，/*channel=*/0, 温度管道）;
 |---|---|---|
 | mic 采集 → 环 | ≤ 1 周期（5–10ms） | 流式 |
 | 环 → 扬声器 | ≤ 1 周期 | 流式 |
-| 触摸 → 微动（反射） | < 100ms | 跨进程（05 ↔ 07 ↔ biz-bionic ↔ 07 ↔ 05，经主进程转发），单跳几十 μs 可忽略 |
+| 触摸 → 微动（反射） | < 100ms | 跨进程（05 ↔ 仿生分支进程（07 服务 + biz-bionic 同进程，滤波→决策→查库零弹射）↔ 05，经主进程转发），单跳几十 μs 可忽略 |
 | 动作指令 → 完成 | < 50ms + 器件时长 | 事务 |
 | 体温 / 呼吸 | 秒级 | 事务 |
 

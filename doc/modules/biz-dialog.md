@@ -1,6 +1,6 @@
 # 对话分支（biz-dialog）
 
-> 自底向上第四层（M2 业务层，与 biz-bionic 并列）：对话域，一份文档、住主进程（01 线程池驱动）——**一轮对话的编排与决策的唯一归属**：四步流水线编排、会话上下文（prompt / 人设 / 多轮历史）、增量拼句、打断与会话节奏、选路与混音。**不干转换、不碰字节、不碰设备、不看 PCM**：转换归 [06](./06-ai.md)，字节与连接归 [03](./03-network.md)，声卡归 [05](./05-device-io.md)，机制本体归 [01](./01-dispatcher.md)/[02](./02-ipc.md)/[04](./04-timer.md)，仿生归 [07](./07-bionic.md) 与 biz-bionic；本模块只答"听谁的、怎么回、什么时候说"。契约与号段 1000 起（`kBiz`）在本模块定死；共享语音契约 `media.h` 的解释权右半（选路/节奏，左半 `sequence`/`is_final` 的产生归 06）在此（见 [../media.md](../media.md)）；"该回什么话"的业务策略值住 `DialogSpec`，一期常量表。选型（nlohmann/json 拼 messages）见 [../tech-stack.md](../tech-stack.md)。
+> 自底向上第四层（M2 业务层，与 biz-bionic 同层、**各一独立进程**）：对话域，一份文档、**部署为独立进程**（自带一套 01+02+04，`connect` 主进程 02 星型，01 线程池驱动）——**一轮对话的编排与决策的唯一归属**：四步流水线编排、会话上下文（prompt / 人设 / 多轮历史）、增量拼句、打断与会话节奏、选路与混音。**不干转换、不碰字节、不碰设备、不看 PCM**：转换归 [06](./06-ai.md)，字节与连接归 [03](./03-network.md)，声卡归 [05](./05-device-io.md)，机制本体归 [01](./01-dispatcher.md)/[02](./02-ipc.md)/[04](./04-timer.md)，仿生归独立仿生进程（[07](./07-bionic.md) 与 biz-bionic 同进程部署，见 [biz-bionic.md](./biz-bionic.md)）；本模块只答"听谁的、怎么回、什么时候说"。契约与号段 1000 起（`kBiz`）在本模块定死；共享语音契约 `media.h` 的解释权右半（选路/节奏，左半 `sequence`/`is_final` 的产生归 06）在此（见 [../media.md](../media.md)）；"该回什么话"的业务策略值住 `DialogSpec`，一期常量表。选型（nlohmann/json 拼 messages）见 [../tech-stack.md](../tech-stack.md)。
 
 ## 职责
 
@@ -14,7 +14,7 @@
 6. **选路与混音**：语音双路（终端 / 本地声卡）由业务选（`Route`）；音频块**换封转发**——上行选路写 06 环，TTS 块按块头 `peer` 直投 03/05；`media.h` 解释权右半（选路/节奏）在此。
 7. **业务策略**："该回什么话"、兜底话、人设语气、会话起止（命令/唤醒/空闲）——策略值住 `DialogSpec`（改值不改代码），不散写进流水线。
 
-**不负责**：音频↔文字、文字↔语音的转换本体与 LLM 报文方言（06）；字节收发、连接生命周期与断线重连（03）；声卡与设备 IO（05）；IPC 协议语义（02）；事件循环、管道、定时机制本体（01/02/04）；触摸、呼吸、体温等仿生（[07](./07-bionic.md) 与 biz-bionic）；PCM 内容本身——只搬运、只选路，不听不看。
+**不负责**：音频↔文字、文字↔语音的转换本体与 LLM 报文方言（06）；字节收发、连接生命周期与断线重连（03）；声卡与设备 IO（05）；IPC 协议语义（02）；事件循环、管道、定时机制本体（01/02/04）；触摸、呼吸、体温等仿生（独立仿生进程：[07](./07-bionic.md) 与 biz-bionic，见 [biz-bionic.md](./biz-bionic.md)）；PCM 内容本身——只搬运、只选路，不听不看。
 
 ## 数据结构
 
@@ -23,11 +23,12 @@
 ```cpp
 // ===== dlg.h：契约类型 + 门面（应用层唯一可见面） =====
 
-// kBiz 号段 1000 起，细分（owner 内政）：1000–1049 对话分支、1050–1099 仿生行为（biz-bionic 预留）。
+// kBiz 号段 1000 起，细分（owner 内政）：1000–1049 对话分支、1050–1099 仿生行为（biz-bionic，见 ../modules/biz-bionic.md）。
 // 事件定义 = 策略行（policy.h，声明即注册）：满时策略随声明出生，不写分支。
-inline constexpr EventDef kTypeDlgState      {1000, kBiz, Qos::kBlock};     // 会话状态迁移（负载 = DlgStateInfo）：投仿生联动 / 终端 / 观测
+inline constexpr EventDef kTypeDlgState      {1000, kBiz, Qos::kBlock};     // 会话状态迁移（负载 = DlgStateInfo）：投仿生联动（02 notify → 仿生进程）/ 终端 / 观测
 inline constexpr EventDef kTypeDlgTurnEnd    {1001, kBiz, Qos::kBlock};     // 一轮归档（负载 = Turn）：听写 + 回复 + 结局
 inline constexpr EventDef kTypeDlgSentence   {1002, kBiz, Qos::kDropCount}; // 拼句产物（负载 = Sentence）：字幕/观测用，可丢
+inline constexpr EventDef kTypeDlgCue        {1003, kBiz, Qos::kBlock};     // 语义线索（负载 = DlgCue）：命令/关键词 → 仿生行为触发（预留，02 notify → 仿生进程）
 inline constexpr EventDef kTypeDlgIdleTimer  {1010, kBiz, Qos::kBlock};     // 04 用户事件模板：会话空闲超时（负载 = SessionId）
 inline constexpr EventDef kTypeDlgWatchTimer {1011, kBiz, Qos::kBlock};     // 04 用户事件模板：流水线看门狗（负载 = SessionId）
 
@@ -89,6 +90,17 @@ struct DlgStateInfo {       // kTypeDlgState 负载
     SessionId session;
     uint8_t   state;        // kDlgIdle / kDlgListening / kDlgThinking / kDlgSpeaking
     uint32_t  turn_seq;
+    uint64_t  t_ns;
+};
+
+constexpr uint8_t kCueCommand = 1;   // DlgCue.kind：语音命令（ASR 终稿即命令）
+constexpr uint8_t kCueKeyword = 2;   // 关键词命中（phrase = 命中词）
+constexpr uint8_t kCueTone    = 3;   // 语气/情绪线索（phrase = 线索名）
+
+struct DlgCue {             // kTypeDlgCue 负载：对话 → 仿生的语义线索（预留，随语音命令联动落地）
+    SessionId session;
+    uint8_t   kind;         // kCue*
+    std::string phrase;     // 线索内容（命令原文 / 命中词 / 线索名）
     uint64_t  t_ns;
 };
 
@@ -169,7 +181,10 @@ Event make_state_event(const DialogSession&, PipeId, uint64_t);            // �
 
 void on_dlg_event(Dialog&, const Event&);      // inbox 消费者：with(ev, …) 按 Event.type 分流（见"与 02/03/04/05/06 的对接"）
 void on_voice_block(Dialog&, const Event&);    // block：换封转发——上行选路写 06 环 / TTS 块按 peer 直投 03/05
-void on_term_msg(Dialog&, const Event&);       // 03 消息/命令 → begin/end/业务策略
+void on_term_msg(Dialog&, const Event&);       // 03 消息/命令 → begin/end/业务策略（命令线索转发归 forward_cue）
+void forward_cue(Dialog&, const DlgCue&);      // 语义线索（命令/关键词）→ 02 notify 投仿生进程（预留）
+void on_bionic_say(Dialog&, const Event&);     // 仿生 kTypeBionicSay（1050）→ say 语法糖（预留）
+void on_bionic_mode(Dialog&, const Event&);    // 仿生 kTypeBionicMode（1051）→ 模式联动（预留）
 void on_term_down(Dialog&, const Event&);      // 终端下线：该终端会话 kRouteDown 归档结束
 void on_speech_begin(Dialog&, const Event&);   // 说话期收到 = barge-in 裁决（倾听期 = 起句观测）
 void on_speech_end(Dialog&, const Event&);     // 整句边界：等 kTypeAsrFinal（节奏观测）
@@ -194,7 +209,7 @@ void end_session(Dialog&, SessionId, int32_t why);            // 归档 + cancel
 
 ## 接口与流水线
 
-M2 住主进程：01 线程池消费对话管道（`on_dlg_event`），门面经 02 桩调 03/05/06 子进程，音频块走 02 数据面零拷贝——**M2 只换封不碰载荷**（`NetVoiceBlock` ↔ `kKindVoicePcm` 的语音头 + 裸 PCM，布局见 [../media.md](../media.md)）。
+M2 住**对话进程**：自带 01 线程池消费对话管道（`on_dlg_event`），门面经 02 桩调 03/05/06 子进程（RPC 与音频块均经中枢转发，02 星型），音频块走 02 数据面零拷贝——**M2 只换封不碰载荷**（`NetVoiceBlock` ↔ `kKindVoicePcm` 的语音头 + 裸 PCM，布局见 [../media.md](../media.md)）。换封发生在对话进程：上行 `05 →（中枢转发）→ 对话进程换封 →（中枢转发）→ 06`，下行对称——每跳 = 环上一次 memcpy + 一次唤醒，对照 5–10ms/拍预算可忽略（时延表见 [05](./05-device-io.md)）。
 
 ### 门面操作集（dlg.h）
 
@@ -289,6 +304,7 @@ sequenceDiagram
 | 06 | `kTypeTtsBegin` 580 / `kTypeTtsDone` 581 | 撤看门狗 / 一轮说毕（节奏收口） |
 | 06 | `kTypeAiError` 500 / `kTypeAiCancelDone` 501 / `kTypeAiDead` 503 | 兜底话归档 / 打断收尾计数 / 降级——结束会话 |
 | 05 | `kTypeDeviceDead` 403（本地路设备死） | `on_dev_dead`：降级——切终端路或结束（`kRouteDown`）；411/412 留观测位 |
+| 仿生（02 notify） | `kTypeBionicSay` 1050 / `kTypeBionicMode` 1051 | `on_bionic_say` / `on_bionic_mode`：主动说话（say 语法糖，文本空按 reason 查话术）/ 模式联动（压低回复）（预留，随行为表落地） |
 | 04 | `kTypeDlgIdleTimer` 1010 / `kTypeDlgWatchTimer` 1011（用户事件模板） | 空闲回待机（`end`）/ 流水线看门狗：兜底话或归档 |
 
 对话管道统一收件、统一裁决——06 任务事件、03 消息、02 数据面块、04 模板都登记到同一管道，`on_dlg_event` 一处分流：
@@ -311,6 +327,8 @@ void dlg::on_dlg_event(Dialog& g, const Event& ev) {
         {kTypeAiCancelDone,   [&](const Event& e){ on_cancel_done(g, e); }},
         {kTypeAiDead,         [&](const Event& e){ on_ai_dead(g, e); }},
         {kTypeDeviceDead,     [&](const Event& e){ on_dev_dead(g, e); }},
+        {kTypeBionicSay,      [&](const Event& e){ on_bionic_say(g, e); }},
+        {kTypeBionicMode,     [&](const Event& e){ on_bionic_mode(g, e); }},
         {kTypeDlgIdleTimer,   [&](const Event& e){ on_idle_timer(g, any_cast<SessionId>(e.payload)); }},
         {kTypeDlgWatchTimer,  [&](const Event& e){ on_watch(g, any_cast<SessionId>(e.payload)); }},
     });
@@ -322,7 +340,7 @@ void dlg::on_dlg_event(Dialog& g, const Event& ev) {
 ### 例子：对话一轮（终端语音 → ASR → LLM → TTS → 回终端）
 
 ```cpp
-// M2 主进程：装配（只见各模块头文件：契约 + 门面桩）
+// 对话进程：装配（只见各模块头文件：契约 + 门面桩）
 auto dlg = dlg::create(*d, *timer, *ip, *net, *ai,
                        DialogSpec{.persona = "玩偶小希", .max_history = 8,
                                   .llm_first_ns = 20s, .idle_ns = 60s, .watch_ns = 5s,
@@ -354,7 +372,7 @@ SessionId s = dlg::begin(*dlg, Route{.kind = kRouteTerminal, .terminal = T1,
 - **风格**：沿用 01 约定——外壳函数式、类退居资源聚合体：门面 = `dlg` 自由函数（头文件），内脏分纯/编排住 `dlg`（实现文件，不跨模块直调）；类只做资源聚合体与库薄壳，原语就是门面函数；契约/账本是纯结构体，不带方法。
 - **门面准入**：新操作先问能否用既有门面组合实现——能则写成门面语法糖（参数适配、无新不变量），不能才新增门面原语；门面只增原语，不增类方法（演进防火墙）。
 - **机械性切面**：与业务无关且重复的机械动作一律 `with（切面…, 本体）` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`、数据面块 `block`（用完必 release）、inbox 分流 `with(ev, …)`；**本模块无自立在飞单**——RPC 往返走 02 裁决（`rpc` 桩壳）、任务生命周期归 06 账本、定时归 04 语义账本，单据不另立（演进防火墙）。
-- **号段**：kBiz 占 1000 起——1000–1049 对话分支（1000 状态 / 1001 轮归档 / 1002 拼句观测 / 1010–1011 04 用户事件模板），1050–1099 仿生行为（biz-bionic 预留）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
+- **号段**：kBiz 占 1000 起——1000–1049 对话分支（1000 状态 / 1001 轮归档 / 1002 拼句观测 / 1003 线索 / 1010–1011 04 用户事件模板），1050–1099 仿生行为（[biz-bionic](./biz-bionic.md)：1050 主动说话 / 1051 模式广播）；与仿生的联动只经本号段与 1050–1099 的事件（02 notify，经中枢转发，见 [biz-bionic.md](./biz-bionic.md)）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
 - **会话上下文**：prompt、人设、多轮历史只在 M2——06 无状态，`messages`（system + 历史 + 本轮）拼好随请求下发；历史保留 `max_history` 轮、出队裁剪；换人设、换 LLM 对端不动流水线（方言归 06 适配层）。
 - **拼句与节奏**：增量拼句归 M2——`next_sentence` 是纯函数（切句判据 = 标点 / `sentence_max` 强切 / 流末），**句满即送 TTS 不等整段**；`sequence`/`is_final` 解释权右半（选路/节奏）归本模块，左半（产生）归 06（见 [../media.md](../media.md)）；节奏的近似口径 = `kTypeTtsDone`（末块已上环/已发终端）即一轮说毕，播尽精确计时留 411 回执观测位。
 - **打断（barge-in）**：说话态收 `kTypeSpeechBegin` 即打断——`ai::cancel` LLM/TTS（06 丢未出块），本轮 `Turn` 归档 `kInterrupted`，回倾听；已入环/已发终端的尾巴自然排空（环深百 ms 内），严格 flush 记 03/05 优化预留；旧代迟到块按 `sequence` 对账丢弃并计数（`settle` 精神）。
@@ -365,4 +383,4 @@ SessionId s = dlg::begin(*dlg, Route{.kind = kRouteTerminal, .terminal = T1,
 - **线程安全**：对话管道消费**单线程裁决**——状态机迁移、拼句、历史销账、打断全在此串行（同 02/03/06 的 inbox 裁决点）；门面任意线程可调（`begin`/`end` 投回对话管道排队裁决）；`SessionTable` 一把锁多写单读。
 - **生命周期**：`SessionId` 单调发号不复用；`DialogSession` 生死随 `begin`/`end`，在飞任务号即归属索引；数据面块视图走 `block`（用完 `release`）；禁裸 `new/delete`；库类型（json 对象、PCM 缓冲）不出模块边界。
 - **stop()**：在飞会话 `kBroken` 归档 → `cancel` 全部在飞（asr/llm/tts）→ 撤 04 模板 → 注销对话管道；之后门面调用一律拒绝（`live`）。
-- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；主动说话（`say` 语法糖：直通 `synthesize`，不经 LLM——问候/提示音）；混音（多源叠加）；严格打断（03/05 播放 flush）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；本地唤醒词（kWordDetect）；播尽才回倾听（411 回执驱动）。
+- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；主动说话（`say` 语法糖：直通 `synthesize`，不经 LLM——触发源 = 仿生 `kTypeBionicSay` 1050）；语义线索转发（`forward_cue` 1003 → 仿生，随语音命令联动落地）；混音（多源叠加）；严格打断（03/05 播放 flush）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；本地唤醒词（kWordDetect）；播尽才回倾听（411 回执驱动）。

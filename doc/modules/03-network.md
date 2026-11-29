@@ -308,7 +308,7 @@ ConnId llm = net::connect(net, "llm-host:8000", kTextStream, llm 管道，5s);
 net::send_text(llm, "介绍一下自己");
 // llm 管道收 kTypeNetText：攒句、拼 JSON 报文、解析语义，全归 06
 
-// M2 主进程：终端消息收发
+// 对话进程：终端消息收发
 // 终端管道收 kTypeNetMessage（event/command）→ 业务决策
 net::send_message(net, OutgoingMessage{.target = T1, .header = …, .body = EventPayload{…}});
 net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进 JSON/RPC）
