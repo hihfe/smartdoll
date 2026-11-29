@@ -17,6 +17,8 @@
 #include <atomic>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -138,6 +140,10 @@ struct RingRecord {                     // 每环一份（本阶段每对端一�
     uint64_t expect = 0;                // 下一期望 seq（对账基准）
     OpCtx    wake{};                    // eventfd 常驻读单原型（完成即重挂）
     uint64_t wake_buf = 0;
+
+    std::mutex mu;                      // 拉取态交接：peek 与 on_wake 唤醒串行（读者互斥）
+    std::condition_variable cv;
+    bool pull = false;                  // 拉取态：on_wake 只唤醒不投 DataReady（首调 take_data 置位，不回退）
 
     RingRecord(RingId i, PeerId p, PipeId dv, size_t cap)
         : id(i), peer(p), deliver(dv), ring(cap) {}
@@ -592,28 +598,34 @@ void on_write_done(Ipc& ip, const Event& ev) {
     disp::submit_op(ip.d, op);
 }
 
+// 取一块（peek 不摘）：回填 ring/from、seq 对账（跳号投 DataLost）；空 = nullopt。
+// 调用方须持 rr->mu（读者互斥：drain 与 take_data 不得并发 peek 同一环）。
+std::optional<DataBlockView> take_one(Ipc& ip, RingRecord& rr) {
+    DataBlockView v = rr.ring.peek();
+    if (!v.data) return std::nullopt;
+    v.ring = rr.id;                                     // ring/from 归 RingRecord 层回填
+    v.from = rr.peer;
+    uint64_t lost_from = 0, lost_to = 0;
+    if (seq_gap(rr.expect, v.seq, lost_from, lost_to)) {   // seq 跳号 → 丢块区间
+        Event lost{};
+        lost.type = kTypeIpcDataLost;
+        lost.source = rr.peer;
+        lost.pipe = rr.deliver;
+        lost.payload = IpcLostPayload{rr.id, lost_from, lost_to};
+        lost.def = &kTypeIpcDataLost;
+        disp::post(ip.d, lost);
+    }
+    if (v.seq >= rr.expect) rr.expect = v.seq + 1;
+    return v;
+}
+
 void drain_ring(Ipc& ip, RingRecord& rr) {
-    for (;;) {
-        DataBlockView v = rr.ring.peek();                // 只投递不摘（release 才 consume）
-        if (!v.data) break;
-        v.ring = rr.id;                                  // ring/from 归 RingRecord 层回填
-        v.from = rr.peer;
-        uint64_t f = 0, t = 0;
-        if (seq_gap(rr.expect, v.seq, f, t)) {           // seq 跳号 → 丢块区间
-            Event lost{};
-            lost.type = kTypeIpcDataLost;
-            lost.source = rr.peer;
-            lost.pipe = rr.deliver;
-            lost.payload = IpcLostPayload{rr.id, f, t};
-            lost.def = &kTypeIpcDataLost;
-            disp::post(ip.d, lost);
-        }
-        if (v.seq >= rr.expect) rr.expect = v.seq + 1;
+    while (auto v = take_one(ip, rr)) {
         Event ready{};
         ready.type = kTypeIpcDataReady;
         ready.source = rr.peer;
         ready.pipe = rr.deliver;
-        ready.payload = v;                               // 视图直达（零拷贝指向共享内存）
+        ready.payload = *v;                             // 视图直达（零拷贝指向共享内存）
         ready.def = &kTypeIpcDataReady;
         disp::post(ip.d, ready);
     }
@@ -666,7 +678,12 @@ void on_wake(Ipc& ip, const Event& ev) {
     }
     if (!rr) return;
     disp::submit_op(ip.d, rr->wake);                     // 读完成必重挂（rearm）
-    drain_ring(ip, *rr);                                 // 就绪块投事件，seq 跳号投 DataLost
+    std::lock_guard lk(rr->mu);                          // 读者互斥：与 take_data 的 peek 串行
+    if (rr->pull) {                                      // 拉取态：只唤醒取块方，不投事件
+        rr->cv.notify_all();
+        return;
+    }
+    drain_ring(ip, *rr);                                 // 事件态：就绪块投事件，seq 跳号投 DataLost
 }
 
 void on_broken(Ipc& ip, const Event& ev) {
@@ -811,6 +828,29 @@ void release(Ipc& ip, DataBlockView& v) {
         RingRecord* rr = find_ring(ip, v.ring);
         if (rr) rr->ring.consume(v);                     // 归还即 consume，槽位复用
     });
+}
+
+std::optional<DataBlockView> take_data(Ipc& ip, PeerId to, uint64_t timeout_ns) {
+    std::optional<DataBlockView> out;
+    with(live(ip), [&] {
+        RingRecord* rr = ring_for(ip, to);
+        if (!rr) {                                       // 对端不在：按超时空转退避（防忙轮）
+            std::this_thread::sleep_for(std::chrono::nanoseconds(timeout_ns));
+            return;
+        }
+        std::unique_lock lk(rr->mu);
+        rr->pull = true;                                 // 首调转拉取态：此后该环 wake 只唤醒不投事件
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::nanoseconds(timeout_ns);
+        for (;;) {
+            if (auto v = take_one(ip, *rr)) {            // peek + seq 对账（读者持锁互斥）
+                out = *v;
+                return;
+            }
+            if (rr->cv.wait_until(lk, deadline) == std::cv_status::timeout) return;
+        }                                                // 超时：空视图（调用方按 nullopt 处理）
+    });
+    return out;
 }
 
 void stop(Ipc& ip) {

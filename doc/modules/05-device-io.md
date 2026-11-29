@@ -124,7 +124,9 @@ class StreamIo;                  // 资源聚合体（定义在实现文件）�
 
 namespace stio {
 std::unique_ptr<StreamIo> create(Dispatcher&, Ipc&);   // 资源出生（RAII）：采集/播放线程的宿主
-DeviceId attach(StreamIo&, const StreamSpec&, PipeId events);  // 挂接一条流（mic 或 speaker），events 收 411/412/403
+DeviceId attach(StreamIo&, const StreamSpec&, PipeId events, PeerId target,
+                PcmFactory factory = default_pcm_factory());  // 挂接一条流（mic 或 speaker）：
+                // events 收 411/412/403；target = 采集写 / 播放拉取的对端环；factory 开壳（失败返 0）
 bool     start(StreamIo&, DeviceId);      // 启流：采集开读 / 播放开写
 void     detach(StreamIo&, DeviceId);     // 停流并摘除
 void     stop(StreamIo&);                 // 资源死：停线程 → 摘流 → 注销 02 挂接，之后门面调用一律拒绝（`live`）
@@ -251,7 +253,7 @@ void on_edge_done(TxnIo&, IoId);          // 边沿读完成（rearm）：翻 kT
 | 操作 | 进程 | 调用线程 | 语义 |
 |---|---|---|---|
 | `stio::create(Dispatcher&, Ipc&)` | 流式 | 启动时 | 资源出生（RAII） |
-| `stio::attach(StreamSpec, events)` | 流式 | 启动/业务 | 打开 ALSA PCM 挂接一条流，返回 `DeviceId`；健康/回执投 `events` |
+| `stio::attach(StreamSpec, events, target, factory?)` | 流式 | 启动/业务 | 打开 PCM 挂接一条流，返回 `DeviceId`；健康/回执投 `events`，采集写 / 播放拉取走 `target` 对端环；`factory` = 壳注入缝（默认真 ALSA，测试可换假壳；开壳失败返 0） |
 | `stio::start / detach` | 流式 | 业务 | 启流（采集开读/播放放开）/ 停流摘除 |
 | `txio::create(Dispatcher&, Timer&, Ipc&)` | 事务 | 启动时 | 资源出生（RAII） |
 | `txio::attach(DeviceSpec, events)` | 事务 | 启动/业务 | 打开 libperiphery 句柄挂接设备，返回 `DeviceId` |
@@ -270,7 +272,7 @@ flowchart LR
     CAP -->|ipc::write_data 写环 + eventfd| R1["02 数据面<br/>（对端环）"]
     R1 --> AI["对端（06 AI / 主进程）<br/>kTypeIpcDataReady → 用完 release"]
     TTS["对端（06 TTS / 主进程）"] -->|ipc::write_data| R2["02 数据面<br/>（本进程环）"]
-    R2 --> PLAY["播放线程<br/>writei → release"]
+    R2 --> PLAY["播放线程<br/>take_data 拉块 → writei → release"]
     PLAY --> SPK["扬声器"]
     PLAY -.->|kTypeAudioPlayed 回执<br/>kTypeStreamXrun 健康| CTL["02 控制面 notify / events 管道"]
 ```
@@ -322,7 +324,7 @@ IoId txio::read(TxnIo& io, DeviceId dev, uint32_t ch, PipeId reply) {
 ```cpp
 auto io = stio::create(*d, *ip);
 DeviceId mic = stio::attach(*io, StreamSpec{.dir = kCapture, .pcm = "default",
-                                           .fmt = {16000, 1, 16, 320}}, 采集健康管道）;  // 一拍 20ms
+                                           .fmt = {16000, 1, 16, 320}}, 采集健康管道, 主进程PeerId);  // 一拍 20ms
 stio::start(*io, mic);
 // 采集线程：wait 就绪 → readi → ipc::write_data（对端环）→ eventfd 唤醒
 // 对端收到 kTypeIpcDataReady（DataBlockView）→ 转文字 → ipc::release(view)

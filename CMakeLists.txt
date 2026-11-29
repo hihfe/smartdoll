@@ -49,5 +49,11 @@ add_library(ipc STATIC src/02-ipc/ipc.cc)
 target_link_libraries(ipc PUBLIC doll_contracts disp tmr PRIVATE doll_vendor)
 target_include_directories(ipc PRIVATE src/02-ipc)
 
+# 流式设备（PCM 壳走 ALSA；采集/播放线程不占 01 申请单账本）
+find_library(ASOUND_LIB asound REQUIRED)
+add_library(stio STATIC src/05-device-io/stio.cc)
+target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${ASOUND_LIB})
+target_include_directories(stio PRIVATE src/05-device-io)
+
 enable_testing()
 add_subdirectory(tests)

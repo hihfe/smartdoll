@@ -1,0 +1,310 @@
+// ===== stio.cc：05 流式侧实现 =====
+// 落地面：资源聚合体 StreamIo + 真 ALSA 薄壳 AlsaPcmShell + 采集/播放 worker + 门面。
+// 封装靠文件边界：应用层只 include stio.h（白盒见 stio_internal.h）。
+// 采集/播放线程不占 01 申请单账本：线程睡在 PCM wait / 02 take_data 里，按节拍醒。
+
+#include <alsa/asoundlib.h>
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "stio.h"
+#include "stio_internal.h"
+
+namespace {
+
+constexpr int      kWaitMs = 50;               // PCM 就绪等待上限：决定 stop/detach 的 join 时延上界
+constexpr uint64_t kTakeNs = 50'000'000;       // 播放取块阻塞上限：同上
+
+// 一拍字节数：period_frames × 帧长；非法参数退化为 1（不零长缓冲）
+size_t period_bytes(const AudioFormat& format) {
+    const size_t bytes = size_t(format.period_frames) * size_t(format.channels) *
+                         (format.bits_per_sample / 8u);
+    return bytes ? bytes : 1;
+}
+
+snd_pcm_format_t to_alsa_format(uint16_t bits) {
+    switch (bits) {
+    case 8:  return SND_PCM_FORMAT_U8;
+    case 16: return SND_PCM_FORMAT_S16_LE;
+    case 24: return SND_PCM_FORMAT_S24_LE;
+    case 32: return SND_PCM_FORMAT_S32_LE;
+    default: return SND_PCM_FORMAT_UNKNOWN;
+    }
+}
+
+// ===== 库薄壳：真 ALSA（snd_pcm_t 封在壳内，不出边界） =====
+class AlsaPcmShell final : public PcmShell {
+public:
+    explicit AlsaPcmShell(const StreamSpec& spec)
+        : frame_bytes_(size_t(spec.fmt.channels) * (spec.fmt.bits_per_sample / 8u)) {
+        if (frame_bytes_ == 0) return;
+        const snd_pcm_format_t fmt = to_alsa_format(spec.fmt.bits_per_sample);
+        if (fmt == SND_PCM_FORMAT_UNKNOWN) return;
+        const snd_pcm_stream_t dir =
+            spec.dir == kCapture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK;
+        snd_pcm_t* pcm_handle = nullptr;
+        if (snd_pcm_open(&pcm_handle, spec.pcm.c_str(), dir, 0) < 0) {
+            return;                                                   // 开壳失败 → 保持空壳
+        }
+        pcm_ = pcm_handle;
+        const unsigned latency_us =
+            spec.fmt.sample_rate
+                ? unsigned(1'000'000ull * spec.fmt.period_frames / spec.fmt.sample_rate)
+                : 20'000u;
+        if (snd_pcm_set_params(pcm_, fmt, SND_PCM_ACCESS_RW_INTERLEAVED, spec.fmt.channels,
+                               spec.fmt.sample_rate, 1, latency_us) < 0) {
+            snd_pcm_close(pcm_);
+            pcm_ = nullptr;
+        }
+    }
+    ~AlsaPcmShell() override {
+        if (pcm_) snd_pcm_close(pcm_);
+    }
+
+    bool opened() const { return pcm_ != nullptr; }
+
+    bool wait(int timeout_ms) override { return snd_pcm_wait(pcm_, timeout_ms) > 0; }
+
+    int readi(std::span<std::byte> dst) override {
+        const snd_pcm_sframes_t frames_read =
+            snd_pcm_readi(pcm_, dst.data(), frames_of(dst.size()));
+        return frames_read < 0 ? int(frames_read)
+                               : int(frames_read * snd_pcm_sframes_t(frame_bytes_));
+    }
+    int writei(std::span<const std::byte> buf) override {
+        const snd_pcm_sframes_t frames_written =
+            snd_pcm_writei(pcm_, buf.data(), frames_of(buf.size()));
+        return frames_written < 0 ? int(frames_written)
+                                  : int(frames_written * snd_pcm_sframes_t(frame_bytes_));
+    }
+    void recover(int err) override { (void)snd_pcm_recover(pcm_, err, 1); }
+
+private:
+    size_t frames_of(size_t bytes) const { return bytes / (frame_bytes_ ? frame_bytes_ : 1); }
+
+    snd_pcm_t* pcm_ = nullptr;
+    size_t     frame_bytes_ = 1;
+};
+
+// 每条流一份：资源 + 线程 + 观测计数（map 持 shared_ptr，worker 捕获同一份）
+struct StreamRec {
+    DeviceId     id = 0;
+    StreamSpec   spec{};
+    PipeId       events = 0;
+    PeerId       target = 0;
+    PcmShellPtr  pcm;
+    std::vector<std::byte> capture_buf;       // 采集落点（一拍大小）
+    std::atomic<bool>      running{false};
+    std::atomic<uint64_t>  xruns{0};
+    std::atomic<uint64_t>  dropped{0};        // 环满丢新累计（背压观测）
+    std::thread            worker;
+
+    ~StreamRec() {                            // 门面漏 join 的兜底（正常路径 detach/stop 已 join）
+        running.store(false, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+    }
+};
+
+}  // namespace
+
+// ===== 资源聚合体（应用层只见前向声明） =====
+class StreamIo {
+public:
+    StreamIo(Dispatcher& dispatcher, Ipc& ipc_endpoint)
+        : d(dispatcher), ip(ipc_endpoint) {}
+    ~StreamIo() { shutdown(); }
+
+    bool stopped() const { return !live.load(std::memory_order_acquire); }   // live 切面查
+
+    void shutdown() {                         // stop 本体（幂等）：置停 → 摘表 → 逐流 join
+        if (!live.exchange(false)) return;
+        std::unordered_map<DeviceId, std::shared_ptr<StreamRec>> recs;
+        {
+            std::lock_guard lk(mu);
+            recs.swap(streams);
+        }
+        for (auto& [_, rec] : recs) {
+            rec->running.store(false, std::memory_order_release);
+            if (rec->worker.joinable()) rec->worker.join();
+        }
+    }
+
+    Dispatcher& d;
+    Ipc&        ip;
+    std::atomic<bool> live{true};
+
+    std::mutex mu;
+    std::unordered_map<DeviceId, std::shared_ptr<StreamRec>> streams;
+    DeviceId next_id = 1;                     // 单调不复用；0 保留为无效
+};
+
+void StreamIoDeleter::operator()(StreamIo* p) const { delete p; }
+
+namespace stio {
+namespace {
+
+// 采集循环：wait 就绪 → readi → 写环（环满丢新并计数）；失败 xrun 自愈 + 412
+void capture_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
+    while (rec->running.load(std::memory_order_acquire)) {
+        if (!rec->pcm->wait(kWaitMs)) continue;
+        const int bytes_read = rec->pcm->readi(rec->capture_buf);
+        if (bytes_read < 0) {
+            const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+            rec->pcm->recover(bytes_read);
+            disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(), rec->events));
+            continue;
+        }
+        if (bytes_read == 0) continue;
+        if (!ipc::write_data(io.ip, rec->target,
+                             std::span<const std::byte>(rec->capture_buf.data(),
+                                                        size_t(bytes_read)))) {
+            rec->dropped.fetch_add(1, std::memory_order_relaxed);   // 环满：丢新（实时流旧不如新）
+        }
+    }
+}
+
+// 播放循环：take_data 拉块 → writei → 成功 411 / 失败 recover + 412 → release
+void playback_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
+    while (rec->running.load(std::memory_order_acquire)) {
+        auto block_view = ipc::take_data(io.ip, rec->target, kTakeNs);
+        if (!block_view) continue;
+        const std::span<const std::byte> block(static_cast<const std::byte*>(block_view->data),
+                                               block_view->len);
+        const int bytes_written = rec->pcm->writei(block);
+        if (bytes_written < 0) {
+            const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+            rec->pcm->recover(bytes_written);
+            disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(), rec->events));
+        } else {
+            disp::post(io.d, make_audio_played(rec->id, block_view->seq, clock_ns(),
+                                               rec->events));
+        }
+        ipc::release(io.ip, *block_view);
+    }
+}
+
+// 起播前积压：就地归还（陈旧音频不播）；首调同时把该环转拉取态
+void pre_drain(StreamIo& io, const StreamRec& rec) {
+    while (auto block_view = ipc::take_data(io.ip, rec.target, 0)) {
+        ipc::release(io.ip, *block_view);
+    }
+}
+
+}  // namespace
+
+StreamIoPtr create(Dispatcher& d, Ipc& ip) {
+    return StreamIoPtr(new StreamIo(d, ip));
+}
+
+PcmFactory default_pcm_factory() {
+    return [](const StreamSpec& spec) -> PcmShellPtr {
+        auto shell = std::make_shared<AlsaPcmShell>(spec);
+        if (!shell->opened()) return nullptr;
+        return shell;
+    };
+}
+
+DeviceId attach(StreamIo& io, const StreamSpec& spec, PipeId events, PeerId target,
+                PcmFactory factory) {
+    return with(live(io), [&]() -> DeviceId {
+        if (!factory) return 0;
+        PcmShellPtr pcm = factory(spec);      // 开壳在锁外（可能慢）
+        if (!pcm) return 0;
+        auto rec = std::make_shared<StreamRec>();
+        {
+            std::lock_guard lk(io.mu);
+            rec->id = io.next_id++;
+            rec->spec = spec;
+            rec->events = events;
+            rec->target = target;
+            rec->pcm = std::move(pcm);
+            rec->capture_buf.resize(period_bytes(spec.fmt));
+            io.streams.emplace(rec->id, rec);
+        }
+        return rec->id;
+    });
+}
+
+bool start(StreamIo& io, DeviceId id) {
+    return with(live(io), [&]() -> bool {
+        std::shared_ptr<StreamRec> rec;
+        {
+            std::lock_guard lk(io.mu);
+            auto it = io.streams.find(id);
+            if (it == io.streams.end()) return false;
+            rec = it->second;
+        }
+        bool expected = false;
+        if (!rec->running.compare_exchange_strong(expected, true)) return true;   // 已在跑：幂等
+        if (rec->spec.dir == kPlayback) pre_drain(io, *rec);   // 起播前的积压块不播
+        rec->worker = std::thread([&io, rec] {
+            if (rec->spec.dir == kCapture) capture_loop(io, rec);
+            else playback_loop(io, rec);
+        });
+        return true;
+    });
+}
+
+void detach(StreamIo& io, DeviceId id) {
+    std::shared_ptr<StreamRec> rec;
+    {
+        std::lock_guard lk(io.mu);
+        auto it = io.streams.find(id);
+        if (it == io.streams.end()) return;   // 重复 detach / 已 stop：无害
+        rec = std::move(it->second);
+        io.streams.erase(it);
+    }
+    rec->running.store(false, std::memory_order_release);
+    if (rec->worker.joinable()) rec->worker.join();
+}
+
+void stop(StreamIo& io) { io.shutdown(); }
+
+// ===== 纯函数：411/412 事件构造 =====
+
+Event make_audio_played(DeviceId dev, uint64_t seq, uint64_t now_ns, PipeId pipe) {
+    Event ev{};
+    ev.type = kTypeAudioPlayed;
+    ev.source = dev;
+    ev.pipe = pipe;
+    ev.ts_ns = now_ns;
+    ev.payload = StreamBlockAck{dev, seq, now_ns};
+    ev.def = &kTypeAudioPlayed;
+    return ev;
+}
+
+Event make_stream_health(DeviceId dev, uint64_t xruns, uint64_t now_ns, PipeId pipe) {
+    Event ev{};
+    ev.type = kTypeStreamXrun;
+    ev.source = dev;
+    ev.pipe = pipe;
+    ev.ts_ns = now_ns;
+    ev.payload = StreamHealth{dev, xruns, now_ns};
+    ev.def = &kTypeStreamXrun;
+    return ev;
+}
+
+// ===== 白盒观测口 =====
+
+std::optional<StreamInfo> stream_info(StreamIo& io, DeviceId id) {
+    std::lock_guard lk(io.mu);
+    auto it = io.streams.find(id);
+    if (it == io.streams.end()) return std::nullopt;
+    const StreamRec& r = *it->second;
+    return StreamInfo{r.spec.dir, r.target, r.events, r.xruns.load(), r.dropped.load()};
+}
+
+size_t stream_count(StreamIo& io) {
+    std::lock_guard lk(io.mu);
+    return io.streams.size();
+}
+
+}  // namespace stio

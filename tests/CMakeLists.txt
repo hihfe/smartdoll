@@ -5,7 +5,8 @@ set(DOLL_TEST_LIBS doll_contracts Catch2::Catch2WithMain)
 set(DOLL_WHITEBOX_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/01-dispatcher
     ${CMAKE_SOURCE_DIR}/src/04-timer
-    ${CMAKE_SOURCE_DIR}/src/02-ipc)
+    ${CMAKE_SOURCE_DIR}/src/02-ipc
+    ${CMAKE_SOURCE_DIR}/src/05-device-io)
 
 add_executable(test_with unit/test_with.cc)
 target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS})
@@ -50,3 +51,17 @@ target_include_directories(test_ipc_mech PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_ipc_mech)
+
+add_executable(test_stio_pure unit/test_stio_pure.cc)
+target_link_libraries(test_stio_pure PRIVATE ${DOLL_TEST_LIBS} stio)
+target_include_directories(test_stio_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fake_pcm.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_stio_pure)
+
+add_executable(test_stio_mech mech/test_stio_mech.cc)
+target_link_libraries(test_stio_mech PRIVATE ${DOLL_TEST_LIBS} stio ipc tmr disp)
+target_include_directories(test_stio_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h / common/fake_pcm.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_stio_mech)

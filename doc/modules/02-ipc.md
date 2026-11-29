@@ -273,6 +273,7 @@ void      skip_ring_seq(Ipc&, PeerId, uint64_t);// 白盒：该对端环 seq 跳
 | `respond(Ipc&, to, id, msg, err)` | 协议 | 任意线程 | 回响应：头里填 `request_id` 与 `error_code` |
 | `notify(Ipc&, to, msg)` | 协议 | 任意线程 | 单向通知：`request_id = 0`，不登记不等待 |
 | `write_data(Ipc&, to, bytes)` | 传输 | 任意线程 | 写环（SPSC 布局，同环多线程写由 02 写侧自旋锁收敛）；环满返回 `false`，调用方决定重试/丢弃；空→非空写 eventfd |
+| `take_data(Ipc&, to, timeout_ns)` | 传输 | 读端单线程 | 拉取式读块（播放线程用）：首调把该环转拉取态——`on_wake` 只唤醒不投 `kTypeIpcDataReady`（与事件路按环二选一）；阻塞至有块或超时（0 = 即查即返），空 = `nullopt`；调用方须在 `stop` 前停净 |
 | `release(Ipc&, view)` | 传输 | 读端单线程 | 归还块视图，此刻才 `consume`，槽位方可复用（SPSC 单消费者，见规则"数据面"） |
 | `stop(Ipc&)` | — | 停机时 | 摘请求表（未决请求 `kBroken` 回填）→ 关连接拆环；之后门面调用一律拒绝（`live`） |
 | `block(Ipc&, view)` | 传输 | 读端单线程 | 数据面块切面（`Aspect` 值：state = Ipc + 块视图）；本体只读 `data/len`，`exit` 恒 `release()`（已声明，定义待落地） |

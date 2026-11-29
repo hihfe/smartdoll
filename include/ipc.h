@@ -15,10 +15,14 @@
 //     ticket 传空 timer，本体拿号后自挂 tmr::after（settle 的 close_entry 按 e.th 照样撤）。
 //   · eventfd 唤醒取保守形：读者未取到本块即醒（doc"空→非空"的扩形，闭合"读者追赶中
 //     错过唤醒、尾块滞留到下一 put"的窗口），见 ipc_internal.h 的 ShmRing 注。
+//   · take_data 拉取门面（05 播放线程用，doc 门面清单漏列）：首调将该对端环转拉取态——
+//     on_wake 不再投 kTypeIpcDataReady，块只经 take_data 交付（阻塞至有块或超时）。
+//     与事件路按环二选一（拉取态不回退）；调用方须在 ipc::stop 前停净（同 release 读端约定）。
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -134,6 +138,8 @@ void      respond(Ipc&, PeerId to, RequestId, IpcMessage, int32_t err);         
 void      notify(Ipc&, PeerId to, IpcMessage);                                     // 单向通知：id = 0，不登记不等待
 bool      write_data(Ipc&, PeerId to, std::span<const std::byte>);                 // 写环，环满返回 false
 void      release(Ipc&, DataBlockView&);                                           // 归还即 consume
+std::optional<DataBlockView> take_data(Ipc&, PeerId to, uint64_t timeout_ns);      // 拉取式读块（05 播放线程）：该环转拉取态，
+                                                                                  // 阻塞至有块或超时（0 = 即查即返），空 = nullopt
 void      stop(Ipc&);                                                              // 资源死：摘请求表（未决 kBroken 回填）
                                                                             // → 关连接拆环，之后门面调用一律拒绝（live）
 
