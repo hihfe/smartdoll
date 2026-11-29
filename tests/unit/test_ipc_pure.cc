@@ -35,8 +35,8 @@ bool wake_pending(int fd) {
 }
 
 uint64_t drain_wake(int fd) {
-    uint64_t v = 0;
-    return ::read(fd, &v, sizeof v) == ssize_t(sizeof v) ? v : 0;
+    uint64_t value = 0;
+    return ::read(fd, &value, sizeof value) == ssize_t(sizeof value) ? value : 0;
 }
 
 }  // namespace

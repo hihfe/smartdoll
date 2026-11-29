@@ -128,11 +128,11 @@ R chain(F& f, void** psubject, A& a, As&... as) {
 }
 
 template <class Tup, std::size_t... Asp, std::size_t Body>
-decltype(auto) invoke_all(Tup& t, std::index_sequence<Asp...>, std::index_sequence<Body>) {
+decltype(auto) invoke_all(Tup& tuple, std::index_sequence<Asp...>, std::index_sequence<Body>) {
     using FD = std::remove_reference_t<std::tuple_element_t<Body, Tup>>;
     using R  = typename body_result<FD>::type;
     void* subject = nullptr;
-    return chain<R>(std::get<Body>(t), &subject, std::get<Asp>(t)...);
+    return chain<R>(std::get<Body>(tuple), &subject, std::get<Asp>(tuple)...);
 }
 
 }  // namespace with_detail
@@ -141,8 +141,8 @@ decltype(auto) invoke_all(Tup& t, std::index_sequence<Asp...>, std::index_sequen
 template <class... Ts>
 decltype(auto) with(Ts&&... ts) {
     static_assert(sizeof...(Ts) >= 1, "with: 至少收一个本体（末位）");
-    auto t = std::forward_as_tuple(std::forward<Ts>(ts)...);
-    return with_detail::invoke_all(t,
+    auto args = std::forward_as_tuple(std::forward<Ts>(ts)...);
+    return with_detail::invoke_all(args,
         std::make_index_sequence<sizeof...(Ts) - 1>{},
         std::index_sequence<sizeof...(Ts) - 1>{});
 }
@@ -182,11 +182,11 @@ concept Ledger = requires { typename T::entry_type; typename T::id_type; };
 
 // live(x)：stop 后一律拒绝——enter 查 stopped，无 exit
 template <Stoppable R>
-Aspect live(R& x) {
+Aspect live(R& target) {
     return Aspect{
-        &x,
-        [](void* s) -> Outcome {
-            return static_cast<R*>(s)->stopped() ? Outcome::kReject : Outcome::kEnter;
+        &target,
+        [](void* state) -> Outcome {
+            return static_cast<R*>(state)->stopped() ? Outcome::kReject : Outcome::kEnter;
         },
         nullptr,
         "live",
@@ -202,11 +202,11 @@ template <class Entry>
 concept ThField = requires (Entry& e) { e.th; };
 
 template <class Tab>
-void close_entry(Tab& tab, typename Tab::entry_type& e, Timer* t) {   // 结案销账 + 撤超时 + 归零才销毁
+void close_entry(Tab& tab, typename Tab::entry_type& entry, Timer* timer) {   // 结案销账 + 撤超时 + 归零才销毁
     using Entry = typename Tab::entry_type;
     if constexpr (ThField<Entry>)
-        if (t && e.th) { tmr::cancel(*t, e.th); e.th = 0; }
-    if (--e.inflight <= 0) tab.erase(e);
+        if (timer && entry.th) { tmr::cancel(*timer, entry.th); entry.th = 0; }
+    if (--entry.inflight <= 0) tab.erase(entry);
 }
 
 template <class Tab>
@@ -225,39 +225,41 @@ struct Ticket : Aspect {
         int             ue = 0;          // enter 时的异常展开计数（判本体是否抛出）
     } ctx;
 
-    Ticket(Tab& tab, Entry e, const OpPolicy& r, Timer* t, uint64_t ns, Event tpl)
-        : ctx{&tab, std::move(e), &r, t, ns, std::move(tpl), this} {
+    Ticket(Tab& tab, Entry entry, const OpPolicy& row, Timer* timer, uint64_t timeout_ns,
+           Event tpl)
+        : ctx{&tab, std::move(entry), &row, timer, timeout_ns, std::move(tpl), this} {
         state = &ctx;
         enter = &Ticket::enter_fn;
         exit  = &Ticket::exit_fn;
         name  = "ticket";
     }
 
-    static Outcome enter_fn(void* s) {
-        auto& c = *static_cast<Ctx*>(s);
-        c.ue = std::uncaught_exceptions();
-        c.entry.id = c.tab->alloc_id();                    // ticket：登记本单（发号）
-        c.entry.inflight = 1;
-        c.reg = &c.tab->insert(std::move(c.entry));
-        c.asp->subject = c.reg;                            // 本体收登记后条目
+    static Outcome enter_fn(void* state) {
+        auto& ctx = *static_cast<Ctx*>(state);
+        ctx.ue = std::uncaught_exceptions();
+        ctx.entry.id = ctx.tab->alloc_id();                    // ticket：登记本单（发号）
+        ctx.entry.inflight = 1;
+        ctx.reg = &ctx.tab->insert(std::move(ctx.entry));
+        ctx.asp->subject = ctx.reg;                            // 本体收登记后条目
         if constexpr (ThField<Entry>) {
-            if (c.timer && c.row->timeout_src != TimeoutSrc::kNone) {
-                uint64_t ns = c.row->timeout_src == TimeoutSrc::kSpec ? c.row->timeout_ns
-                                                                     : c.timeout_ns;
-                c.reg->th = tmr::after(*c.timer, ns, c.tpl);   // 按行挂超时
+            if (ctx.timer && ctx.row->timeout_src != TimeoutSrc::kNone) {
+                uint64_t timeout_ns =
+                    ctx.row->timeout_src == TimeoutSrc::kSpec ? ctx.row->timeout_ns
+                                                              : ctx.timeout_ns;
+                ctx.reg->th = tmr::after(*ctx.timer, timeout_ns, ctx.tpl);   // 按行挂超时
             }
         } else {
-            assert(!c.timer || c.row->timeout_src == TimeoutSrc::kNone);   // 协议：挂超时的表必带 th
+            assert(!ctx.timer || ctx.row->timeout_src == TimeoutSrc::kNone);   // 协议：挂超时的表必带 th
         }
         return Outcome::kEnter;
     }
 
-    static void exit_fn(void* s) {
-        auto& c = *static_cast<Ctx*>(s);
-        if (std::uncaught_exceptions() > c.ue) close(c);   // 失败收口：正常路归 settle
+    static void exit_fn(void* state) {
+        auto& ctx = *static_cast<Ctx*>(state);
+        if (std::uncaught_exceptions() > ctx.ue) close(ctx);   // 失败收口：正常路归 settle
     }
 
-    static void close(Ctx& c) { close_entry(*c.tab, *c.reg, c.timer); }
+    static void close(Ctx& ctx) { close_entry(*ctx.tab, *ctx.reg, ctx.timer); }
 };
 
 template <class Tab, class Key>
@@ -273,33 +275,33 @@ struct Settle : Aspect {
         Entry*          found = nullptr;
     } ctx;
 
-    Settle(Tab& tab, Key key, const OpPolicy& r, Timer* t)
-        : ctx{&tab, std::move(key), &r, t, this} {
+    Settle(Tab& tab, Key key, const OpPolicy& row, Timer* timer)
+        : ctx{&tab, std::move(key), &row, timer, this} {
         state = &ctx;
         enter = &Settle::enter_fn;
         exit  = &Settle::exit_fn;
         name  = "settle";
     }
 
-    static Outcome enter_fn(void* s) {
-        auto& c = *static_cast<Ctx*>(s);
-        Entry* e = c.tab->find(c.key);                     // settle：查条目
+    static Outcome enter_fn(void* state) {
+        auto& ctx = *static_cast<Ctx*>(state);
+        Entry* e = ctx.tab->find(ctx.key);                     // settle：查条目
         if (e && is_cancelled(*e)) {                       // 作废 = 迅到：就地收口（拒绝处置）
-            close_entry(*c.tab, *e, c.timer);
+            close_entry(*ctx.tab, *e, ctx.timer);
             e = nullptr;
         }
         if (!e) {                                          // 落空 = 迅到：丢弃并计数
-            c.tab->late_drops++;
+            ctx.tab->late_drops++;
             return Outcome::kReject;
         }
-        c.found = e;
-        c.asp->subject = e;                                // 本体收查到的条目
+        ctx.found = e;
+        ctx.asp->subject = e;                                // 本体收查到的条目
         return Outcome::kEnter;
     }
 
-    static void exit_fn(void* s) {
-        auto& c = *static_cast<Ctx*>(s);
-        close_entry(*c.tab, *c.found, c.timer);
+    static void exit_fn(void* state) {
+        auto& ctx = *static_cast<Ctx*>(state);
+        close_entry(*ctx.tab, *ctx.found, ctx.timer);
     }
 
     static bool is_cancelled(const Entry& e) {
@@ -317,9 +319,9 @@ public:
         exit  = nullptr;
         name  = "backpressure";
     }
-    static Outcome enter_fn(void* s) {                     // 丢弃即计数的计数落点在入队口
-        auto& c = *static_cast<Ctx*>(s);
-        return disp::should_drop(*c.ev, disp::queue_len(*c.d)) ? Outcome::kReject
+    static Outcome enter_fn(void* state) {                     // 丢弃即计数的计数落点在入队口
+        auto& ctx = *static_cast<Ctx*>(state);
+        return disp::should_drop(*ctx.ev, disp::queue_len(*ctx.d)) ? Outcome::kReject
                                                                : Outcome::kEnter;
     }
 };
@@ -333,9 +335,9 @@ public:
         exit  = &Rearm::exit_fn;
         name  = "rearm";
     }
-    static void exit_fn(void* s) {                         // 读完成必重挂（恒执行恰好一次）
-        auto& c = *static_cast<Ctx*>(s);
-        disp::submit_op(*c.d, c.op);
+    static void exit_fn(void* state) {                         // 读完成必重挂（恒执行恰好一次）
+        auto& ctx = *static_cast<Ctx*>(state);
+        disp::submit_op(*ctx.d, ctx.op);
     }
 };
 
@@ -343,17 +345,18 @@ public:
 
 // ticket(tab, e, row, t, ns, tpl)：登记本单——发号 + 登记 + 按行挂超时（t 空 = 不挂）
 template <Ledger Tab>
-with_detail::Ticket<Tab> ticket(Tab& tab, typename Tab::entry_type e, const OpPolicy& row,
-                               Timer* t, uint64_t ns, Event tpl) {
-    return with_detail::Ticket<Tab>{tab, std::move(e), row, t, ns, std::move(tpl)};
+with_detail::Ticket<Tab> ticket(Tab& tab, typename Tab::entry_type entry, const OpPolicy& row,
+                               Timer* timer, uint64_t timeout_ns, Event tpl) {
+    return with_detail::Ticket<Tab>{tab, std::move(entry), row, timer, timeout_ns,
+                                    std::move(tpl)};
 }
 
 // settle(tab, key, row, t = 空)：结案本单——查条目 + 收口（撤超时要 t）
 template <Ledger Tab, class Key>
 with_detail::Settle<Tab, std::remove_reference_t<Key>>
-settle(Tab& tab, Key&& key, const OpPolicy& row, Timer* t = nullptr) {
+settle(Tab& tab, Key&& key, const OpPolicy& row, Timer* timer = nullptr) {
     return with_detail::Settle<Tab, std::remove_reference_t<Key>>{
-        tab, std::forward<Key>(key), row, t};
+        tab, std::forward<Key>(key), row, timer};
 }
 
 // backpressure(d, ev)：背压判定——查 ev.def 的 qos 行（行指针随事件，调用点可见）

@@ -62,15 +62,15 @@ ShmHead* head_of(void* map) { return static_cast<ShmHead*>(map); }
 std::byte* area_of(void* map) { return static_cast<std::byte*>(map) + sizeof(ShmHead); }
 
 // 02 号段行查询：type → 策略行（行随事件，查无 = 空 = 背压按 kBlock）
-const EventDef* row_of(EventType t) {
-    if (t == kTypeIpcRequest)   return &kTypeIpcRequest;
-    if (t == kTypeIpcResponse)  return &kTypeIpcResponse;
-    if (t == kTypeIpcNotify)    return &kTypeIpcNotify;
-    if (t == kTypeIpcDataReady) return &kTypeIpcDataReady;
-    if (t == kTypeIpcBroken)    return &kTypeIpcBroken;
-    if (t == kTypeIpcTimeout)   return &kTypeIpcTimeout;
-    if (t == kTypeIpcDataLost)  return &kTypeIpcDataLost;
-    if (t == kTypeIpcReconnect) return &kTypeIpcReconnect;
+const EventDef* row_of(EventType type) {
+    if (type == kTypeIpcRequest)   return &kTypeIpcRequest;
+    if (type == kTypeIpcResponse)  return &kTypeIpcResponse;
+    if (type == kTypeIpcNotify)    return &kTypeIpcNotify;
+    if (type == kTypeIpcDataReady) return &kTypeIpcDataReady;
+    if (type == kTypeIpcBroken)    return &kTypeIpcBroken;
+    if (type == kTypeIpcTimeout)   return &kTypeIpcTimeout;
+    if (type == kTypeIpcDataLost)  return &kTypeIpcDataLost;
+    if (type == kTypeIpcReconnect) return &kTypeIpcReconnect;
     return nullptr;
 }
 
@@ -80,22 +80,22 @@ constexpr size_t kReadChunk = 4096;     // 每次 UDS 读的粒度（分帧状�
 constexpr size_t kRingBytes = 1u << 16; // 每环 64KiB（数据面薄层，环满交调用方处置）
 
 struct SpinLock {                       // 写侧收敛（同环多线程 write_data 串行）
-    std::atomic_flag f = ATOMIC_FLAG_INIT;
-    void lock() { while (f.test_and_set(std::memory_order_acquire)) {} }
-    void unlock() { f.clear(std::memory_order_release); }
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    void lock() { while (flag.test_and_set(std::memory_order_acquire)) {} }
+    void unlock() { flag.clear(std::memory_order_release); }
 };
 
 // 合成响应（与响应同形）：超时 / kBroken / kTooLarge 都走这一形，业务只见 error_code
 Event make_err_event(RequestId id, PipeId reply, int32_t err, uint64_t now_ns) {
-    IpcMessageView v;
-    v.from = 0;                          // 合成事件：source 保留值 0
-    v.head = IpcHeader{0, 0, uint16_t(EventType(kTypeIpcResponse)), id, 0, err, 0};
+    IpcMessageView view;
+    view.from = 0;                       // 合成事件：source 保留值 0
+    view.head = IpcHeader{0, 0, uint16_t(EventType(kTypeIpcResponse)), id, 0, err, 0};
     Event ev{};
     ev.type = kTypeIpcResponse;
     ev.source = 0;
     ev.pipe = reply;
     ev.ts_ns = now_ns;
-    ev.payload = std::move(v);
+    ev.payload = std::move(view);
     ev.def = &kTypeIpcResponse;
     return ev;
 }
@@ -121,12 +121,12 @@ struct PeerRecord {                     // 每对端一份（unique_ptr 持有�
     int    fd = -1;
     bool   dead = false;
 
-    OpCtx  read_op{};                   // 常驻读单原型（buf 指 rbuf，完成即重挂）
-    std::array<std::byte, kReadChunk> rbuf{};
-    std::vector<std::byte> acc;         // InboundFrame 的落地形：粘包/半包累积缓冲（inbox 单线程）
+    OpCtx  read_op{};                   // 常驻读单原型（buf 指 read_buf，完成即重挂）
+    std::array<std::byte, kReadChunk> read_buf{};
+    std::vector<std::byte> inbound_acc; // InboundFrame 的落地形：粘包/半包累积缓冲（inbox 单线程）
 
     std::mutex wmu;                     // 写队列收敛（request/respond/notify 任意线程）
-    std::vector<std::byte> wbuf;        // 在飞写缓冲（仅 writing=false 时可换，防写单读悬垂）
+    std::vector<std::byte> write_buf;   // 在飞写缓冲（仅 writing=false 时可换，防写单读悬垂）
     std::deque<std::vector<std::byte>> wq;
     bool writing = false;
 };
@@ -145,8 +145,8 @@ struct RingRecord {                     // 每环一份（本阶段每对端一�
     std::condition_variable cv;
     bool pull = false;                  // 拉取态：on_wake 只唤醒不投 DataReady（首调 take_data 置位，不回退）
 
-    RingRecord(RingId i, PeerId p, PipeId dv, size_t cap)
-        : id(i), peer(p), deliver(dv), ring(cap) {}
+    RingRecord(RingId ring_id, PeerId peer_id, PipeId deliver_pipe, size_t capacity)
+        : id(ring_id), peer(peer_id), deliver(deliver_pipe), ring(capacity) {}
 };
 
 struct RequestEntry {                   // 请求表条目（Ledger 条目协议：id/inflight/cancelled/th）
@@ -202,7 +202,8 @@ struct RequestTable {                   // request_id → RequestEntry（Ledger 
 
 class Ipc {                             // 资源聚合体：生死归 create/stop，操作全在门面自由函数
 public:
-    Ipc(Dispatcher& d_, Timer& t_) : d(d_), timer(t_) {}
+    Ipc(Dispatcher& dispatcher, Timer& timer_endpoint)
+        : d(dispatcher), timer(timer_endpoint) {}
 
     PipeId      inbox = kNoPipe;        // 02 收件管道：01 投回的 IO 完成 / Wake / 错误，内部超时也进这
     Dispatcher& d;
@@ -234,46 +235,54 @@ namespace ipc {
 
 // ===== 纯函数 =====
 
-IpcError check_header(const IpcHeader& h) {
-    if (h.magic != kIpcMagic) return IpcError::kBadMagic;
-    if (h.version != kIpcVersion) return IpcError::kUnsupported;
-    if (h.type < uint16_t(kIpc) || h.type >= uint16_t(kIpc) + 100) return IpcError::kUnsupported;
-    if (h.payload_len > kMaxPayload) return IpcError::kTooLarge;
+IpcError check_header(const IpcHeader& header) {
+    if (header.magic != kIpcMagic) return IpcError::kBadMagic;
+    if (header.version != kIpcVersion) return IpcError::kUnsupported;
+    if (header.type < uint16_t(kIpc) || header.type >= uint16_t(kIpc) + 100) {
+        return IpcError::kUnsupported;
+    }
+    if (header.payload_len > kMaxPayload) return IpcError::kTooLarge;
     return IpcError::kOk;
 }
 
-std::expected<IpcMessage, IpcError> decode_frame(std::span<const std::byte> f) {
-    if (f.size() < sizeof(IpcHeader)) return std::unexpected(IpcError::kBadMagic);
-    IpcHeader h{};
-    std::memcpy(&h, f.data(), sizeof h);
-    if (auto e = check_header(h); e != IpcError::kOk) return std::unexpected(e);   // 先验头，再信长度
-    if (f.size() != sizeof(IpcHeader) + h.payload_len) return std::unexpected(IpcError::kBadMagic);
-    IpcMessage m;
-    m.head = h;
-    m.body.assign(reinterpret_cast<const char*>(f.data()) + sizeof(IpcHeader), h.payload_len);
-    return m;
+std::expected<IpcMessage, IpcError> decode_frame(std::span<const std::byte> frame) {
+    if (frame.size() < sizeof(IpcHeader)) return std::unexpected(IpcError::kBadMagic);
+    IpcHeader header{};
+    std::memcpy(&header, frame.data(), sizeof header);
+    if (auto err = check_header(header); err != IpcError::kOk) {
+        return std::unexpected(err);                  // 先验头，再信长度
+    }
+    if (frame.size() != sizeof(IpcHeader) + header.payload_len) {
+        return std::unexpected(IpcError::kBadMagic);
+    }
+    IpcMessage message;
+    message.head = header;
+    message.body.assign(reinterpret_cast<const char*>(frame.data()) + sizeof(IpcHeader),
+                        header.payload_len);
+    return message;
 }
 
-std::vector<std::byte> encode_frame(const IpcMessage& m) {
-    IpcHeader h = m.head;
-    h.magic = kIpcMagic;                    // 盖章：指纹/版本/长度由编码侧定死
-    h.version = kIpcVersion;
-    h.payload_len = uint32_t(m.body.size());
-    std::vector<std::byte> out(sizeof(IpcHeader) + m.body.size());
-    std::memcpy(out.data(), &h, sizeof h);
-    if (!m.body.empty())
-        std::memcpy(out.data() + sizeof(IpcHeader), m.body.data(), m.body.size());
+std::vector<std::byte> encode_frame(const IpcMessage& message) {
+    IpcHeader header = message.head;
+    header.magic = kIpcMagic;               // 盖章：指纹/版本/长度由编码侧定死
+    header.version = kIpcVersion;
+    header.payload_len = uint32_t(message.body.size());
+    std::vector<std::byte> out(sizeof(IpcHeader) + message.body.size());
+    std::memcpy(out.data(), &header, sizeof header);
+    if (!message.body.empty()) {
+        std::memcpy(out.data() + sizeof(IpcHeader), message.body.data(), message.body.size());
+    }
     return out;
 }
 
-Event to_event(const IpcMessage& m, PeerId from, PipeId to, uint64_t now_ns) {
+Event to_event(const IpcMessage& message, PeerId from, PipeId to, uint64_t now_ns) {
     Event ev{};
-    ev.type = m.head.type;                   // 线上 type 与 Event.type 同值
+    ev.type = message.head.type;             // 线上 type 与 Event.type 同值
     ev.source = from;                        // PeerId 即 SourceId（寻址约定）
     ev.pipe = to;
     ev.ts_ns = now_ns;
-    ev.payload = IpcMessageView{from, m.head, m.body};
-    ev.def = row_of(m.head.type);
+    ev.payload = IpcMessageView{from, message.head, message.body};
+    ev.def = row_of(message.head.type);
     return ev;
 }
 
@@ -313,19 +322,19 @@ ShmRing::~ShmRing() {
     if (efd_ >= 0) ::close(efd_);
 }
 
-ShmRing::ShmRing(ShmRing&& o) noexcept
-    : map_(std::exchange(o.map_, nullptr)), map_size_(std::exchange(o.map_size_, 0)),
-      memfd_(std::exchange(o.memfd_, -1)), efd_(std::exchange(o.efd_, -1)) {}
+ShmRing::ShmRing(ShmRing&& other) noexcept
+    : map_(std::exchange(other.map_, nullptr)), map_size_(std::exchange(other.map_size_, 0)),
+      memfd_(std::exchange(other.memfd_, -1)), efd_(std::exchange(other.efd_, -1)) {}
 
-ShmRing& ShmRing::operator=(ShmRing&& o) noexcept {
-    if (this == &o) return *this;
+ShmRing& ShmRing::operator=(ShmRing&& other) noexcept {
+    if (this == &other) return *this;
     if (map_) ::munmap(map_, map_size_);
     if (memfd_ >= 0) ::close(memfd_);
     if (efd_ >= 0) ::close(efd_);
-    map_ = std::exchange(o.map_, nullptr);
-    map_size_ = std::exchange(o.map_size_, 0);
-    memfd_ = std::exchange(o.memfd_, -1);
-    efd_ = std::exchange(o.efd_, -1);
+    map_ = std::exchange(other.map_, nullptr);
+    map_size_ = std::exchange(other.map_size_, 0);
+    memfd_ = std::exchange(other.memfd_, -1);
+    efd_ = std::exchange(other.efd_, -1);
     return *this;
 }
 
@@ -365,15 +374,15 @@ bool ShmRing::put(std::span<const std::byte> data) {
 }
 
 DataBlockView ShmRing::peek() {
-    DataBlockView v{nullptr, 0, 0, 0, 0, 0};
-    if (!map_) return v;
+    DataBlockView block_view{nullptr, 0, 0, 0, 0, 0};
+    if (!map_) return block_view;
     auto* h = head_of(map_);
     const size_t cap = map_size_ - sizeof(ShmHead);
     auto* base = area_of(map_);
     const uint64_t w = std::atomic_ref<uint64_t>(h->write).load(std::memory_order_seq_cst);
     for (;;) {
         const uint64_t d = std::atomic_ref<uint64_t>(h->deliver).load(std::memory_order_relaxed);
-        if (d == w) { v.pos = d; return v; }  // 取尽：空视图
+        if (d == w) { block_view.pos = d; return block_view; }  // 取尽：空视图
         const size_t off = size_t(d % cap);
         FrameHead fh;
         std::memcpy(&fh, base + off, sizeof fh);   // 头 16 对齐不跨尾
@@ -382,29 +391,29 @@ DataBlockView ShmRing::peek() {
                                                         std::memory_order_seq_cst);
             continue;
         }
-        v.data = base + off + sizeof(FrameHead);   // 零拷贝直达共享内存
-        v.len = fh.len;
-        v.seq = fh.seq;
-        v.pos = d;
+        block_view.data = base + off + sizeof(FrameHead);   // 零拷贝直达共享内存
+        block_view.len = fh.len;
+        block_view.seq = fh.seq;
+        block_view.pos = d;
         std::atomic_ref<uint64_t>(h->deliver).store(d + frame_size(fh.len),
                                                     std::memory_order_seq_cst);   // 只投不摘
-        return v;
+        return block_view;
     }
 }
 
-void ShmRing::consume(const DataBlockView& v) {
-    if (!map_ || v.data == nullptr) return;
+void ShmRing::consume(const DataBlockView& block_view) {
+    if (!map_ || block_view.data == nullptr) return;
     auto* h = head_of(map_);
-    const uint64_t nc = v.pos + frame_size(v.len);   // 按块归还（跨尾时一并越过填充帧）
+    const uint64_t next_consume = block_view.pos + frame_size(block_view.len);   // 按块归还
     const uint64_t c = std::atomic_ref<uint64_t>(h->consume).load(std::memory_order_relaxed);
-    if (nc > c)   // 单消费者：乱序/重复 release 不回退游标
-        std::atomic_ref<uint64_t>(h->consume).store(nc, std::memory_order_release);
+    if (next_consume > c)   // 单消费者：乱序/重复 release 不回退游标
+        std::atomic_ref<uint64_t>(h->consume).store(next_consume, std::memory_order_release);
 }
 
-void ShmRing::skip_seq(uint64_t n) {
+void ShmRing::skip_seq(uint64_t count) {
     if (!map_) return;
     std::atomic_ref<uint64_t>(head_of(map_)->next_seq)
-        .fetch_add(n, std::memory_order_relaxed);
+        .fetch_add(count, std::memory_order_relaxed);
 }
 
 int ShmRing::wake_fd() const { return efd_; }
@@ -435,8 +444,8 @@ OpCtx make_read_op(Ipc& ip, PeerRecord& rec) {
     op.fd = rec.fd;
     op.source = rec.id;                    // 事件回来 ev.source 直接当 PeerId（域看 source）
     op.pipe = ip.inbox;
-    op.buf = rec.rbuf.data();
-    op.len = rec.rbuf.size();
+    op.buf = rec.read_buf.data();
+    op.len = rec.read_buf.size();
     op.row = &kOpUringIo;
     return op;
 }
@@ -471,15 +480,15 @@ bool queue_frame(Ipc& ip, PeerId to, std::vector<std::byte> frame) {
     std::lock_guard lk(rec->wmu);
     if (rec->fd < 0) return false;
     if (rec->writing) { rec->wq.push_back(std::move(frame)); return true; }
-    rec->wbuf = std::move(frame);
+    rec->write_buf = std::move(frame);
     rec->writing = true;
     OpCtx op{};
     op.kind = IoKind::kSocketWrite;
     op.fd = rec->fd;
     op.source = rec->id;
     op.pipe = ip.inbox;
-    op.buf = rec->wbuf.data();
-    op.len = rec->wbuf.size();
+    op.buf = rec->write_buf.data();
+    op.len = rec->write_buf.size();
     op.row = &kOpUringIo;
     disp::submit_op(ip.d, op);
     return true;
@@ -490,7 +499,7 @@ bool send_msg(Ipc& ip, PeerId to, IpcMessage msg) {
 }
 
 // 发送失败/超大负载：立即销账（撤超时 + 回填错误响应），不等请求超时
-void fill_request(Ipc& ip, RequestEntry& e, int32_t err) {
+void fail_request(Ipc& ip, RequestEntry& e, int32_t err) {
     const RequestId id = e.id;
     const PipeId reply = e.reply;
     if (e.th) { tmr::cancel(ip.timer, e.th); e.th = 0; }
@@ -548,6 +557,31 @@ void dispatch_frame(Ipc& ip, PeerId from, PipeId events, const IpcMessage& msg, 
     }
 }
 
+// 按头 payload_len 分帧（粘包/半包攒）；分帧中判定断连则返回 false
+bool drive_inbound_frames(Ipc& ip, PeerRecord& rec) {
+    for (;;) {
+        if (rec.inbound_acc.size() < sizeof(IpcHeader)) break;
+        IpcHeader header{};
+        std::memcpy(&header, rec.inbound_acc.data(), sizeof header);
+        if (auto err = check_header(header); err != IpcError::kOk) {   // 帧头非法 → 断连
+            close_peer(ip, rec.id, int32_t(err));
+            return false;
+        }
+        const size_t total = sizeof(IpcHeader) + header.payload_len;
+        if (rec.inbound_acc.size() < total) break;       // 半包：等下一读
+        auto frame = decode_frame(std::span<const std::byte>(rec.inbound_acc.data(), total));
+        if (!frame) {
+            close_peer(ip, rec.id, int32_t(frame.error()));
+            return false;
+        }
+        dispatch_frame(ip, rec.id, rec.events, *frame, clock_ns());
+        rec.inbound_acc.erase(rec.inbound_acc.begin(),
+                              rec.inbound_acc.begin() + std::ptrdiff_t(total));
+        if (rec.dead) return false;                      // 分帧中判定断连：不再读不再重挂
+    }
+    return true;
+}
+
 void on_read_done(Ipc& ip, const Event& ev) {
     PeerRecord* rec = lookup_peer(ip, ev.source);
     if (!rec) return;
@@ -556,25 +590,9 @@ void on_read_done(Ipc& ip, const Event& ev) {
         close_peer(ip, ev.source, 0);
         return;
     }
-    rec->acc.insert(rec->acc.end(), rec->rbuf.begin(),
-                    rec->rbuf.begin() + std::ptrdiff_t(io.bytes));
-    for (;;) {                                           // 按头 payload_len 分帧（粘包/半包攒）
-        if (rec->acc.size() < sizeof(IpcHeader)) break;
-        IpcHeader h{};
-        std::memcpy(&h, rec->acc.data(), sizeof h);
-        if (auto e = check_header(h); e != IpcError::kOk) {   // 帧头非法（坏 magic/超长）→ 断连
-            close_peer(ip, ev.source, int32_t(e));
-            return;
-        }
-        const size_t total = sizeof(IpcHeader) + h.payload_len;
-        if (rec->acc.size() < total) break;              // 半包：等下一读
-        auto frame = decode_frame(std::span<const std::byte>(rec->acc.data(), total));
-        if (!frame) { close_peer(ip, ev.source, int32_t(frame.error())); return; }
-        dispatch_frame(ip, ev.source, rec->events, *frame, clock_ns());
-        rec->acc.erase(rec->acc.begin(), rec->acc.begin() + std::ptrdiff_t(total));
-        if (rec->dead) return;                           // 分帧中判定断连：不再读不再重挂
-    }
-    if (rec->dead) return;
+    rec->inbound_acc.insert(rec->inbound_acc.end(), rec->read_buf.begin(),
+                            rec->read_buf.begin() + std::ptrdiff_t(io.bytes));
+    if (!drive_inbound_frames(ip, *rec)) return;
     disp::submit_op(ip.d, rec->read_op);                 // 读完成必重挂（rearm）
 }
 
@@ -584,7 +602,7 @@ void on_write_done(Ipc& ip, const Event& ev) {
     std::lock_guard lk(rec->wmu);
     rec->writing = false;
     if (rec->dead || rec->fd < 0 || rec->wq.empty()) { rec->wq.clear(); return; }
-    rec->wbuf = std::move(rec->wq.front());              // 写完成 → 释放发送缓冲，续下一批
+    rec->write_buf = std::move(rec->wq.front());              // 写完成 → 释放发送缓冲，续下一批
     rec->wq.pop_front();
     rec->writing = true;
     OpCtx op{};
@@ -592,8 +610,8 @@ void on_write_done(Ipc& ip, const Event& ev) {
     op.fd = rec->fd;
     op.source = rec->id;
     op.pipe = ip.inbox;
-    op.buf = rec->wbuf.data();
-    op.len = rec->wbuf.size();
+    op.buf = rec->write_buf.data();
+    op.len = rec->write_buf.size();
     op.row = &kOpUringIo;
     disp::submit_op(ip.d, op);
 }
@@ -601,12 +619,12 @@ void on_write_done(Ipc& ip, const Event& ev) {
 // 取一块（peek 不摘）：回填 ring/from、seq 对账（跳号投 DataLost）；空 = nullopt。
 // 调用方须持 rr->mu（读者互斥：drain 与 take_data 不得并发 peek 同一环）。
 std::optional<DataBlockView> take_one(Ipc& ip, RingRecord& rr) {
-    DataBlockView v = rr.ring.peek();
-    if (!v.data) return std::nullopt;
-    v.ring = rr.id;                                     // ring/from 归 RingRecord 层回填
-    v.from = rr.peer;
+    DataBlockView block_view = rr.ring.peek();
+    if (!block_view.data) return std::nullopt;
+    block_view.ring = rr.id;                            // ring/from 归 RingRecord 层回填
+    block_view.from = rr.peer;
     uint64_t lost_from = 0, lost_to = 0;
-    if (seq_gap(rr.expect, v.seq, lost_from, lost_to)) {   // seq 跳号 → 丢块区间
+    if (seq_gap(rr.expect, block_view.seq, lost_from, lost_to)) {   // seq 跳号 → 丢块区间
         Event lost{};
         lost.type = kTypeIpcDataLost;
         lost.source = rr.peer;
@@ -615,17 +633,17 @@ std::optional<DataBlockView> take_one(Ipc& ip, RingRecord& rr) {
         lost.def = &kTypeIpcDataLost;
         disp::post(ip.d, lost);
     }
-    if (v.seq >= rr.expect) rr.expect = v.seq + 1;
-    return v;
+    if (block_view.seq >= rr.expect) rr.expect = block_view.seq + 1;
+    return block_view;
 }
 
 void drain_ring(Ipc& ip, RingRecord& rr) {
-    while (auto v = take_one(ip, rr)) {
+    while (auto block_view = take_one(ip, rr)) {
         Event ready{};
         ready.type = kTypeIpcDataReady;
         ready.source = rr.peer;
         ready.pipe = rr.deliver;
-        ready.payload = *v;                             // 视图直达（零拷贝指向共享内存）
+        ready.payload = *block_view;                    // 视图直达（零拷贝指向共享内存）
         ready.def = &kTypeIpcDataReady;
         disp::post(ip.d, ready);
     }
@@ -651,18 +669,18 @@ RingRecord* ring_for(Ipc& ip, PeerId to) {
     RingId rid = ip.next_ring++;
     auto rr = std::make_unique<RingRecord>(rid, to, deliver, kRingBytes);
     RingRecord* raw = rr.get();
-    OpCtx w{};
-    w.kind = IoKind::kEventFdWake;
-    w.fd = raw->ring.wake_fd();
-    w.source = to;                                       // 非内部源 → translate 翻 kTypeWake
-    w.pipe = ip.inbox;
-    w.buf = &raw->wake_buf;
-    w.len = sizeof(raw->wake_buf);
-    w.row = &kOpUringIo;
-    raw->wake = w;
+    OpCtx wake_op{};
+    wake_op.kind = IoKind::kEventFdWake;
+    wake_op.fd = raw->ring.wake_fd();
+    wake_op.source = to;                                 // 非内部源 → translate 翻 kTypeWake
+    wake_op.pipe = ip.inbox;
+    wake_op.buf = &raw->wake_buf;
+    wake_op.len = sizeof(raw->wake_buf);
+    wake_op.row = &kOpUringIo;
+    raw->wake = wake_op;
     ip.rings.emplace(rid, std::move(rr));
     ip.tx_ring[to] = rid;
-    disp::submit_op(ip.d, w);                            // 首挂（锁外经 01 代交亦可，此处已持锁但不回取）
+    disp::submit_op(ip.d, wake_op);                      // 首挂（锁外经 01 代交亦可，此处已持锁但不回取）
     return raw;
 }
 
@@ -712,15 +730,17 @@ void on_ipc_event(Ipc& ip, const Event& ev) {
 void acceptor_loop(Ipc& ip) {                            // 专用线程：poll 监听套接字 + 退出唤醒
     for (;;) {
         const int lfd = ip.listen_fd.load();
-        const int sfd = ip.stop_fd.load();
-        if (lfd < 0 || sfd < 0) break;
-        pollfd fds[2] = {{lfd, POLLIN, 0}, {sfd, POLLIN, 0}};
-        const int r = ::poll(fds, 2, -1);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        const int stop_wake_fd = ip.stop_fd.load();
+        if (lfd < 0 || stop_wake_fd < 0) break;
+        pollfd fds[2] = {{lfd, POLLIN, 0}, {stop_wake_fd, POLLIN, 0}};
+        const int poll_ready = ::poll(fds, 2, -1);
+        if (poll_ready < 0) { if (errno == EINTR) continue; break; }
         if (fds[1].revents) break;                       // 停机唤醒
         if (fds[0].revents & POLLIN) {
-            const int cfd = ::accept(lfd, nullptr, nullptr);
-            if (cfd >= 0) register_peer(ip, cfd, ip.listen_events);   // accept → 首挂读单
+            const int client_fd = ::accept(lfd, nullptr, nullptr);
+            if (client_fd >= 0) {
+                register_peer(ip, client_fd, ip.listen_events);   // accept → 首挂读单
+            }
         }
     }
 }
@@ -751,9 +771,9 @@ void listen(Ipc& ip, const std::string& path, PipeId events) {
             return;
         }
         ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);   // acceptor 走 poll
-        const int sfd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);     // 退出唤醒
+        const int stop_wake_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);   // 退出唤醒
         ip.listen_fd = fd;
-        ip.stop_fd = sfd;
+        ip.stop_fd = stop_wake_fd;
         ip.listen_path = path;
         ip.listen_events = events;
         ip.acceptor = std::thread([&ip] { acceptor_loop(ip); });
@@ -786,12 +806,12 @@ RequestId request(Ipc& ip, PeerId to, IpcMessage msg, PipeId reply, uint64_t tim
         msg.head.request_id = id;
         msg.head.error_code = 0;
         if (msg.body.size() > kMaxPayload) {              // 超大负载：不发不等，立即销账回填
-            fill_request(ip, e, int32_t(IpcError::kTooLarge));
+            fail_request(ip, e, int32_t(IpcError::kTooLarge));
             return id;
         }
         e.th = tmr::after(ip.timer, timeout_ns, make_timeout_tpl(id, ip.inbox));
         if (!send_msg(ip, to, std::move(msg)))            // 发送失败即销账（kBroken）
-            fill_request(ip, e, int32_t(IpcError::kBroken));
+            fail_request(ip, e, int32_t(IpcError::kBroken));
         return id;
     });
 }
@@ -853,21 +873,30 @@ std::optional<DataBlockView> take_data(Ipc& ip, PeerId to, uint64_t timeout_ns) 
     return out;
 }
 
-void stop(Ipc& ip) {
-    if (!ip.running.exchange(false)) return;             // 幂等
-    const int sfd = ip.stop_fd.load();                   // ① 停 acceptor（先唤醒再等退出）
-    if (sfd >= 0) { uint64_t one = 1; (void)::write(sfd, &one, sizeof one); }
+namespace {
+
+// ① 停 acceptor：先唤醒再等线程退出
+void stop_acceptor(Ipc& ip) {
+    const int stop_wake_fd = ip.stop_fd.load();
+    if (stop_wake_fd >= 0) { uint64_t one = 1; (void)::write(stop_wake_fd, &one, sizeof one); }
     if (ip.acceptor.joinable()) ip.acceptor.join();
+}
 
-    disp::close_pipe(ip.d, ip.inbox);                    // ② 注销 inbox：等在跑的消费批收尾——
-                                                         //    此后只有本线程动账本（销账单线程化的收口）
+// ② 注销 inbox：等在跑的消费批收尾（此后只有本线程动账本）
+void close_inbox(Ipc& ip) { disp::close_pipe(ip.d, ip.inbox); }
 
-    for (auto& e : ip.pending.take_all()) {              // ③ 摘请求表：未决 kBroken 回填 + 撤超时
-        if (e.th) tmr::cancel(ip.timer, e.th);
-        disp::post(ip.d, make_err_event(e.id, e.reply, int32_t(IpcError::kBroken), clock_ns()));
+// ③ 摘请求表：未决 kBroken 回填 + 撤超时
+void fail_pending_requests(Ipc& ip) {
+    for (auto& entry : ip.pending.take_all()) {
+        if (entry.th) tmr::cancel(ip.timer, entry.th);
+        disp::post(ip.d, make_err_event(entry.id, entry.reply, int32_t(IpcError::kBroken),
+                                        clock_ns()));
     }
+}
 
-    const int lfd = ip.listen_fd.exchange(-1);           // ④ 关连接拆环
+// ④ 关连接拆环 + 清监听资源
+void close_connections(Ipc& ip) {
+    const int listen_fd = ip.listen_fd.exchange(-1);
     {
         std::lock_guard lk(ip.mu);
         for (auto& [_, rec] : ip.peers) {
@@ -877,10 +906,20 @@ void stop(Ipc& ip) {
         ip.rings.clear();
         ip.tx_ring.clear();
     }
-    if (lfd >= 0) ::close(lfd);
-    if (sfd >= 0) ::close(sfd);
-    ip.stop_fd = -1;
+    if (listen_fd >= 0) ::close(listen_fd);
+    const int stop_wake_fd = ip.stop_fd.exchange(-1);
+    if (stop_wake_fd >= 0) ::close(stop_wake_fd);
     if (!ip.listen_path.empty()) { ::unlink(ip.listen_path.c_str()); ip.listen_path.clear(); }
+}
+
+}  // namespace
+
+void stop(Ipc& ip) {
+    if (!ip.running.exchange(false)) return;             // 幂等
+    stop_acceptor(ip);
+    close_inbox(ip);
+    fail_pending_requests(ip);
+    close_connections(ip);
 }
 
 // ===== 白盒观测口（测试用） =====
@@ -907,7 +946,7 @@ size_t pending_count(Ipc& ip) { return ip.pending.size(); }
 size_t late_response_count(Ipc& ip) { return ip.pending.late_drops; }
 size_t unknown_type_count(Ipc& ip) { return ip.unknown.load(); }
 
-void skip_ring_seq(Ipc& ip, PeerId to, uint64_t n) {
+void skip_ring_seq(Ipc& ip, PeerId to, uint64_t count) {
     RingRecord* rr = nullptr;
     {
         std::lock_guard lk(ip.mu);
@@ -917,7 +956,7 @@ void skip_ring_seq(Ipc& ip, PeerId to, uint64_t n) {
             if (r != ip.rings.end()) rr = r->second.get();
         }
     }
-    if (rr) rr->ring.skip_seq(n);
+    if (rr) rr->ring.skip_seq(count);
 }
 
 }  // namespace ipc

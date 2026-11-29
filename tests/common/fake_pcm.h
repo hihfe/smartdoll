@@ -73,9 +73,9 @@ public:
         if (reads_.empty()) return 0;
         auto block = std::move(reads_.front());
         reads_.pop_front();
-        const size_t n = std::min(out.size(), block.size());
-        std::memcpy(out.data(), block.data(), n);
-        return int(n);
+        const size_t copied_bytes = std::min(out.size(), block.size());
+        std::memcpy(out.data(), block.data(), copied_bytes);
+        return int(copied_bytes);
     }
     int writei(std::span<const std::byte> in) override {
         std::lock_guard lk(mu_);

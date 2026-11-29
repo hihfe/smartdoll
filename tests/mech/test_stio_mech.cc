@@ -49,17 +49,20 @@ constexpr uint32_t kStressPeriodFrames = 4;        // 4 帧 × 1ch × 16bit = 8B
 constexpr size_t   kStressBlockBytes   = 8;
 
 // 首个不同字节的下标（长度不等时 = 较短长度）：批量断言失败可直接定位
-std::optional<size_t> first_diff(std::span<const std::byte> a, std::span<const std::byte> b) {
-    const size_t n = std::min(a.size(), b.size());
-    for (size_t i = 0; i < n; ++i)
-        if (a[i] != b[i]) return i;
-    if (a.size() != b.size()) return n;
+std::optional<size_t> first_diff(std::span<const std::byte> actual,
+                                 std::span<const std::byte> expected) {
+    const size_t common_bytes = std::min(actual.size(), expected.size());
+    for (size_t i = 0; i < common_bytes; ++i)
+        if (actual[i] != expected[i]) return i;
+    if (actual.size() != expected.size()) return common_bytes;
     return std::nullopt;
 }
 
-std::string diff_context(const std::optional<size_t>& diff, size_t got, size_t fed) {
+std::string diff_context(const std::optional<size_t>& diff, size_t actual_bytes,
+                         size_t expected_bytes) {
     return "首个差异下标=" + (diff ? std::to_string(*diff) : std::string("无")) +
-           "，got=" + std::to_string(got) + "B，fed=" + std::to_string(fed) + "B";
+           "，got=" + std::to_string(actual_bytes) + "B，fed=" +
+           std::to_string(expected_bytes) + "B";
 }
 
 // 环回 harness：一个 Ipc 同时 listen + connect（双端同进程），外加 05 门面资源与事件盒。
@@ -88,9 +91,9 @@ struct StioHarness {
     }
 
     std::optional<Event> find(EventType type, size_t skip = 0) const {
-        size_t n = 0;
+        size_t matched = 0;
         for (auto& e : box.all())
-            if (e.type == type && n++ == skip) return e;
+            if (e.type == type && matched++ == skip) return e;
         return std::nullopt;
     }
 };

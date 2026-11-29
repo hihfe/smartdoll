@@ -51,9 +51,9 @@ struct IpcHarness {
 
     // 取第 skip 个指定类型的事件
     std::optional<Event> find(EventType t, size_t skip = 0) const {
-        size_t n = 0;
+        size_t matched = 0;
         for (auto& e : box.all())
-            if (e.type == t && n++ == skip) return e;
+            if (e.type == t && matched++ == skip) return e;
         return std::nullopt;
     }
 };

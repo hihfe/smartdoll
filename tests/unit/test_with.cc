@@ -44,7 +44,7 @@ Aspect probe(Probe& p, const char* name) {
 
 Outcome always_enter(void*) { return Outcome::kEnter; }
 
-struct Subject { int x; };
+struct Subject { int value; };
 
 }  // namespace
 
@@ -261,7 +261,7 @@ TEST_CASE("with：本体按址收切面实参（形参类型明写）", "[with]"
     };
     auto run_body_taking_subject_ref = [](Fx& fx) {
         Aspect a{&fx.subj, always_enter, nullptr, "s", &fx.subj};
-        fx.got = with(a, [](Subject& s) { return s.x * 2; });
+        fx.got = with(a, [](Subject& s) { return s.value * 2; });
     };
     auto expect_subject_received_by_reference = [](const Fx& fx) {
         REQUIRE(fx.got == 14);
@@ -284,7 +284,7 @@ TEST_CASE("with：subject 取最内层非空", "[with]") {
     auto run_with_two_subject_aspects = [](Fx& fx) {
         Aspect a1{nullptr, always_enter, nullptr, "outer", &fx.outer};
         Aspect a2{nullptr, always_enter, nullptr, "inner", &fx.inner};
-        fx.got = with(a1, a2, [](Subject& s) { return s.x; });
+        fx.got = with(a1, a2, [](Subject& s) { return s.value; });
     };
     auto expect_innermost_subject_wins = [](const Fx& fx) {
         REQUIRE(fx.got == 2);
@@ -439,9 +439,9 @@ struct MockTable {
         store.push_back(std::move(p));
         return *raw;
     }
-    MockEntry* find(uint64_t k) {
+    MockEntry* find(uint64_t key) {
         for (auto& x : store)
-            if (x->id == k) return x.get();
+            if (x->id == key) return x.get();
         return nullptr;
     }
     void erase(MockEntry& e) {

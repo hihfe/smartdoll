@@ -39,36 +39,36 @@ public:
     io_uring_sqe* get_sqe() { return ok_ ? io_uring_get_sqe(&ring_) : nullptr; }
 
     template <class F>
-    unsigned for_each_cqe(F&& f) {
-        unsigned head = 0, n = 0;
+    unsigned for_each_cqe(F&& visit) {
+        unsigned head = 0, count = 0;
         struct io_uring_cqe* cqe;
         io_uring_for_each_cqe(&ring_, head, cqe) {
-            f(*cqe);
-            ++n;
+            visit(*cqe);
+            ++count;
         }
-        return n;
+        return count;
     }
-    void advance(unsigned n) { io_uring_cq_advance(&ring_, n); }
-    void submit_and_wait(unsigned n) { io_uring_submit_and_wait(&ring_, n); }
+    void advance(unsigned count) { io_uring_cq_advance(&ring_, count); }
+    void submit_and_wait(unsigned count) { io_uring_submit_and_wait(&ring_, count); }
     ~Ring() {
         if (ok_) io_uring_queue_exit(&ring_);
     }
 };
 
 class MpmcQueue {            // moodycamel 薄壳
-    moodycamel::ConcurrentQueue<Event> q_;
+    moodycamel::ConcurrentQueue<Event> events_;
 
 public:
-    bool enqueue(Event&& e) { return q_.enqueue(std::move(e)); }
-    bool try_dequeue(Event& e) { return q_.try_dequeue(e); }
-    size_t size_approx() const { return q_.size_approx(); }
+    bool enqueue(Event&& event) { return events_.enqueue(std::move(event)); }
+    bool try_dequeue(Event& event) { return events_.try_dequeue(event); }
+    size_t size_approx() const { return events_.size_approx(); }
 };
 
 class ThreadPool {           // BS::thread_pool 薄壳
     BS::thread_pool pool_;
 
 public:
-    void push(std::function<void()> fn) { pool_.push_task(std::move(fn)); }
+    void push(std::function<void()> task) { pool_.push_task(std::move(task)); }
 };
 
 }  // namespace
@@ -103,11 +103,11 @@ struct OpTable {             // 01 票根账本（Ledger 协议，见 with.h）
         std::lock_guard lk(mu);
         return next_id++;
     }
-    OpCtx& insert(OpCtx e) {
-        auto p = std::make_unique<OpCtx>(std::move(e));
-        OpCtx* raw = p.get();
+    OpCtx& insert(OpCtx entry) {
+        auto owned = std::make_unique<OpCtx>(std::move(entry));
+        OpCtx* raw = owned.get();
         std::lock_guard lk(mu);
-        by_ptr.emplace(raw, std::move(p));
+        by_ptr.emplace(raw, std::move(owned));
         return *raw;
     }
     OpCtx* find(const OpCtx* key) {
@@ -155,28 +155,28 @@ uint64_t clock_ns() {
 
 namespace disp {
 
-std::optional<Event> translate(const Cqe& c, const OpCtx& ctx, uint64_t now_ns) {
-    if (c.res < 0)                                        // 内核错误码就地拦截
+std::optional<Event> translate(const Cqe& cqe, const OpCtx& ctx, uint64_t now_ns) {
+    if (cqe.res < 0)                                      // 内核错误码就地拦截
         return Event{kTypeError, ctx.source, ctx.pipe, now_ns,
-                     IoResult{-int32_t(c.res), 0}, &kTypeError};
+                     IoResult{-int32_t(cqe.res), 0}, &kTypeError};
     switch (ctx.kind) {
     case IoKind::kEventFdWake:
         if (ctx.source == kInternalWakeSource)            // 内部唤醒：只叫醒循环，丢弃
             return std::nullopt;
         return Event{kTypeWake, ctx.source, ctx.pipe, now_ns, {}, &kTypeWake};
     case IoKind::kTimerWait: {                            // 读申请单缓冲 = 8 字节 uint64 过期计数，透传不解释
-        uint64_t expirations = uint64_t(c.res);
-        if (c.res == int64_t(sizeof(uint64_t)) && ctx.buf)
+        uint64_t expirations = uint64_t(cqe.res);
+        if (cqe.res == int64_t(sizeof(uint64_t)) && ctx.buf)
             expirations = *static_cast<const uint64_t*>(ctx.buf);
         return Event{kTypeTimeout, ctx.source, ctx.pipe, now_ns, expirations, &kTypeTimeout};
     }
     case IoKind::kSocketRead:
     case IoKind::kDeviceIo:
         return Event{kTypeIoReadDone, ctx.source, ctx.pipe, now_ns,
-                     IoResult{0, size_t(c.res)}, &kTypeIoReadDone};
+                     IoResult{0, size_t(cqe.res)}, &kTypeIoReadDone};
     case IoKind::kSocketWrite:
         return Event{kTypeIoWriteDone, ctx.source, ctx.pipe, now_ns,
-                     IoResult{0, size_t(c.res)}, &kTypeIoWriteDone};
+                     IoResult{0, size_t(cqe.res)}, &kTypeIoWriteDone};
     }
     return std::nullopt;
 }
@@ -200,7 +200,7 @@ size_t drop_count(Dispatcher& d) { return d.dropped.load(); }
 
 // ===== 编排函数 =====
 
-static void drain_pipe(std::shared_ptr<Pipe> p);      // 前置声明（调度点在前）
+static void drain_pipe(std::shared_ptr<Pipe> pipe);   // 前置声明（调度点在前）
 
 void enqueue_event(Dispatcher& d, Event&& ev) {       // 入队点：backpressure 判定套在入队口
     bool ok = with(backpressure(d, ev), [&] {         // 业务：入队
@@ -248,25 +248,25 @@ void submit(Dispatcher& d, Task t) {
 PipeId open_pipe(Dispatcher& d, Consumer fn) {
     std::lock_guard lk(d.mu);
     PipeId id = d.next_pipe++;
-    auto p = std::make_shared<Pipe>();
-    p->id = id;
-    p->fn = std::move(fn);
-    d.pipes.emplace(id, std::move(p));
+    auto pipe = std::make_shared<Pipe>();
+    pipe->id = id;
+    pipe->fn = std::move(fn);
+    d.pipes.emplace(id, std::move(pipe));
     return id;
 }
 
 void close_pipe(Dispatcher& d, PipeId id) {
-    std::shared_ptr<Pipe> p;
+    std::shared_ptr<Pipe> pipe;
     {
         std::lock_guard lk(d.mu);
         auto it = d.pipes.find(id);
         if (it == d.pipes.end()) return;
-        p = it->second;
+        pipe = it->second;
         d.pipes.erase(it);
     }
-    std::unique_lock lk(p->mu);
-    p->closed = true;
-    p->cv.wait(lk, [&] { return !p->draining; });   // 等在跑的消费批收尾，防闭包悬垂
+    std::unique_lock lk(pipe->mu);
+    pipe->closed = true;
+    pipe->cv.wait(lk, [&] { return !pipe->draining; });   // 等在跑的消费批收尾，防闭包悬垂
 }
 
 void dispatch_to_pipes(Dispatcher& d) {               // 排空队列 → 按 ev.pipe 投管道
@@ -276,61 +276,61 @@ void dispatch_to_pipes(Dispatcher& d) {               // 排空队列 → 按 ev
             submit_now(d, std::any_cast<OpCtx>(ev.payload));
             continue;
         }
-        std::shared_ptr<Pipe> p;
+        std::shared_ptr<Pipe> pipe;
         {
             std::lock_guard lk(d.mu);
             auto it = d.pipes.find(ev.pipe);
-            if (it != d.pipes.end()) p = it->second;
+            if (it != d.pipes.end()) pipe = it->second;
         }
-        if (!p) { d.dropped++; continue; }            // 无主管道：丢弃并计数
+        if (!pipe) { d.dropped++; continue; }         // 无主管道：丢弃并计数
         bool schedule = false;
         {
-            std::lock_guard lk(p->mu);
-            if (p->closed) { d.dropped++; continue; }
-            p->q.push_back(std::move(ev));
-            schedule = !p->scheduled;
-            if (schedule) p->scheduled = true;
+            std::lock_guard lk(pipe->mu);
+            if (pipe->closed) { d.dropped++; continue; }
+            pipe->q.push_back(std::move(ev));
+            schedule = !pipe->scheduled;
+            if (schedule) pipe->scheduled = true;
         }
-        if (schedule) d.pool.push([p] { drain_pipe(p); });
+        if (schedule) d.pool.push([pipe] { drain_pipe(pipe); });
     }
 }
 
-static void drain_pipe(std::shared_ptr<Pipe> p) {     // 同管道消费串行：一批一任务
+static void drain_pipe(std::shared_ptr<Pipe> pipe) {  // 同管道消费串行：一批一任务
     for (;;) {
         std::vector<Event> batch;
         {
-            std::unique_lock lk(p->mu);
-            if (p->closed) { p->scheduled = false; return; }
-            batch.swap(p->q);
-            p->draining = true;
+            std::unique_lock lk(pipe->mu);
+            if (pipe->closed) { pipe->scheduled = false; return; }
+            batch.swap(pipe->q);
+            pipe->draining = true;
         }
-        for (auto& ev : batch) p->fn(ev);
+        for (auto& ev : batch) pipe->fn(ev);
         {
-            std::unique_lock lk(p->mu);
-            p->draining = false;
-            p->cv.notify_all();
-            if (p->closed || p->q.empty()) { p->scheduled = false; return; }
+            std::unique_lock lk(pipe->mu);
+            pipe->draining = false;
+            pipe->cv.notify_all();
+            if (pipe->closed || pipe->q.empty()) { pipe->scheduled = false; return; }
         }
     }
 }
 
 static void harvest_into_queue(Dispatcher& d, uint64_t now_ns) {   // 批量收割 → settle → translate → 入队
-    unsigned n = d.ring.for_each_cqe([&](const io_uring_cqe& cqe) {
+    unsigned harvested = d.ring.for_each_cqe([&](const io_uring_cqe& cqe) {
         auto* op = reinterpret_cast<OpCtx*>(cqe.user_data);
         if (!op) return;
-        Cqe c{cqe.res, cqe.user_data};
+        Cqe completion{cqe.res, cqe.user_data};
         const OpPolicy& row = op->row ? *op->row : kOpUringIo;
         if (op->kind == IoKind::kEventFdWake && op->source == kInternalWakeSource) {
             with(settle(d.ops, op, row, nullptr), rearm(d, *op), [&](OpCtx& ctx) {
-                (void)translate(c, ctx, now_ns);   // 内部唤醒：只叫醒循环，结果丢弃（读完成必重挂）
+                (void)translate(completion, ctx, now_ns);   // 内部唤醒：只叫醒循环，结果丢弃（读完成必重挂）
             });
         } else {
             with(settle(d.ops, op, row, nullptr), [&](OpCtx& ctx) {
-                if (auto ev = translate(c, ctx, now_ns)) enqueue_event(d, std::move(*ev));
+                if (auto ev = translate(completion, ctx, now_ns)) enqueue_event(d, std::move(*ev));
             });
         }
     });
-    d.ring.advance(n);
+    d.ring.advance(harvested);
 }
 
 void run(Dispatcher& d) {

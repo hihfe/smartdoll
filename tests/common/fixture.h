@@ -14,7 +14,7 @@ namespace doll::test {
 
 using Clock = std::chrono::steady_clock;
 
-inline std::chrono::milliseconds ms(int v) { return std::chrono::milliseconds(v); }
+inline std::chrono::milliseconds ms(int value) { return std::chrono::milliseconds(value); }
 
 // 带期限轮询等待：谓词成立即真，到期复核一次
 template <class Pred>
@@ -51,9 +51,9 @@ public:
 
     PipeId pipe() const { return pipe_; }
 
-    bool wait_count(size_t n, std::chrono::milliseconds timeout) {
+    bool wait_count(size_t count, std::chrono::milliseconds timeout) {
         std::unique_lock lk(mu_);
-        return cv_.wait_for(lk, timeout, [&] { return evs_.size() >= n; });
+        return cv_.wait_for(lk, timeout, [&] { return evs_.size() >= count; });
     }
 
     bool wait_type(EventType t, std::chrono::milliseconds timeout) {
@@ -72,10 +72,10 @@ public:
 
     size_t count(EventType t) const {
         std::lock_guard lk(mu_);
-        size_t n = 0;
+        size_t matched = 0;
         for (auto& e : evs_)
-            if (e.type == t) ++n;
-        return n;
+            if (e.type == t) ++matched;
+        return matched;
     }
 
 private:

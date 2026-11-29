@@ -66,7 +66,7 @@ public:
     using Handle = Heap::handle_type;
 
     Handle push(uint64_t due_ns, TimerHandle id) { return h_.push(HeapItem{due_ns, id}); }
-    void   erase(Handle hd) { h_.erase(hd); }
+    void   erase(Handle handle) { h_.erase(handle); }
     void   pop() { h_.pop(); }
     const HeapItem& top() const { return h_.top(); }
     bool   empty() const { return h_.empty(); }
@@ -93,7 +93,7 @@ struct TimerEntry {          // 一档定时器的档案（账本条目）
 
 class Timer {
 public:
-    explicit Timer(Dispatcher& d_) : d(d_) {}
+    explicit Timer(Dispatcher& dispatcher) : d(dispatcher) {}
 
     PipeId      inbox = kNoPipe;
     Dispatcher& d;
@@ -117,19 +117,19 @@ namespace tmr {
 
 // ===== 纯函数 =====
 
-uint64_t next_due(const TimerSpec& s, uint64_t due_ns) {
-    return due_ns + (s.kind == TimerSpec::kEvery ? s.every_ns : 0);
+uint64_t next_due(const TimerSpec& spec, uint64_t due_ns) {
+    return due_ns + (spec.kind == TimerSpec::kEvery ? spec.every_ns : 0);
 }
 
-bool should_skip(const TimerSpec& s, uint64_t due_ns, uint64_t now_ns, uint64_t expirations) {
-    if (s.kind != TimerSpec::kEvery || s.every_ns == 0) return false;
-    return expirations > 1 || now_ns >= due_ns + s.every_ns;   // 落后超一拍 / 过期计数 = 积压
+bool should_skip(const TimerSpec& spec, uint64_t due_ns, uint64_t now_ns, uint64_t expirations) {
+    if (spec.kind != TimerSpec::kEvery || spec.every_ns == 0) return false;
+    return expirations > 1 || now_ns >= due_ns + spec.every_ns;   // 落后超一拍 / 过期计数 = 积压
 }
 
-uint64_t skip_beats(const TimerSpec& s, uint64_t due_ns, uint64_t now_ns) {
-    if (s.kind != TimerSpec::kEvery || s.every_ns == 0 || now_ns < due_ns) return due_ns;
-    uint64_t k = (now_ns - due_ns) / s.every_ns + 1;   // 严格未来的最近拍
-    return due_ns + k * s.every_ns;
+uint64_t skip_beats(const TimerSpec& spec, uint64_t due_ns, uint64_t now_ns) {
+    if (spec.kind != TimerSpec::kEvery || spec.every_ns == 0 || now_ns < due_ns) return due_ns;
+    uint64_t k = (now_ns - due_ns) / spec.every_ns + 1;   // 严格未来的最近拍
+    return due_ns + k * spec.every_ns;
 }
 
 Event deliver_template(const Event& tpl, uint64_t now_ns) {
@@ -149,9 +149,9 @@ static void reschedule_locked(Timer& t) {          // 动堆切面的 exit 体�
     else t.tfd.set(t.heap.top_deadline());
 }
 
-static void group_remove_locked(Timer& t, GroupId g, TimerHandle h) {
-    if (!g) return;
-    auto it = t.groups.find(g);
+static void group_remove_locked(Timer& t, GroupId group, TimerHandle h) {
+    if (!group) return;
+    auto it = t.groups.find(group);
     if (it == t.groups.end()) return;
     auto& v = it->second;
     for (auto i = v.begin(); i != v.end(); ++i)
@@ -217,14 +217,14 @@ static void rearm_wait(Timer& t);   // 前置：on_timer_event 的自愈路要�
 Aspect heap(Timer& t) {
     return Aspect{
         &t,
-        [](void* s) -> Outcome {
-            static_cast<Timer*>(s)->mu.lock();
+        [](void* state) -> Outcome {
+            static_cast<Timer*>(state)->mu.lock();
             return Outcome::kEnter;
         },
-        [](void* s) {
-            Timer* x = static_cast<Timer*>(s);
-            std::lock_guard lk(x->mu, std::adopt_lock);   // 解锁恒执行（含异常路）
-            reschedule_locked(*x);                        // 动堆必重设
+        [](void* state) {
+            Timer* timer = static_cast<Timer*>(state);
+            std::lock_guard lk(timer->mu, std::adopt_lock);   // 解锁恒执行（含异常路）
+            reschedule_locked(*timer);                        // 动堆必重设
         },
         "heap",
     };
@@ -279,15 +279,15 @@ TimerPtr create(Dispatcher& d) {
     TimerPtr t(new Timer(d));
     t->tfd.init();
     t->inbox = disp::open_pipe(d, [raw = t.get()](const Event& ev) { on_timer_event(*raw, ev); });
-    OpCtx w{};
-    w.kind = IoKind::kTimerWait;
-    w.fd = t->tfd.fd();
-    w.source = kInternalWakeSource;
-    w.pipe = t->inbox;
-    w.buf = &t->expirations_buf;
-    w.len = sizeof(t->expirations_buf);
-    w.row = &kOpTimerfdRead;
-    t->wait = w;
+    OpCtx wait_op{};
+    wait_op.kind = IoKind::kTimerWait;
+    wait_op.fd = t->tfd.fd();
+    wait_op.source = kInternalWakeSource;
+    wait_op.pipe = t->inbox;
+    wait_op.buf = &t->expirations_buf;
+    wait_op.len = sizeof(t->expirations_buf);
+    wait_op.row = &kOpTimerfdRead;
+    t->wait = wait_op;
     rearm_wait(*t);                                   // 首挂（rearm 首挂点）
     return t;
 }

@@ -40,30 +40,33 @@ snd_pcm_format_t to_alsa_format(uint16_t bits) {
     }
 }
 
+// 打开并配置 PCM：任一失败（格式不识别 / 开设备 / 设参数）返回空句柄
+snd_pcm_t* open_pcm(const StreamSpec& spec) {
+    const snd_pcm_format_t fmt = to_alsa_format(spec.fmt.bits_per_sample);
+    if (fmt == SND_PCM_FORMAT_UNKNOWN) return nullptr;
+    const snd_pcm_stream_t dir =
+        spec.dir == kCapture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK;
+    snd_pcm_t* handle = nullptr;
+    if (snd_pcm_open(&handle, spec.pcm.c_str(), dir, 0) < 0) return nullptr;
+    const unsigned latency_us =
+        spec.fmt.sample_rate
+            ? unsigned(1'000'000ull * spec.fmt.period_frames / spec.fmt.sample_rate)
+            : 20'000u;
+    if (snd_pcm_set_params(handle, fmt, SND_PCM_ACCESS_RW_INTERLEAVED, spec.fmt.channels,
+                           spec.fmt.sample_rate, 1, latency_us) < 0) {
+        snd_pcm_close(handle);
+        return nullptr;
+    }
+    return handle;
+}
+
 // ===== 库薄壳：真 ALSA（snd_pcm_t 封在壳内，不出边界） =====
 class AlsaPcmShell final : public PcmShell {
 public:
     explicit AlsaPcmShell(const StreamSpec& spec)
         : frame_bytes_(size_t(spec.fmt.channels) * (spec.fmt.bits_per_sample / 8u)) {
-        if (frame_bytes_ == 0) return;
-        const snd_pcm_format_t fmt = to_alsa_format(spec.fmt.bits_per_sample);
-        if (fmt == SND_PCM_FORMAT_UNKNOWN) return;
-        const snd_pcm_stream_t dir =
-            spec.dir == kCapture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK;
-        snd_pcm_t* pcm_handle = nullptr;
-        if (snd_pcm_open(&pcm_handle, spec.pcm.c_str(), dir, 0) < 0) {
-            return;                                                   // 开壳失败 → 保持空壳
-        }
-        pcm_ = pcm_handle;
-        const unsigned latency_us =
-            spec.fmt.sample_rate
-                ? unsigned(1'000'000ull * spec.fmt.period_frames / spec.fmt.sample_rate)
-                : 20'000u;
-        if (snd_pcm_set_params(pcm_, fmt, SND_PCM_ACCESS_RW_INTERLEAVED, spec.fmt.channels,
-                               spec.fmt.sample_rate, 1, latency_us) < 0) {
-            snd_pcm_close(pcm_);
-            pcm_ = nullptr;
-        }
+        if (frame_bytes_ == 0) return;        // 非法帧长：保持空壳
+        pcm_ = open_pcm(spec);
     }
     ~AlsaPcmShell() override {
         if (pcm_) snd_pcm_close(pcm_);
