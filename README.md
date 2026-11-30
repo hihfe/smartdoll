@@ -1,0 +1,191 @@
+# 智能玩偶 · smartdoll
+
+> 一个跑在 Linux 上的智能玩偶：会听、会说、会呼吸，也会对触摸作出反应。
+
+![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
+![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
+![Build](https://img.shields.io/badge/build-CMake-064F8C)
+![Tests](https://img.shields.io/badge/tests-146%20passed-brightgreen)
+
+## 项目简介
+
+smartdoll 是一个**多进程、事件驱动**的智能玩偶系统，目标是在一块 Linux 开发板上同时跑通两条业务线：
+
+- **对话**：麦克风采集 → 语音识别（ASR）→ 大模型（LLM）→ 语音合成（TTS）→ 扬声器播放。
+- **仿生**：触摸反馈、呼吸节律、体温控制与动作输出，并能与对话状态联动。
+
+主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO、AI、对话、仿生等能力各自运行在独立子进程中。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与恢复。
+
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph HUB["主进程 · 纯中枢"]
+        direction LR
+        UR["io_uring<br/>统一完成事件"] --> Q["无锁队列"]
+        Q --> DISP["01 分发器"]
+        DISP --> POOL["线程池"]
+        POOL --> IPC["02 星型转发<br/>进程监护"]
+    end
+
+    subgraph CHILD["子进程"]
+        NET["03 网络"]
+        SIO["05 流式 IO<br/>音频 · 扬声器"]
+        TIO["05 事务 IO<br/>传感器 · 动作 · 触摸"]
+        AI["06 AI<br/>ASR · TTS · LLM"]
+        DLG["对话分支<br/>biz-dialog"]
+        BIO["仿生分支<br/>07 设备服务 + biz-bionic"]
+    end
+
+    NET -->|完成事件| UR
+    SIO -->|完成事件| UR
+    TIO -->|完成事件| UR
+    AI -->|完成事件| UR
+    DLG -->|完成事件| UR
+    BIO -->|完成事件| UR
+
+    IPC <-->|"控制面 UDS · 数据面共享内存 · 唤醒 eventfd"| CHILD
+    DLG <-->|"02 事件联动（经中枢）<br/>1000 / 1003 入 · 1050 / 1051 出"| BIO
+```
+
+### 设计要点
+
+- **Proactor 事件模型**：所有子进程的异步完成事件统一汇入 `io_uring`，经无锁队列交给分发器与线程池，避免阻塞事件循环。
+- **子进程自带底座**：每个子进程各持一套 `01 分发器 + 02 IPC + 04 定时器`，拥有独立事件循环与时间堆。
+- **控制与数据分离**：控制指令走 Unix Domain Socket；音频等大块数据走 `memfd + mmap` 共享内存环（零拷贝）；`eventfd` 只负责唤醒。
+- **定时器是进程内原语**：`04` 持有时间堆（Boost.Heap），按堆顶用 `timerfd_settime` 设时，到期完成项回到统一收货口，不设独立定时器进程。
+- **策略即数据**：事件、单据超时、错误处置、设备机制、重连退避都是注册表里的“行”，代码只查表不写分支；号段与策略在编译期用 `static_assert` 审查。
+- **机械动作收进切面**：登记、结案、撤单、重挂、背压、拦截等重复机械动作统一由 `with(切面…, 本体)` 包裹，业务 lambda 只写业务。
+
+## 模块与进度
+
+自底向上建设，每个模块一份设计文档，接口定义在 `include/`。
+
+| 层 | 模块 | 文档 | 代码状态 |
+|---|---|---|---|
+| M0 基础层 | 01 事件分发核心 | [doc/modules/01-dispatcher.md](doc/modules/01-dispatcher.md) | ✅ 已落地 |
+| M0 基础层 | 02 进程间通信（IPC） | [doc/modules/02-ipc.md](doc/modules/02-ipc.md) | ✅ 已落地 |
+| M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
+| M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 设计完成，待落地 |
+| M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | 🚧 流式侧已落地，事务侧待落地 |
+| M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | 🚧 契约与编排已落地，引擎为 mock |
+| M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | 📝 设计完成，待落地 |
+| M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
+| M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
+
+> 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS/LLM 通过注入缝接入，测试中使用 mock 引擎，真机 `sherpa-onnx` 壳后续补齐。
+
+## 目录结构
+
+```text
+.
+├── include/                 # 契约头文件（应用层唯一可见面）
+│   ├── disp.h               # 01 事件分发核心
+│   ├── ipc.h                # 02 进程间通信
+│   ├── tmr.h                # 04 定时器
+│   ├── dev.h / stio.h       # 05 设备契约与流式 IO
+│   ├── ai.h                 # 06 AI 域
+│   ├── policy.h             # 策略注册表（事件 / 单据 / 错误 / 设备 / 退避）
+│   ├── media.h              # 共享语音契约
+│   └── with.h               # 机械性切面
+├── src/
+│   ├── 01-dispatcher/
+│   ├── 02-ipc/
+│   ├── 04-timer/
+│   ├── 05-device-io/
+│   └── 06-ai/
+├── tests/
+│   ├── unit/                # 纯函数与契约测试
+│   ├── mech/                # 机制 / 并发 / 时序测试
+│   └── common/              # 夹具与假 PCM 设备
+├── doc/                     # 架构、选型、策略、测试规范与模块设计
+├── vendor/                  # 无外网环境的底座依赖落点
+└── CMakeLists.txt
+```
+
+## 快速开始
+
+### 环境要求
+
+- Ubuntu 24.04（其它 Linux 发行版需自行准备依赖）
+- `g++-13` 或支持 C++23 的编译器
+- CMake ≥ 3.20
+- Catch2 v3、ALSA 开发库、Boost 头文件
+- `liburing` 与 `moodycamel::ConcurrentQueue` 已随仓库放在 `vendor/sysroot/`，无需联网拉取
+
+```bash
+sudo apt update
+sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev
+```
+
+### 构建
+
+```bash
+cmake -S . -B build
+cmake --build build -j"$(nproc)"
+```
+
+### 测试
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+当前共 **146 条测试**，覆盖纯函数、契约审查、机制编排、并发与超时收尾，全部通过。
+
+> 若系统已安装 `liburing-dev` 与 `libconcurrentqueue-dev`，也可以改用系统包；默认构建优先使用 `vendor/sysroot/`，详见 [vendor/README.md](vendor/README.md)。
+
+## 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [doc/Architecture.md](doc/Architecture.md) | 整体架构、进程划分、业务流水线 |
+| [doc/tech-stack.md](doc/tech-stack.md) | 技术选型、依赖引入方式与放弃记录 |
+| [doc/policy.md](doc/policy.md) | 策略注册表：事件号段、超时、错误处置、设备与退避 |
+| [doc/with.md](doc/with.md) | 机械性切面：`with(切面…, 本体)` 的设计与标准切面库 |
+| [doc/media.md](doc/media.md) | 共享语音契约 `media.h` |
+| [doc/testing.md](doc/testing.md) | Arrange-Act-Assert 三段式测试规范 |
+| [doc/modules/](doc/modules/) | 各模块设计文档（职责、契约、机制、规则） |
+| [doc/bom.md](doc/bom.md) | 硬件 BOM（持续补充） |
+
+**建议阅读顺序**：`Architecture.md` → `tech-stack.md` → `policy.md` / `with.md` → 感兴趣的模块文档。
+
+## 技术栈
+
+| 领域 | 选型 |
+|---|---|
+| 语言 | C++23（文档中称为 C++24，`g++-13` 实际使用 `-std=c++23`） |
+| 构建 | CMake |
+| 异步事件 | liburing（io_uring） |
+| 无锁队列 | moodycamel::ConcurrentQueue |
+| 线程池 | BS::thread_pool |
+| 定时器 | Boost.Heap（`d_ary_heap`）+ timerfd |
+| IPC | UDS + `memfd_create`/`mmap` 共享内存 + eventfd |
+| 设备 IO | libperiphery（规划中）、ALSA |
+| AI | sherpa-onnx（规划中）、nlohmann/json |
+| 脚本扩展 | Lua + sol2（规划中） |
+| 测试 | Catch2 v3 |
+
+## 开发约定
+
+- **先文档后代码**：模块职责、契约与规则先写进 `doc/modules/`，再落实现。
+- **门面自由函数 + 资源聚合体**：应用层只见 `include/` 中的契约与 `disp::` / `ipc::` / `tmr::` 等门面，不见类与库类型。
+- **策略只增行不增分支**：新增事件/单据/错误源必须在 `policy.h` 中出行，否则编译期审查不通过。
+- **切面准入**：机械性且重复 ≥ 2 处才进 `with.h`；业务分支留在本体。
+- **测试三段式**：每个 `TEST_CASE` 的 Arrange / Act / Assert 各由一个具名 lambda 承载，详见 [doc/testing.md](doc/testing.md)。
+
+## Roadmap
+
+- [x] 01 事件分发核心 + 04 定时器 + 02 IPC
+- [x] 05 流式设备 IO（采集 / 播放 / 共享内存环）
+- [x] 06 AI 域契约、任务编排与 mock 引擎
+- [ ] 05 事务 IO（libperiphery、看门狗、事件型设备）
+- [ ] 03 网络（终端连接、LLM 文本流、重连退避）
+- [ ] 07 仿生设备服务 + biz-bionic 行为调度
+- [ ] 对话分支 biz-dialog 四步流水线
+- [ ] 主进程进程监护与拉起
+- [ ] 真机接入：sherpa-onnx、ALSA、硬件 BOM
+
+## 许可证
+
+本项目尚未指定开源许可证。如需商用或二次分发，请先联系作者。
