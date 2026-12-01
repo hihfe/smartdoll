@@ -13,6 +13,7 @@
 #include <thread>
 #include <utility>
 
+#include "trace.h"
 #include "wav_io.h"
 
 namespace doll::audio {
@@ -51,6 +52,7 @@ struct WavPcmShell::Impl {
     size_t   silence_left = 0;   // 回卷前的补静音字节数
     Clock::time_point last{};
     std::chrono::milliseconds period{20};
+    uint64_t started_ns = 0;     // DOLL_TRACE：壳生命周期起点
 };
 
 WavPcmShell::WavPcmShell(std::string path, const StreamSpec& spec, bool loop,
@@ -61,6 +63,7 @@ WavPcmShell::WavPcmShell(std::string path, const StreamSpec& spec, bool loop,
     impl_->loop = loop;
     impl_->loop_gap_ms = loop_gap_ms;
     impl_->last = Clock::now();
+    impl_->started_ns = doll::trace::now_ns();
 
     if (spec.dir == kCapture) {
         auto reader = WavReader::open(impl_->path);
@@ -81,6 +84,16 @@ WavPcmShell::WavPcmShell(std::string path, const StreamSpec& spec, bool loop,
 
 WavPcmShell::~WavPcmShell() {
     if (impl_ && impl_->writer.opened()) impl_->writer.close();
+    if (!impl_ || !doll::trace::enabled()) return;
+    const AudioFormat& fmt = impl_->spec.fmt;
+    const double bytes_per_second =
+        double(fmt.sample_rate) * double(fmt.channels) * double(fmt.bits_per_sample / 8u);
+    const uint64_t bytes = impl_->spec.dir == kCapture ? impl_->captured : impl_->written;
+    const double audio_ms =
+        bytes_per_second > 0.0 ? double(bytes) / bytes_per_second * 1000.0 : 0.0;
+    doll::trace::markf("stio", impl_->spec.dir == kCapture ? "capture" : "playback",
+                       doll::trace::now_ns(), impl_->started_ns,
+                       "bytes=%llu audio=%.1fms", (unsigned long long)bytes, audio_ms);
 }
 
 bool WavPcmShell::opened() const {

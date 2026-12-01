@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e_dialog_real：真 sherpa-onnx ASR/TTS 一轮冒烟。
 # 未设置 DOLL_SHERPA_ASR_DIR / DOLL_SHERPA_TTS_DIR 时以 77 退出（CTest SKIP）。
-# 设置但模型/库不可用时按失败处理。
+# 设置但模型/库不可用时按失败处理。DOLL_TRACE=1 输出关键步骤计时并校验其存在。
 set -euo pipefail
 
 HUB=${1:?missing doll-hub path}
@@ -14,8 +14,11 @@ fi
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+TRACE="$OUT_DIR/trace.log"
 
-"$HUB" \
+START_NS=$(date +%s%N)
+set +e
+DOLL_TRACE=1 "$HUB" \
     --in data/hello.wav \
     --out "$OUT_DIR/reply-real.wav" \
     --engine real \
@@ -23,7 +26,25 @@ mkdir -p "$OUT_DIR"
     --once \
     --timeout 120 \
     --asr-dir "$DOLL_SHERPA_ASR_DIR" \
-    --tts-dir "$DOLL_SHERPA_TTS_DIR"
+    --tts-dir "$DOLL_SHERPA_TTS_DIR" \
+    2>"$TRACE"
+RC=$?
+set -e
+END_NS=$(date +%s%N)
+
+if [[ $RC -ne 0 ]]; then
+    cat "$TRACE"
+    echo "e2e_dialog_real: doll-hub failed rc=$RC" >&2
+    exit "$RC"
+fi
+grep -E '^\[trace\]|^\[dialog\]' "$TRACE" || true
+for step in asr_ready tts_ready speech_begin asr_final llm_first tts_request tts_begin tts_first_pcm tts_done turn_archived; do
+    if ! grep -qE "(ai|dlg) ${step}" "$TRACE"; then
+        echo "e2e_dialog_real: missing trace step ${step}" >&2
+        exit 1
+    fi
+done
+echo "e2e real total $(( (END_NS - START_NS) / 1000000 )) ms"
 
 python3 - "$OUT_DIR/reply-real.wav" <<'PY'
 import math

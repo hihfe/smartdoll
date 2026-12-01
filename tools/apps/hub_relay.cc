@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "relay.h"
+#include "trace.h"
 #include "with.h"
 
 namespace doll::hub {
@@ -17,11 +18,6 @@ namespace {
 using json = nlohmann::json;
 
 constexpr uint64_t kForwardTimeoutNs = 10'000'000'000ull;
-
-bool trace_on() {
-    static const bool enabled = std::getenv("DOLL_TRACE") != nullptr;
-    return enabled;
-}
 
 uint8_t role_of_name(const std::string& name) {
     if (name == "stio") return relay::kRoleStio;
@@ -80,7 +76,7 @@ bool Relay::bind(PeerId peer, const std::string& name) {
         roles_[peer] = role;
         peers_[role] = peer;
     }
-    if (trace_on()) std::fprintf(stderr, "[relay] bind role=%u peer=%u\n", unsigned(role), peer);
+    if (doll::trace::enabled()) std::fprintf(stderr, "[relay] bind role=%u peer=%u\n", unsigned(role), peer);
     if (hook_ && !hook_(role, peer)) {
         finish(1);
         return false;
@@ -127,7 +123,7 @@ void Relay::forward_request(PeerId origin, RequestId origin_req, const std::stri
     message.body = body;
     const RequestId id = ipc::request(ipc_, target, std::move(message), inbox_, kForwardTimeoutNs);
     pending_[id] = Pending{origin, origin_req};
-    if (trace_on())
+    if (doll::trace::enabled())
         std::fprintf(stderr, "[relay] forward origin=%u req=%llu -> ai=%u hid=%llu\n", origin,
                      (unsigned long long)origin_req, target, (unsigned long long)id);
 }
@@ -152,7 +148,7 @@ void Relay::fail_pending(PeerId target, int32_t err) {
 }
 
 void Relay::on_request(const IpcMessageView& view) {
-    if (trace_on()) std::fprintf(stderr, "[relay] request from role=%u\n", unsigned(role_of(view.from)));
+    if (doll::trace::enabled()) std::fprintf(stderr, "[relay] request from role=%u\n", unsigned(role_of(view.from)));
     if (role_of(view.from) != relay::kRoleDlg) {
         IpcMessage response{};
         response.body = R"({"ok":false,"task":0})";
@@ -168,7 +164,7 @@ void Relay::on_response(const IpcMessageView& view) {
     if (it == pending_.end()) return;
     const Pending target = it->second;
     pending_.erase(it);
-    if (trace_on())
+    if (doll::trace::enabled())
         std::fprintf(stderr, "[relay] response hid=%llu err=%d body=%s\n",
                      (unsigned long long)view.head.request_id, view.head.error_code,
                      view.body.c_str());
@@ -191,7 +187,7 @@ void Relay::on_notify(const IpcMessageView& view) {
          parsed["op"].get<std::string>() == "bye")) {
         const bool ok = !parsed.contains("ok") ||
                         !parsed["ok"].is_boolean() || parsed["ok"].get<bool>();
-        if (trace_on()) std::fprintf(stderr, "[relay] bye ok=%d\n", ok ? 1 : 0);
+        if (doll::trace::enabled()) std::fprintf(stderr, "[relay] bye ok=%d\n", ok ? 1 : 0);
         finish(ok ? 0 : 1);
         return;
     }
@@ -202,7 +198,7 @@ void Relay::on_notify(const IpcMessageView& view) {
     }
     const uint8_t src = role_of(view.from);
     if (src == relay::kRoleStio || src == relay::kRoleAi) {
-        if (trace_on())
+        if (doll::trace::enabled())
             std::fprintf(stderr, "[relay] notify src=%u body=%.120s\n", unsigned(src),
                          view.body.c_str());
         send_notify(relay::kRoleDlg, view.body);
@@ -250,7 +246,7 @@ void Relay::on_broken(PeerId peer, int32_t why) {
             if (pit != peers_.end() && pit->second == peer) peers_.erase(pit);
         }
     }
-    if (trace_on()) std::fprintf(stderr, "[relay] broken peer=%u role=%u\n", peer, unsigned(role));
+    if (doll::trace::enabled()) std::fprintf(stderr, "[relay] broken peer=%u role=%u\n", peer, unsigned(role));
     if (role == relay::kRoleDlg) {
         finish(1);
         return;

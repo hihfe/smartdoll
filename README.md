@@ -154,6 +154,10 @@ ctest --test-dir build -R e2e_dialog_real --output-on-failure
 对话侧为异步 RPC 桩（客户端发任务号，asr_open 以 502 回执建流），支持多会话与
 `--capture-gap-ms`（采集回卷前静音，默认 5000 ms）驱动的多轮 demo。
 
+加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
+句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下两个脚本
+默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
+
 ### 真机 ASR / TTS（可选）
 
 06 通过 `ai::make_sherpa_asr` / `ai::make_sherpa_tts` 装配 sherpa-onnx。库与模型可放
@@ -189,6 +193,7 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 | [doc/policy.md](doc/policy.md) | 策略注册表：事件号段、超时、错误处置、设备与退避 |
 | [doc/with.md](doc/with.md) | 机械性切面：`with(切面…, 本体)` 的设计与标准切面库 |
 | [doc/media.md](doc/media.md) | 共享语音契约 `media.h` |
+| [doc/timing.md](doc/timing.md) | 链路计时：`DOLL_TRACE` 阶段耗时与读数方法 |
 | [doc/testing.md](doc/testing.md) | Arrange-Act-Assert 三段式测试规范 |
 | [doc/modules/](doc/modules/) | 各模块设计文档（职责、契约、机制、规则） |
 | [doc/bom.md](doc/bom.md) | 硬件 BOM（持续补充） |

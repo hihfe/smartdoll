@@ -26,6 +26,7 @@
 #include "ipc_internal.h"
 #include "relay.h"
 #include "tmr.h"
+#include "trace.h"
 
 extern char** environ;
 
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+    const uint64_t t_hub = doll::trace::now_ns();
     if (opt.turns == 0) opt.turns = 1;
     if (opt.sock.empty())
         opt.sock = "/tmp/doll-hub-" + std::to_string(::getpid()) + ".sock";
@@ -329,7 +331,10 @@ int main(int argc, char** argv) {
 
     if (timed_out.load()) {
         std::fprintf(stderr, "doll-hub: timed out after %u s\n", opt.timeout_s);
+        doll::trace::markf("hub", "done", doll::trace::now_ns(), t_hub, "exit=3");
         return 3;
     }
-    return router.exit_code();
+    const int exit_code = router.exit_code();
+    doll::trace::markf("hub", "done", doll::trace::now_ns(), t_hub, "exit=%d", exit_code);
+    return exit_code;
 }

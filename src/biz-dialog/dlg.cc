@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "relay.h"
+#include "trace.h"
 #include "with.h"
 
 namespace dlg {
@@ -27,6 +28,24 @@ namespace {
 using json = nlohmann::json;
 
 constexpr std::string_view kFallbackSay = "我有点没听清，再说一次好吗？";
+
+// ===== 一轮的计时点（ASR→LLM→TTS→播放） =====
+struct TurnTiming {
+    uint32_t turn = 0;
+    uint64_t speech_begin = 0;
+    uint64_t speech_end = 0;
+    uint64_t asr_final = 0;
+    uint64_t llm_first = 0;
+    uint64_t llm_done = 0;
+    uint64_t tts_req = 0;
+    uint64_t tts_begin = 0;
+    uint64_t tts_pcm = 0;
+    uint64_t tts_done = 0;
+    bool     has_llm_first = false;
+    bool     has_tts_req = false;
+    bool     has_tts_begin = false;
+    bool     has_tts_pcm = false;
+};
 
 // ===== 会话档案（纯数据，不带方法） =====
 struct DialogSession {
@@ -49,6 +68,7 @@ struct DialogSession {
     uint32_t    mic_seq = 0;
     bool        turn_active = false;
     bool        llm_done = false;
+    TurnTiming  timing;
 };
 
 DialogSession* find_by_id(Dialog&, SessionId);
@@ -266,6 +286,13 @@ void archive_turn(Dialog& g, DialogSession& s, int32_t status) {
     turn.reply = s.reply;
     turn.status = status;
     turn.t_ns = clock_ns();
+    if (doll::trace::enabled()) {
+        const uint64_t now = doll::trace::now_ns();
+        const uint64_t since = s.timing.asr_final ? s.timing.asr_final : s.timing.speech_begin;
+        doll::trace::markf("dlg", "turn_archived", now, since,
+                           "turn=%u status=%d heard=%zu reply=%zu", turn.turn_seq, status,
+                           turn.heard.size(), turn.reply.size());
+    }
     emit_turn(g, turn);
     if (!turn.heard.empty() || !turn.reply.empty()) {
         s.history.push_back(turn);
@@ -335,6 +362,14 @@ void speak_fallback(Dialog& g, DialogSession& s);
 
 bool speak(Dialog& g, DialogSession& s, std::string sentence, bool last) {
     if (g.ai == nullptr || sentence.empty()) return false;
+    if (!s.timing.has_tts_req) {
+        s.timing.has_tts_req = true;
+        s.timing.tts_req = doll::trace::now_ns();
+        const uint64_t since =
+            s.timing.llm_first ? s.timing.llm_first : s.timing.asr_final;
+        doll::trace::markf("dlg", "tts_request", s.timing.tts_req, since,
+                           "turn=%u chars=%zu", s.timing.turn, codepoints(sentence));
+    }
     emit_sentence(g, Sentence{s.id, s.llm, sentence, last});
     TtsSpec spec{};
     spec.route = s.route.kind == kRouteTerminal ? s.route.terminal
@@ -365,6 +400,14 @@ void tts_failure(Dialog& g, DialogSession& s, TaskId failed) {
 
 void begin_turn(Dialog& g, DialogSession& s, std::string heard) {
     s.heard = std::move(heard);
+    s.timing.turn = s.turn_seq;
+    s.timing.asr_final = doll::trace::now_ns();
+    if (doll::trace::enabled()) {
+        const uint64_t since =
+            s.timing.speech_end ? s.timing.speech_end : s.timing.speech_begin;
+        doll::trace::markf("dlg", "asr_final", s.timing.asr_final, since,
+                           "turn=%u heard=%zu", s.timing.turn, s.heard.size());
+    }
     s.reply.clear();
     s.sentence.acc.clear();
     s.turn_active = true;
@@ -413,6 +456,23 @@ void on_data_block(Dialog& g, const Event& ev) {
         if (expected == payload.size()) {
             // v1 本地路单扬声器：多会话共享 05 播放；按 route.spk 分流留待多设备阶段。
             const auto pcm = payload.subspan(sizeof(header));
+            if (doll::trace::enabled()) {
+                for (auto& [id, session] : g.sessions) {
+                    (void)id;
+                    if (!session.timing.has_tts_begin || session.timing.has_tts_pcm) continue;
+                    session.timing.has_tts_pcm = true;
+                    session.timing.tts_pcm = doll::trace::now_ns();
+                    const double asr_to_pcm =
+                        session.timing.asr_final
+                            ? double(session.timing.tts_pcm - session.timing.asr_final) / 1e6
+                            : -1.0;
+                    doll::trace::markf("dlg", "tts_first_pcm", session.timing.tts_pcm,
+                                       session.timing.tts_begin,
+                                       "turn=%u bytes=%zu asr_to_pcm=%.1fms",
+                                       session.timing.turn, pcm.size(), asr_to_pcm);
+                    break;
+                }
+            }
             const auto out = tag_payload(g, relay::kRoleStio, pcm);
             write_to_hub(g, out);
         }
@@ -446,6 +506,12 @@ void on_llm_delta(Dialog& g, const Event& ev) {
     const auto& delta = std::any_cast<const LlmDelta&>(ev.payload);
     DialogSession* s = find_by_task(g, delta.task);
     if (s == nullptr || s->llm != delta.task) return;
+    if (!s->timing.has_llm_first) {
+        s->timing.has_llm_first = true;
+        s->timing.llm_first = doll::trace::now_ns();
+        doll::trace::markf("dlg", "llm_first", s->timing.llm_first, s->timing.asr_final,
+                           "turn=%u", s->timing.turn);
+    }
     s->reply += delta.text;
     auto sentence = next_sentence(s->sentence, delta.text, s->spec.sentence_max);
     while (sentence) {
@@ -463,6 +529,13 @@ void on_llm_done(Dialog& g, const Event& ev) {
     if (s == nullptr || s->llm != done.task) return;
     s->llm = 0;
     s->llm_done = true;
+    s->timing.llm_done = doll::trace::now_ns();
+    if (doll::trace::enabled()) {
+        const uint64_t since =
+            s->timing.has_llm_first ? s->timing.llm_first : s->timing.asr_final;
+        doll::trace::markf("dlg", "llm_done", s->timing.llm_done, since,
+                           "turn=%u reply=%zu", s->timing.turn, s->reply.size());
+    }
 
     if (auto tail = flush_sentence(s->sentence)) {
         if (!speak(g, *s, std::move(*tail), true)) {
@@ -482,6 +555,12 @@ void on_llm_done(Dialog& g, const Event& ev) {
 void on_tts_begin(Dialog& g, const Event& ev) {
     DialogSession* s = find_by_task(g, std::any_cast<TaskId>(ev.payload));
     if (s == nullptr) return;
+    if (!s->timing.has_tts_begin) {
+        s->timing.has_tts_begin = true;
+        s->timing.tts_begin = doll::trace::now_ns();
+        doll::trace::markf("dlg", "tts_begin", s->timing.tts_begin, s->timing.tts_req,
+                           "turn=%u", s->timing.turn);
+    }
     disarm(g, s->watch);
     set_state(g, *s, kDlgSpeaking);
 }
@@ -492,6 +571,20 @@ void on_tts_done(Dialog& g, const Event& ev) {
     if (s == nullptr) return;
     s->tts.erase(task);
     if (!s->tts.empty()) return;
+    s->timing.tts_done = doll::trace::now_ns();
+    if (doll::trace::enabled()) {
+        const uint64_t since =
+            s->timing.has_tts_pcm ? s->timing.tts_pcm : s->timing.tts_begin;
+        const uint64_t speech =
+            s->timing.speech_end ? s->timing.speech_end : s->timing.speech_begin;
+        const double asr_to_audio =
+            s->timing.asr_final ? double(s->timing.tts_done - s->timing.asr_final) / 1e6 : -1.0;
+        const double speech_to_audio =
+            speech ? double(s->timing.tts_done - speech) / 1e6 : -1.0;
+        doll::trace::markf("dlg", "tts_done", s->timing.tts_done, since,
+                           "turn=%u asr_to_audio=%.1fms speech_to_audio=%.1fms",
+                           s->timing.turn, asr_to_audio, speech_to_audio);
+    }
     if (s->llm != 0) set_state(g, *s, kDlgThinking);
     else to_listening(g, *s);
 }
@@ -528,12 +621,21 @@ void on_speech_begin(Dialog& g, const Event& ev) {
     if (s == nullptr) return;
     if (s->state == kDlgThinking || s->state == kDlgSpeaking) barge_in(g, *s);
     else disarm(g, s->idle);
+    s->timing = TurnTiming{};
+    s->timing.turn = s->turn_seq;
+    s->timing.speech_begin = doll::trace::now_ns();
+    doll::trace::markf("dlg", "speech_begin", s->timing.speech_begin, 0, "turn=%u",
+                       s->timing.turn);
 }
 
 void on_speech_end(Dialog& g, const Event& ev) {
     const auto& seg = std::any_cast<const SpeechSeg&>(ev.payload);
     DialogSession* s = find_by_task(g, seg.task);
-    if (s != nullptr && s->state == kDlgListening) arm_idle(g, *s);
+    if (s == nullptr) return;
+    s->timing.speech_end = doll::trace::now_ns();
+    doll::trace::markf("dlg", "speech_end", s->timing.speech_end, s->timing.speech_begin,
+                       "turn=%u", s->timing.turn);
+    if (s->state == kDlgListening) arm_idle(g, *s);
 }
 
 void on_idle(Dialog& g, SessionId id) {

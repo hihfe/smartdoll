@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # e2e_dialog_mock：四进程星型 + WAV 进出 + mock ASR/TTS/LLM，跑两轮并校验输出 WAV。
-# 用法：dialog_mock.sh <doll-hub 路径> <输出目录>
+# DOLL_TRACE=1：子进程输出关键步骤计时；脚本同时校验这些步骤确实出现。
 set -euo pipefail
 
 HUB=${1:?missing doll-hub path}
@@ -8,14 +8,35 @@ OUT_DIR=${2:?missing output dir}
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+TRACE="$OUT_DIR/trace.log"
 
-"$HUB" \
+START_NS=$(date +%s%N)
+set +e
+DOLL_TRACE=1 "$HUB" \
     --in data/hello.wav \
     --out "$OUT_DIR/reply.wav" \
     --engine mock \
     --turns 2 \
     --once \
-    --timeout 30
+    --timeout 30 \
+    2>"$TRACE"
+RC=$?
+set -e
+END_NS=$(date +%s%N)
+
+if [[ $RC -ne 0 ]]; then
+    cat "$TRACE"
+    echo "e2e_dialog_mock: doll-hub failed rc=$RC" >&2
+    exit "$RC"
+fi
+grep -E '^\[trace\]|^\[dialog\]' "$TRACE" || true
+for step in speech_begin asr_final llm_first tts_request tts_begin tts_first_pcm tts_done turn_archived; do
+    if ! grep -q "dlg ${step}" "$TRACE"; then
+        echo "e2e_dialog_mock: missing trace step ${step}" >&2
+        exit 1
+    fi
+done
+echo "e2e mock total $(( (END_NS - START_NS) / 1000000 )) ms"
 
 python3 - "$OUT_DIR/reply.wav" <<'PY'
 import math

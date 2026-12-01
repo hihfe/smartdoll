@@ -17,6 +17,7 @@
 #include "dlg_internal.h"
 #include "ipc.h"
 #include "tmr.h"
+#include "trace.h"
 
 namespace {
 
@@ -103,7 +104,7 @@ int main(int argc, char** argv) {
             std::lock_guard lk(tally.mu);
             ++tally.turns;
         }
-        if (std::getenv("DOLL_TRACE")) {
+        if (doll::trace::enabled()) {
             const auto turn = std::any_cast<Turn>(ev.payload);
             std::fprintf(stderr, "[dialog] turn %u status=%d heard=%s reply=%s\n",
                          turn.turn_seq, turn.status, turn.heard.c_str(), turn.reply.c_str());
@@ -134,7 +135,8 @@ int main(int argc, char** argv) {
         loop.join();
         return 1;
     }
-    if (std::getenv("DOLL_TRACE")) std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
+    if (doll::trace::enabled())
+        std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
 
     // 异步桩：等 asr_open 的 502 建流回执后再放 05 采集，避免开头音频被丢。
     const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);

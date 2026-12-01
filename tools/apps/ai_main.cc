@@ -12,6 +12,7 @@
 #include "disp.h"
 #include "ipc.h"
 #include "tmr.h"
+#include "trace.h"
 
 namespace {
 
@@ -57,6 +58,7 @@ std::string pick_file(const std::filesystem::path& dir, const std::vector<std::s
 int main(int argc, char** argv) {
     Options opt;
     if (!parse_args(argc, argv, opt)) return 2;
+    const uint64_t t_boot = doll::trace::now_ns();
 
     auto dispatcher = disp::create();
     auto timer = tmr::create(*dispatcher);
@@ -81,6 +83,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         asr = *built_asr;
+        doll::trace::markf("ai", "asr_ready", doll::trace::now_ns(), t_boot, "engine=real");
 
         SherpaTtsConfig tts_cfg;
         tts_cfg.model = pick_file(opt.tts_dir, {"model.onnx", "vits-zh-hf-fanchen-C.onnx",
@@ -99,12 +102,17 @@ int main(int argc, char** argv) {
             return 1;
         }
         tts = *built_tts;
+        doll::trace::markf("ai", "tts_ready", doll::trace::now_ns(), t_boot, "engine=real");
         llm = ai::mock::make_scripted_llm(*dispatcher, {opt.reply});
     } else {
         asr = ai::mock::make_asr("介绍一下自己");
         tts = ai::mock::make_tts(AudioFormat{16000, 1, 16, 0}, 440.0, 100);
         llm = ai::mock::make_scripted_llm(*dispatcher, {opt.reply});
     }
+
+    if (opt.engine != "real")
+        doll::trace::markf("ai", "engines_ready", doll::trace::now_ns(), t_boot,
+                           "engine=%s", opt.engine.c_str());
 
     AiDeps deps;
     deps.asr = asr;
