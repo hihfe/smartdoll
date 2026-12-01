@@ -53,6 +53,13 @@ target_include_directories(test_ipc_mech PRIVATE
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_ipc_mech)
 
+add_executable(test_ipc_xproc mech/test_ipc_xproc.cc)
+target_link_libraries(test_ipc_xproc PRIVATE ${DOLL_TEST_LIBS} ipc tmr disp)
+target_include_directories(test_ipc_xproc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ipc_xproc)
+
 add_executable(test_stio_pure unit/test_stio_pure.cc)
 target_link_libraries(test_stio_pure PRIVATE ${DOLL_TEST_LIBS} stio)
 target_include_directories(test_stio_pure PRIVATE
@@ -72,6 +79,13 @@ target_link_libraries(test_ai_contracts PRIVATE ${DOLL_TEST_LIBS} ai06)
 target_include_directories(test_ai_contracts PRIVATE ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_ai_contracts)
 
+add_executable(test_ai_rpc_pure unit/test_ai_rpc_pure.cc)
+target_link_libraries(test_ai_rpc_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_include_directories(test_ai_rpc_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_rpc_pure)
+
 add_executable(test_ai_pure unit/test_ai_pure.cc)
 target_link_libraries(test_ai_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
 target_include_directories(test_ai_pure PRIVATE
@@ -79,9 +93,97 @@ target_include_directories(test_ai_pure PRIVATE
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_ai_pure)
 
+add_executable(test_ai_ipc_mech mech/test_ai_ipc_mech.cc)
+target_link_libraries(test_ai_ipc_mech PRIVATE ${DOLL_TEST_LIBS} ai06 ipc tmr disp)
+target_include_directories(test_ai_ipc_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_ipc_mech)
+
 add_executable(test_ai_mech mech/test_ai_mech.cc)
 target_link_libraries(test_ai_mech PRIVATE ${DOLL_TEST_LIBS} ai06 ipc tmr disp)
 target_include_directories(test_ai_mech PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_ai_mech)
+
+add_executable(test_ai_sherpa mech/test_ai_sherpa.cc)
+target_link_libraries(test_ai_sherpa PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_include_directories(test_ai_sherpa PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+target_compile_definitions(test_ai_sherpa PRIVATE
+    DOLL_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+# 真机用例按环境变量选择是否执行：全 skipped 时 Catch2 返回 4，CTest 视为跳过而非失败。
+add_test(NAME test_ai_sherpa COMMAND test_ai_sherpa)
+# 真机模型常以仓库根相对路径传入（vendor/sherpa/models/...）；工作目录固定到源码根。
+set_tests_properties(test_ai_sherpa PROPERTIES
+    SKIP_RETURN_CODE 4
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(test_ai_client_pure unit/test_ai_client_pure.cc)
+target_link_libraries(test_ai_client_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_include_directories(test_ai_client_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_client_pure)
+
+add_executable(test_ai_client_mech mech/test_ai_client_mech.cc)
+target_link_libraries(test_ai_client_mech PRIVATE ${DOLL_TEST_LIBS} ai06 ipc tmr disp)
+target_include_directories(test_ai_client_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_ai_client_mech)
+
+add_executable(test_dlg_pure unit/test_dlg_pure.cc)
+target_link_libraries(test_dlg_pure PRIVATE ${DOLL_TEST_LIBS} dlg)
+target_include_directories(test_dlg_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES}
+    ${CMAKE_SOURCE_DIR}/src/biz-dialog)
+catch_discover_tests(test_dlg_pure)
+
+add_executable(test_dlg_mech mech/test_dlg_mech.cc)
+target_link_libraries(test_dlg_mech PRIVATE ${DOLL_TEST_LIBS} dlg ai06 ipc tmr disp)
+target_include_directories(test_dlg_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES}
+    ${CMAKE_SOURCE_DIR}/src/biz-dialog)
+catch_discover_tests(test_dlg_mech)
+
+add_executable(test_wav_io unit/test_wav_io.cc)
+target_link_libraries(test_wav_io PRIVATE ${DOLL_TEST_LIBS} doll_wav)
+target_include_directories(test_wav_io PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+catch_discover_tests(test_wav_io)
+
+add_executable(test_wav_shell mech/test_wav_shell.cc)
+target_link_libraries(test_wav_shell PRIVATE ${DOLL_TEST_LIBS} doll_wav)
+target_include_directories(test_wav_shell PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+catch_discover_tests(test_wav_shell)
+
+add_executable(test_hub_mech mech/test_hub_mech.cc)
+target_link_libraries(test_hub_mech PRIVATE ${DOLL_TEST_LIBS} doll_apps ipc tmr disp)
+target_include_directories(test_hub_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_hub_mech)
+
+add_test(NAME e2e_dialog_mock
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_mock.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-out)
+set_tests_properties(e2e_dialog_mock PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 60)
+
+add_test(NAME e2e_dialog_real
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_real.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-real-out)
+set_tests_properties(e2e_dialog_real PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 180
+    SKIP_RETURN_CODE 77)
+
+add_executable(test_stio_events unit/test_stio_events.cc)
+target_link_libraries(test_stio_events PRIVATE ${DOLL_TEST_LIBS} doll_apps)
+target_include_directories(test_stio_events PRIVATE ${CMAKE_SOURCE_DIR}/tools/apps)
+catch_discover_tests(test_stio_events)

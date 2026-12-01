@@ -29,6 +29,12 @@ struct VoiceMeta {            // 语音元数据：终端线格式的 JSON 字�
     uint8_t  is_final;        // 整句结束标志（非块结束标志）：含义归 06/M2
 };
 
+struct VoiceBlockHeader {    // 02 数据面块：定长头 + 裸 PCM（kKindVoicePcm）
+    uint32_t  peer;          // 流键 / 路由标签：= AsrSpec.src / TtsSpec.route
+    VoiceMeta meta;
+    uint32_t  pcm_len;       // 头后裸 PCM 字节数
+};
+
 // 大块负载的种类（不透明编号）：语义由生产与消费双方约定，传输层不解释。
 constexpr uint32_t kKindVoicePcm = 1;   // 终端语音：负载 = 语音头 + 裸 PCM
 
@@ -55,8 +61,27 @@ constexpr uint8_t kQosRealtime = 2;     // 实时：丢旧留新 + 计数（语�
 [不透明负载：payload_len 字节]
 ```
 
-- `kind = kKindVoicePcm` 时，负载 = 语音头 + 裸 PCM：语音头按**定长二进制编码**（不含 `std::string`、不依赖 ABI，逐字段写入），消费方按 `kind` 解析。
+- `kind = kKindVoicePcm` 时，负载 = `VoiceBlockHeader` + 裸 PCM：头按**定长二进制编码**（POD，不含 `std::string`、不依赖 ABI），消费方按 `kind` 解析；`peer` 是流键 / 路由标签，`pcm_len` 必须与头后字节数一致。
 - 块大小受 02 环槽位上限约束：写入方超限直接拒绝，不截断。
+
+## WAV 文件规格（T3 对话链路）
+
+05 的 WAV 壳（P3）与真机冒烟统一按下列规格读写：
+
+| 项 | 规格 |
+|---|---|
+| 容器 | RIFF/WAVE，little-endian |
+| 编码 | PCM（`audio_format = 1`），16 bit 有符号小端 |
+| 采样率 | 16000 Hz |
+| 声道 | 单声道（1） |
+| 数据 | `data` 块裸 PCM，无附加元数据 |
+
+- 输入不满足 16 kHz / 单声道 / 16 bit PCM 时，P3 的 WAV 壳返回明确错误，不做隐式重采样；
+  06 内部仍可按 `AudioFormat` 做模型归一化（二者职责不同）。
+- 仓库内 `data/hello.wav` 是 P0 冒烟夹具与后续 `doll-hub --in data/hello.wav` 的默认输入，
+  内容为中文短句，规格同上。
+- TTS 输出同样写 16 kHz / 单声道 / 16 bit PCM WAV；真机测试可用
+  `DOLL_SHERPA_TTS_OUT` 导出试听。
 
 ## 规则
 

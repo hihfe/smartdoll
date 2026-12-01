@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <utility>
 
 #include "with.h"
@@ -116,13 +117,20 @@ std::expected<std::string, int32_t> extract_json_string(std::string_view obj, st
 
 // ===== TaskTable =====
 
-TaskId TaskTable::add(uint8_t kind, PipeId events, uint32_t tag) {
+TaskId TaskTable::add(uint8_t kind, PipeId events, uint32_t tag, PeerId peer) {
+    return add_with_id(0, kind, events, tag, peer);
+}
+
+TaskId TaskTable::add_with_id(TaskId hint, uint8_t kind, PipeId events, uint32_t tag,
+                              PeerId peer) {
     TaskEntry entry;
-    entry.id = next_id_.fetch_add(1);
+    entry.id = hint != 0 ? hint : next_id_.fetch_add(1);
     entry.kind = kind;
     entry.events = events;
+    entry.peer = peer;
     entry.tag = tag;
     std::lock_guard lk(mu_);
+    if (hint != 0 && rows_.contains(hint)) return 0;   // 客户端 hint 冲突：拒单
     rows_.emplace(entry.id, entry);
     return entry.id;
 }
@@ -175,6 +183,13 @@ std::vector<TaskEntry> TaskTable::take_kind(uint8_t kind) {
         }
     }
     return out;
+}
+
+bool TaskTable::has_kind(uint8_t kind) const {
+    std::lock_guard lk(mu_);
+    for (const auto& [id, entry] : rows_)
+        if (entry.kind == kind) return true;
+    return false;
 }
 
 size_t TaskTable::size() const {
@@ -430,6 +445,39 @@ std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta meta,
     return block;
 }
 
+std::expected<std::vector<std::byte>, int32_t> convert_pcm(std::span<const std::byte> pcm,
+                                                           const AudioFormat& from,
+                                                           const AudioFormat& to) {
+    if (from.sample_rate == 0 || from.channels == 0 || from.bits_per_sample == 0 ||
+        to.sample_rate == 0 || to.channels == 0 || to.bits_per_sample == 0)
+        return std::unexpected(error_code(int32_t(AiErr::kEngine)));
+    const VoiceMeta meta{from.sample_rate, from.channels, from.bits_per_sample, 0, 0};
+    auto normalized = normalize(pcm, meta, to);
+    if (!normalized) return std::unexpected(normalized.error());
+    std::vector<std::byte> out(normalized->size());
+    if (!out.empty()) std::memcpy(out.data(), normalized->data(), out.size());
+    return out;
+}
+
+std::vector<std::vector<std::byte>> chunk_pcm(std::span<const std::byte> pcm,
+                                              const AudioFormat& fmt) {
+    std::vector<std::vector<std::byte>> blocks;
+    if (pcm.empty()) return blocks;
+    if ((fmt.bits_per_sample != 8 && fmt.bits_per_sample != 16) || fmt.channels == 0)
+        return blocks;
+    const size_t frame_bytes = size_t(fmt.bits_per_sample / 8) * fmt.channels;
+    const size_t period_bytes = size_t(fmt.period_frames) * frame_bytes;
+    if (period_bytes == 0 || period_bytes >= pcm.size()) {
+        blocks.emplace_back(pcm.begin(), pcm.end());
+        return blocks;
+    }
+    for (size_t offset = 0; offset < pcm.size(); offset += period_bytes) {
+        const size_t len = std::min(period_bytes, pcm.size() - offset);
+        blocks.emplace_back(pcm.begin() + offset, pcm.begin() + offset + len);
+    }
+    return blocks;
+}
+
 Event make_seg_event(TaskId task, uint32_t seg_seq, EventType type, PipeId pipe, uint64_t now_ns) {
     Event ev{};
     ev.type = type;
@@ -542,6 +590,8 @@ struct EngineGate {
     }
 };
 
+void deliver(Ai&, PeerId target_peer, PipeId event_pipe, const Event&);   // 本地事件 / 远程 notify
+
 class Ai {
 public:
     Ai(Dispatcher& dispatcher, Timer& timer_, Ipc& ipc_, AiDeps deps_)
@@ -550,9 +600,19 @@ public:
         if (deps.llm) llm_conn = deps.llm->open(inbox);
     }
 
+    Ai(Dispatcher& dispatcher, Timer& timer_, Ipc& ipc_, std::unique_ptr<ClientState> state)
+        : d(dispatcher), timer(timer_), ipc(ipc_), client(std::move(state)) {
+        client->d = &d;
+        client->ipc = &ipc;
+        inbox = disp::open_pipe(d, [this](const Event& ev) { on_client_event(*client, ev); });
+        client->inbox = inbox;
+    }
+
     ~Ai() {
         shutdown();
         wait_runs();
+        deps.asr.reset();   // 代跑归零后才拆引擎：在飞任务不再可能解引用
+        deps.tts.reset();
         if (inbox != kNoPipe) disp::close_pipe(d, inbox);
     }
 
@@ -560,15 +620,22 @@ public:
 
     void shutdown() {
         if (!live.exchange(false, std::memory_order_acq_rel)) return;
+        if (client) {
+            client_shutdown(*client);
+            return;
+        }
+        rpc_ready.store(false, std::memory_order_release);
         const uint64_t now = clock_ns();
         for (TaskEntry& entry : tasks.take_all()) {
             if (entry.th) tmr::cancel(timer, entry.th);
             if (entry.kind == kTaskLlm)
-                disp::post(d, make_llm_done_event(entry.id, int32_t(AiErr::kBroken), "",
-                                                  entry.events, now));
+                deliver(*this, entry.peer, entry.events,
+                        make_llm_done_event(entry.id, int32_t(AiErr::kBroken), "", entry.events,
+                                            now));
             else
-                disp::post(d, make_ai_error_event(entry.id, int32_t(AiErr::kBroken), "stopped",
-                                                  entry.events, now));
+                deliver(*this, entry.peer, entry.events,
+                        make_ai_error_event(entry.id, int32_t(AiErr::kBroken), "stopped",
+                                            entry.events, now));
         }
         if (deps.llm && llm_conn) deps.llm->close(llm_conn);
         llm_conn = 0;
@@ -610,12 +677,14 @@ public:
         llm_parses.erase(task);
     }
 
-    PipeId      inbox;
+    PipeId      inbox = kNoPipe;
     Dispatcher& d;
     Timer&      timer;
     Ipc&        ipc;
     AiDeps      deps;
+    std::unique_ptr<ClientState> client;   // 非空 = 客户端半边
     std::atomic<bool> live{true};
+    std::atomic<bool> rpc_ready{false};
     TaskTable   tasks;
 
     std::mutex streams_mu;
@@ -630,12 +699,37 @@ public:
     EngineGate tts_gate;
     uint64_t   llm_conn = 0;
     std::atomic<uint64_t> write_drops{0};
+    std::atomic<uint64_t> notify_encode_drops{0};
+    std::atomic<uint64_t> data_drops{0};
     std::mutex pool_mu;
     std::condition_variable pool_cv;
     int pool_runs = 0;
 };
 
 void AiDeleter::operator()(Ai* p) const { delete p; }
+
+ClientState* client_of(Ai& ai) { return ai.client.get(); }
+
+AiPtr make_client_ai(Dispatcher& d, Timer& t, Ipc& ipc, std::unique_ptr<ClientState> state) {
+    return AiPtr(new Ai(d, t, ipc, std::move(state)));
+}
+
+void deliver(Ai& ai, PeerId target_peer, PipeId event_pipe, const Event& ev) {
+    if (target_peer == 0) {
+        disp::post(ai.d, ev);
+        return;
+    }
+    Event out = ev;
+    out.pipe = event_pipe;
+    const auto body = encode_event_envelope(out);
+    if (!body) {
+        ai.notify_encode_drops.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    IpcMessage message{};
+    message.body = *body;
+    ipc::notify(ai.ipc, target_peer, std::move(message));
+}
 
 namespace {
 
@@ -656,6 +750,7 @@ struct GateGuard {
 void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
              std::vector<uint8_t> pcm, AudioFormat fmt) {
     GateGuard guard{ai.deps.asr ? &ai.asr_gate : nullptr, ticket};
+    if (!ai.tasks.has(task)) return;   // 排队期间被取消：不再白烧一次推理
     AsrRunDone done{task, seg_seq, 0, {}, 0.0f};
     if (!ai.deps.asr) {
         done.err = int32_t(AiErr::kEngine);
@@ -673,31 +768,46 @@ void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
     disp::post(ai.d, make_internal(kTypeAsrRunDone, kTypeAsrRunDone, ai.inbox, done));
 }
 
+void write_tts_chunks(Ai& ai, const TtsSpec& spec, const AudioFormat& native_format,
+                      const TtsBlock& block, uint32_t& next_sequence, int32_t& error) {
+    auto converted = convert_pcm(block.pcm, native_format, spec.fmt);
+    if (!converted) {
+        error = converted.error();
+        return;
+    }
+    const auto chunks = chunk_pcm(*converted, spec.fmt);
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        VoiceMeta meta{};
+        meta.sample_rate = spec.fmt.sample_rate;
+        meta.channels = spec.fmt.channels;
+        meta.bits_per_sample = spec.fmt.bits_per_sample;
+        meta.sequence = next_sequence++;
+        meta.is_final = (block.is_final && i + 1 == chunks.size()) ? 1 : 0;
+        std::vector<std::byte> packed = pack_tts_block(spec.route, meta, chunks[i]);
+        if (ai.deps.data_peer == 0 || !ipc::write_data(ai.ipc, ai.deps.data_peer, packed))
+            ai.write_drops.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void run_tts(Ai& ai, TaskId task, uint64_t ticket, std::string text, TtsSpec spec) {
     GateGuard guard{ai.deps.tts ? &ai.tts_gate : nullptr, ticket};
-    int32_t err = 0;
+    if (!ai.tasks.has(task)) return;   // 排队期间被取消：不再白烧一次合成
+    int32_t error = 0;
     if (!ai.deps.tts) {
-        err = int32_t(AiErr::kEngine);
+        error = int32_t(AiErr::kEngine);
     } else {
-        uint32_t seq = 0;
+        const AudioFormat native_format = ai.deps.tts->format();
+        uint32_t next_sequence = 0;
         auto emit = [&](TtsBlock&& block) -> bool {
             if (!ai.tasks.has(task)) return false;
-            VoiceMeta meta{};
-            meta.sample_rate = spec.fmt.sample_rate;
-            meta.channels = spec.fmt.channels;
-            meta.bits_per_sample = spec.fmt.bits_per_sample;
-            meta.sequence = seq++;
-            meta.is_final = block.is_final ? 1 : 0;
-            std::vector<std::byte> packed = pack_tts_block(spec.route, meta, block.pcm);
-            if (ai.deps.data_peer == 0 || !ipc::write_data(ai.ipc, ai.deps.data_peer, packed))
-                ai.write_drops.fetch_add(1, std::memory_order_relaxed);
-            return ai.tasks.has(task);
+            write_tts_chunks(ai, spec, native_format, block, next_sequence, error);
+            return error == 0 && ai.tasks.has(task);
         };
         auto result = ai.deps.tts->synthesize(text, spec, emit);
-        if (!result) err = result.error();
+        if (error == 0 && !result) error = result.error();
     }
     disp::post(ai.d, make_internal(kTypeTtsRunDone, kTypeTtsRunDone, ai.inbox,
-                                   TtsRunDone{task, err}));
+                                   TtsRunDone{task, error}));
 }
 
 void submit_asr_segment(Ai& ai, TaskId task, uint32_t seg_seq, std::vector<uint8_t> pcm,
@@ -713,10 +823,11 @@ void submit_asr_segment(Ai& ai, TaskId task, uint32_t seg_seq, std::vector<uint8
 
 void cut_segment(Ai& ai, SpeechState& state, uint64_t now_ns) {
     if (!state.began)
-        disp::post(ai.d, make_seg_event(state.task, state.next_seg, kTypeSpeechBegin,
-                                        state.events, now_ns));
-    disp::post(ai.d, make_seg_event(state.task, state.next_seg, kTypeSpeechEnd,
-                                    state.events, now_ns));
+        deliver(ai, state.peer, state.events,
+                make_seg_event(state.task, state.next_seg, kTypeSpeechBegin, state.events,
+                               now_ns));
+    deliver(ai, state.peer, state.events,
+            make_seg_event(state.task, state.next_seg, kTypeSpeechEnd, state.events, now_ns));
     state.began = false;
     const uint32_t seg_seq = state.next_seg++;
     ++state.segments;
@@ -724,43 +835,99 @@ void cut_segment(Ai& ai, SpeechState& state, uint64_t now_ns) {
     state.seg_buf.clear();
     state.in_speech = false;
     if (!pcm.empty())
-        submit_asr_segment(ai, state.task, seg_seq, std::move(pcm), state.spec.fmt);
+        submit_asr_segment(ai, state.task, seg_seq, std::move(pcm), kModelAudioFormat);
+}
+
+bool try_consume_audio(Ai& ai, uint32_t src, const VoiceMeta& meta,
+                       std::span<const std::byte> pcm) {
+    const uint64_t now = clock_ns();
+
+    std::lock_guard lk(ai.streams_mu);
+    const auto it = ai.streams.find(src);
+    if (it == ai.streams.end()) return false;
+    SpeechState& state = it->second;
+    ++state.blocks;
+
+    if (!accept_sequence(state, meta.sequence)) {
+        deliver(ai, state.peer, state.events,
+                make_ai_error_event(state.task, int32_t(AiErr::kLost), "input sequence lost",
+                                    state.events, now));
+        return true;
+    }
+
+    auto normalized = normalize(pcm, meta, kModelAudioFormat);
+    if (!normalized) {
+        deliver(ai, state.peer, state.events,
+                make_ai_error_event(state.task, normalized.error(), "normalize failed",
+                                    state.events, now));
+        state.seg_buf.clear();
+        return true;
+    }
+    const std::vector<uint8_t> enhanced = enhance(*normalized);
+    const uint32_t transition = vad_step(state, enhanced, meta.is_final != 0);
+    if (transition == 1) {
+        deliver(ai, state.peer, state.events,
+                make_seg_event(state.task, state.next_seg, kTypeSpeechBegin, state.events,
+                               now));
+        state.began = true;
+    }
+    if (transition == 3)
+        deliver(ai, state.peer, state.events,
+                make_ai_error_event(state.task, int32_t(AiErr::kTooLong), "segment overflow",
+                                    state.events, now));
+    if (transition == 2 || transition == 3) cut_segment(ai, state, now);
+    return true;
 }
 
 void on_audio_feed(Ai& ai, const Event& ev) {
     const auto& feed = std::any_cast<const AudioFeed&>(ev.payload);
+    try_consume_audio(ai, feed.src, feed.meta, feed.pcm);
+}
+
+struct VoiceFrame {
+    uint32_t src;
+    VoiceMeta meta;
+    std::span<const std::byte> pcm;
+};
+
+std::expected<VoiceFrame, int32_t> parse_voice_block(const DataBlockView& view) {
+    const size_t header_size = sizeof(VoiceBlockHeader);
+    if (view.len < header_size) return std::unexpected(int32_t(AiErr::kBadStream));
+    VoiceBlockHeader header{};
+    std::memcpy(&header, view.data, header_size);
+    const size_t payload_len = view.len - header_size;
+    if (header.pcm_len != payload_len || payload_len == 0)
+        return std::unexpected(int32_t(AiErr::kBadStream));
+    const auto* pcm = static_cast<const std::byte*>(view.data) + header_size;
+    return VoiceFrame{header.peer, header.meta,
+                      std::span<const std::byte>(pcm, payload_len)};
+}
+
+void on_ipc_data(Ai& ai, const Event& ev) {
+    const auto& view = std::any_cast<const DataBlockView&>(ev.payload);
+    DataBlockView copy = view;
+    bool consumed = false;
+    if (const auto frame = parse_voice_block(copy))
+        consumed = try_consume_audio(ai, frame->src, frame->meta, frame->pcm);
+    if (!consumed) ai.data_drops.fetch_add(1, std::memory_order_relaxed);
+    ipc::release(ai.ipc, copy);
+}
+
+void on_ipc_data_lost(Ai& ai) {
     const uint64_t now = clock_ns();
-
     std::lock_guard lk(ai.streams_mu);
-    const auto it = ai.streams.find(feed.src);
-    if (it == ai.streams.end()) return;
-    SpeechState& state = it->second;
-    ++state.blocks;
-
-    if (!accept_sequence(state, feed.meta.sequence)) {
-        disp::post(ai.d, make_ai_error_event(state.task, int32_t(AiErr::kLost),
-                                             "input sequence lost", state.events, now));
-        return;
-    }
-
-    auto normalized = normalize(feed.pcm, feed.meta, kModelAudioFormat);
-    if (!normalized) {
-        disp::post(ai.d, make_ai_error_event(state.task, normalized.error(), "normalize failed",
-                                             state.events, now));
+    for (auto& [src, state] : ai.streams) {
+        (void)src;
+        if (state.seg_buf.empty() && !state.in_speech) continue;
         state.seg_buf.clear();
-        return;
+        state.in_speech = false;
+        state.silence_ns = 0;
+        state.began = false;
+        ++state.lost;
+        deliver(ai, state.peer, state.events,
+                make_ai_error_event(state.task, int32_t(AiErr::kLost), "data plane lost",
+                                    state.events, now));
     }
-    const std::vector<uint8_t> enhanced = enhance(*normalized);
-    const uint32_t transition = vad_step(state, enhanced, feed.meta.is_final != 0);
-    if (transition == 1) {
-        disp::post(ai.d, make_seg_event(state.task, state.next_seg, kTypeSpeechBegin,
-                                        state.events, now));
-        state.began = true;
-    }
-    if (transition == 3)
-        disp::post(ai.d, make_ai_error_event(state.task, int32_t(AiErr::kTooLong),
-                                             "segment overflow", state.events, now));
-    if (transition == 2 || transition == 3) cut_segment(ai, state, now);
 }
 
 void on_asr_run_done(Ai& ai, const Event& ev) {
@@ -773,12 +940,13 @@ void on_asr_run_done(Ai& ai, const Event& ev) {
     if (done.err != 0) {
         ai.tasks.take(done.task);
         ai.erase_stream_by_task(done.task);
-        disp::post(ai.d, make_ai_error_event(done.task, done.err, "asr failed", entry->events,
-                                             clock_ns()));
+        deliver(ai, entry->peer, entry->events,
+                make_ai_error_event(done.task, done.err, "asr failed", entry->events,
+                                    clock_ns()));
         return;
     }
     AsrResult result{done.task, done.seg_seq, done.text, done.confidence, clock_ns()};
-    disp::post(ai.d, to_event(result, entry->events, result.t_ns));
+    deliver(ai, entry->peer, entry->events, to_event(result, entry->events, result.t_ns));
 }
 
 void on_tts_run_done(Ai& ai, const Event& ev) {
@@ -789,12 +957,13 @@ void on_tts_run_done(Ai& ai, const Event& ev) {
         return;
     }
     if (done.err != 0) {
-        disp::post(ai.d, make_ai_error_event(done.task, done.err, "tts failed", entry->events,
-                                             clock_ns()));
+        deliver(ai, entry->peer, entry->events,
+                make_ai_error_event(done.task, done.err, "tts failed", entry->events,
+                                    clock_ns()));
         return;
     }
-    disp::post(ai.d, make_task_event(kTypeTtsDone, kTypeTtsDone, done.task, entry->events,
-                                     clock_ns()));
+    deliver(ai, entry->peer, entry->events,
+            make_task_event(kTypeTtsDone, kTypeTtsDone, done.task, entry->events, clock_ns()));
 }
 
 struct LlmChunk {
@@ -834,8 +1003,8 @@ void emit_llm_deltas(Ai& ai, const TaskEntry& entry, const std::vector<LlmDelta>
         LlmDelta delta = source;
         delta.task = entry.id;
         delta.t_ns = now;
-        disp::post(ai.d,
-                   Event{kTypeLlmDelta, 0, entry.events, now, std::move(delta), &kTypeLlmDelta});
+        deliver(ai, entry.peer, entry.events,
+                Event{kTypeLlmDelta, 0, entry.events, now, std::move(delta), &kTypeLlmDelta});
     }
 }
 
@@ -847,8 +1016,8 @@ void finish_llm_task(Ai& ai, TaskId task, int32_t status, std::string usage) {
         return;
     }
     if (taken->th) tmr::cancel(ai.timer, taken->th);
-    disp::post(ai.d, make_llm_done_event(task, status, std::move(usage), taken->events,
-                                         clock_ns()));
+    deliver(ai, taken->peer, taken->events,
+            make_llm_done_event(task, status, std::move(usage), taken->events, clock_ns()));
 }
 
 void on_llm_text(Ai& ai, const Event& ev) {
@@ -878,8 +1047,9 @@ void on_llm_down(Ai& ai) {
     for (TaskEntry& entry : ai.tasks.take_kind(kTaskLlm)) {
         if (entry.th) tmr::cancel(ai.timer, entry.th);
         ai.erase_parse(entry.id);
-        disp::post(ai.d, make_llm_done_event(entry.id, int32_t(AiErr::kBroken), "",
-                                             entry.events, clock_ns()));
+        deliver(ai, entry.peer, entry.events,
+                make_llm_done_event(entry.id, int32_t(AiErr::kBroken), "", entry.events,
+                                    clock_ns()));
     }
 }
 
@@ -890,101 +1060,118 @@ void on_llm_fst_timer(Ai& ai, TaskId task) {
         return;
     }
     ai.erase_parse(task);
-    disp::post(ai.d, make_llm_done_event(task, int32_t(AiErr::kTimeout), "", entry->events,
-                                         clock_ns()));
+    deliver(ai, entry->peer, entry->events,
+            make_llm_done_event(task, int32_t(AiErr::kTimeout), "", entry->events, clock_ns()));
 }
 
-}  // namespace
-
-void on_ai_event(Ai& ai, const Event& ev) {
-    with(ev, {
-        {kTypeAiAudioFeed, [&](const Event& e) { on_audio_feed(ai, e); }},
-        {kTypeAsrRunDone,  [&](const Event& e) { on_asr_run_done(ai, e); }},
-        {kTypeTtsRunDone,  [&](const Event& e) { on_tts_run_done(ai, e); }},
-        {kTypeAiLlmText,   [&](const Event& e) { on_llm_text(ai, e); }},
-        {kTypeAiLlmDown,   [&](const Event&) { on_llm_down(ai); }},
-        {kTypeLlmFstTimer, [&](const Event& e) {
-             on_llm_fst_timer(ai, std::any_cast<TaskId>(e.payload));
-         }},
-    });
+void start_failure(Ai& ai, PeerId peer, PipeId pipe, TaskId task, int32_t err,
+                   const char* what) {
+    if (peer != 0) return;   // RPC 调用方由响应 ok=false 统一回错，避免双报
+    deliver(ai, 0, pipe, make_ai_error_event(task, err, what, pipe, clock_ns()));
 }
 
-// ===== 门面 =====
-
-AiPtr create(Dispatcher& d, Timer& t, Ipc& ipc, AiDeps deps) {
-    return AiPtr(new Ai(d, t, ipc, std::move(deps)));
-}
-
-void serve(Ai&) {}
-
-void stop(Ai& ai) { ai.shutdown(); }
-
-TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
+TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_peer,
+                 TaskId hint = 0) {
     return with(live(ai), [&]() -> TaskId {
         if (!ai.deps.asr) {
-            disp::post(ai.d, make_ai_error_event(0, int32_t(AiErr::kEngine), "asr unavailable",
-                                                 events, clock_ns()));
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kEngine),
+                          "asr unavailable");
             return 0;
         }
+        const TaskId task = ai.tasks.add_with_id(hint, kTaskAsr, event_pipe, spec.src,
+                                                 remote_peer);
+        if (task == 0) {           // hint 冲突：不登记流
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
+                          "task hint busy");
+            return 0;
+        }
+        bool inserted = false;
         {
             std::lock_guard lk(ai.streams_mu);
-            if (ai.streams.contains(spec.src)) return 0;
+            if (!ai.streams.contains(spec.src)) {
+                SpeechState state;
+                state.task = task;
+                state.spec = spec;
+                state.events = event_pipe;
+                state.peer = remote_peer;
+                inserted = ai.streams.emplace(spec.src, std::move(state)).second;
+            }
         }
-        const TaskId task = ai.tasks.add(kTaskAsr, events, spec.src);
-        std::lock_guard lk(ai.streams_mu);
-        SpeechState state;
-        state.task = task;
-        state.spec = spec;
-        state.events = events;
-        ai.streams.emplace(spec.src, std::move(state));
+        if (!inserted) {          // 并发同 src：后来者回滚账本，保持一 src 一单
+            ai.tasks.take(task);
+            start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kRejected),
+                          "src busy");
+            return 0;
+        }
         return task;
     });
 }
 
-TaskId llm_request(Ai& ai, const LlmRequest& request, PipeId events, uint64_t timeout_ns) {
+TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId remote_peer,
+                 uint64_t timeout_ns, TaskId hint = 0) {
     return with(live(ai), [&]() -> TaskId {
         if (!ai.deps.llm || ai.llm_conn == 0) {
-            disp::post(ai.d, make_ai_error_event(0, int32_t(AiErr::kEngine), "llm unavailable",
-                                                 events, clock_ns()));
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kEngine),
+                          "llm unavailable");
+            return 0;
+        }
+        // 单发约束：一期只允许一个在飞 LLM；后来者拒绝，先到者不受影响。
+        if (ai.tasks.has_kind(kTaskLlm)) {
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
+                          "llm busy");
             return 0;
         }
         auto encoded = encode_llm_request(request, ai.deps.dialect);
         if (!encoded) {
-            disp::post(ai.d, make_ai_error_event(0, encoded.error(), "encode failed", events,
-                                                 clock_ns()));
+            start_failure(ai, remote_peer, event_pipe, hint, encoded.error(), "encode failed");
             return 0;
         }
-        const TaskId task = ai.tasks.add(kTaskLlm, events, 0);
+        const TaskId task = ai.tasks.add_with_id(hint, kTaskLlm, event_pipe, 0, remote_peer);
+        if (task == 0) {
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
+                          "task hint busy");
+            return 0;
+        }
         {
             std::lock_guard lk(ai.llm_mu);
             ai.llm_parses[task] = LlmParseState{};
         }
-        if (!ai.deps.llm->send_text(ai.llm_conn, *encoded)) {
-            ai.tasks.take(task);
-            ai.erase_parse(task);
-            disp::post(ai.d, make_ai_error_event(task, int32_t(AiErr::kBroken), "send failed",
-                                                 events, clock_ns()));
-            return 0;
-        }
+        // 先挂超时再发：mock/快速对端可能在 send_text 内就回流首增量。
         if (timeout_ns != 0) {
             const TimerHandle handle = tmr::after(
                 ai.timer, timeout_ns,
                 Event{kTypeLlmFstTimer, 0, ai.inbox, clock_ns(), task, &kTypeLlmFstTimer});
             ai.tasks.set_timer(task, handle);
         }
+        if (!ai.deps.llm->send_text(ai.llm_conn, *encoded)) {
+            if (const auto entry = ai.tasks.take(task); entry && entry->th)
+                tmr::cancel(ai.timer, entry->th);
+            ai.erase_parse(task);
+            start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kBroken),
+                          "send failed");
+            return 0;
+        }
         return task;
     });
 }
 
-TaskId synthesize(Ai& ai, const TtsSpec& spec, std::string_view text, PipeId events) {
+TaskId start_tts(Ai& ai, const TtsSpec& spec, std::string_view text, PipeId event_pipe,
+                 PeerId remote_peer, TaskId hint = 0) {
     return with(live(ai), [&]() -> TaskId {
         if (!ai.deps.tts) {
-            disp::post(ai.d, make_ai_error_event(0, int32_t(AiErr::kEngine), "tts unavailable",
-                                                 events, clock_ns()));
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kEngine),
+                          "tts unavailable");
             return 0;
         }
-        const TaskId task = ai.tasks.add(kTaskTts, events, spec.route);
-        disp::post(ai.d, make_task_event(kTypeTtsBegin, kTypeTtsBegin, task, events, clock_ns()));
+        const TaskId task = ai.tasks.add_with_id(hint, kTaskTts, event_pipe, spec.route,
+                                                 remote_peer);
+        if (task == 0) {
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
+                          "task hint busy");
+            return 0;
+        }
+        deliver(ai, remote_peer, event_pipe,
+                make_task_event(kTypeTtsBegin, kTypeTtsBegin, task, event_pipe, clock_ns()));
         std::string unit(text);
         const uint64_t ticket = ai.tts_gate.take();
         ai.begin_run();
@@ -996,14 +1183,148 @@ TaskId synthesize(Ai& ai, const TtsSpec& spec, std::string_view text, PipeId eve
     });
 }
 
+void respond_rpc(Ai& ai, const IpcMessageView& request, std::string response_body) {
+    IpcMessage response{};
+    response.body = std::move(response_body);
+    ipc::respond(ai.ipc, request.from, request.head.request_id, std::move(response), 0);
+}
+
+struct RpcOutcome {
+    bool succeeded = false;
+    TaskId task = 0;
+};
+
+RpcOutcome dispatch_rpc_call(Ai& ai, const RpcCall& call, PeerId requester) {
+    switch (call.op) {
+        case RpcOp::kAsrOpen: {
+            const TaskId task = start_asr(ai, call.asr, call.events, requester, call.hint);
+            return {task != 0, task};
+        }
+        case RpcOp::kLlm: {
+            const TaskId task =
+                start_llm(ai, call.llm, call.events, requester, call.timeout_ns, call.hint);
+            return {task != 0, task};
+        }
+        case RpcOp::kTts: {
+            const TaskId task =
+                start_tts(ai, call.tts, call.text, call.events, requester, call.hint);
+            return {task != 0, task};
+        }
+        case RpcOp::kCancel:
+            return {cancel(ai, call.task), 0};
+    }
+    return {};
+}
+
+void on_rpc(Ai& ai, const Event& ev) {
+    const auto& request = std::any_cast<const IpcMessageView&>(ev.payload);
+    if (!ai.rpc_ready.load(std::memory_order_acquire)) {
+        respond_rpc(ai, request, encode_rpc_fail());
+        return;
+    }
+    const auto call = parse_rpc_call(request.body);
+    if (!call) {
+        respond_rpc(ai, request, encode_rpc_fail());
+        return;
+    }
+    const RpcOutcome outcome = dispatch_rpc_call(ai, *call, request.from);
+    respond_rpc(ai, request,
+                outcome.succeeded ? encode_rpc_ok(outcome.task) : encode_rpc_fail());
+}
+
+}  // namespace
+
+void on_ai_event(Ai& ai, const Event& ev) {
+    with(ev, {
+        {kTypeIpcRequest,   [&](const Event& e) { on_rpc(ai, e); }},
+        {kTypeIpcDataReady, [&](const Event& e) { on_ipc_data(ai, e); }},
+        {kTypeIpcDataLost,  [&](const Event&) { on_ipc_data_lost(ai); }},
+        {kTypeAiAudioFeed,  [&](const Event& e) { on_audio_feed(ai, e); }},
+        {kTypeAsrRunDone,   [&](const Event& e) { on_asr_run_done(ai, e); }},
+        {kTypeTtsRunDone,   [&](const Event& e) { on_tts_run_done(ai, e); }},
+        {kTypeAiLlmText,    [&](const Event& e) { on_llm_text(ai, e); }},
+        {kTypeAiLlmDown,    [&](const Event&) { on_llm_down(ai); }},
+        {kTypeLlmFstTimer,  [&](const Event& e) {
+             on_llm_fst_timer(ai, std::any_cast<TaskId>(e.payload));
+         }},
+    });
+}
+
+// ===== 门面 =====
+
+AiPtr create(Dispatcher& d, Timer& t, Ipc& ipc, AiDeps deps) {
+    return AiPtr(new Ai(d, t, ipc, std::move(deps)));
+}
+
+void serve(Ai& ai, PeerId peer) {
+    if (peer != 0) ai.deps.data_peer = peer;
+    ai.rpc_ready.store(true, std::memory_order_release);
+}
+
+void stop(Ai& ai) { ai.shutdown(); }
+
+AiPtr open_client(Dispatcher& d, Timer& t, Ipc& ipc, PipeId app_events) {
+    auto state = std::make_unique<ClientState>();
+    state->app_events = app_events;
+    // 客户端任务号在服务端自增号段之外，再掺一个随机前缀避免多客户端撞号。
+    const uint64_t prefix = uint64_t(std::random_device{}()) << 16;
+    state->next_task.store((1ull << 63) | prefix | 1ull, std::memory_order_relaxed);
+    return make_client_ai(d, t, ipc, std::move(state));
+}
+
+void bind_hub(Ai& ai, PeerId hub) {
+    if (ClientState* c = client_of(ai)) c->hub.store(hub, std::memory_order_release);
+}
+
+bool is_client(Ai& ai) { return client_of(ai) != nullptr; }
+
+TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
+    if (client_of(ai)) {
+        const TaskId task = client_next_task(ai);
+        if (task == 0) return 0;
+        return client_send(ai, RpcOp::kAsrOpen, task, events,
+                           encode_asr_open_request(spec, events, task), 30'000'000'000ull)
+                   ? task
+                   : 0;
+    }
+    return start_asr(ai, spec, events, 0);
+}
+
+TaskId llm_request(Ai& ai, const LlmRequest& request, PipeId events, uint64_t timeout_ns) {
+    if (client_of(ai)) {
+        const TaskId task = client_next_task(ai);
+        if (task == 0) return 0;
+        return client_send(ai, RpcOp::kLlm, task, events,
+                           encode_llm_request_call(request, events, timeout_ns, task),
+                           timeout_ns ? timeout_ns + 2'000'000'000ull : 30'000'000'000ull)
+                   ? task
+                   : 0;
+    }
+    return start_llm(ai, request, events, 0, timeout_ns);
+}
+
+TaskId synthesize(Ai& ai, const TtsSpec& spec, std::string_view text, PipeId events) {
+    if (client_of(ai)) {
+        const TaskId task = client_next_task(ai);
+        if (task == 0) return 0;
+        return client_send(ai, RpcOp::kTts, task, events,
+                           encode_tts_request(spec, text, events, task), 30'000'000'000ull)
+                   ? task
+                   : 0;
+    }
+    return start_tts(ai, spec, text, events, 0);
+}
+
 bool cancel(Ai& ai, TaskId task) {
+    if (client_of(ai)) return client_cancel(ai, task);
     return with(live(ai), [&]() -> bool {
         const auto entry = ai.tasks.take(task);
         if (!entry) return false;
         if (entry->th) tmr::cancel(ai.timer, entry->th);
         if (entry->kind == kTaskAsr) ai.erase_stream_by_task(task);
         if (entry->kind == kTaskLlm) ai.erase_parse(task);
-        disp::post(ai.d, make_cancel_event(task, entry->events, clock_ns()));
+        deliver(ai, entry->peer, entry->events,
+                make_cancel_event(task, entry->events, clock_ns()));
         return true;
     });
 }
@@ -1024,7 +1345,17 @@ size_t stream_count(Ai& ai) {
     return ai.streams.size();
 }
 
+size_t task_count(Ai& ai) { return ai.tasks.size(); }
+
 uint64_t late_drops(Ai& ai) { return ai.tasks.late_drops(); }
+
+uint64_t tts_write_drops(Ai& ai) { return ai.write_drops.load(std::memory_order_relaxed); }
+
+uint64_t notify_drops(Ai& ai) {
+    return ai.notify_encode_drops.load(std::memory_order_relaxed);
+}
+
+uint64_t data_drops(Ai& ai) { return ai.data_drops.load(std::memory_order_relaxed); }
 
 PipeId inbox(Ai& ai) { return ai.inbox; }
 

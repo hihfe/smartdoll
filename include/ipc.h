@@ -133,6 +133,10 @@ namespace ipc {
 IpcPtr    create(Dispatcher&, Timer&);                       // 资源出生（RAII）
 void      listen(Ipc&, const std::string& path, PipeId events);   // 主进程 listen + 收连接：每 accept 即提交首张读申请单
 PeerId    connect(Ipc&, const std::string& path, PipeId events);  // 子进程 connect：建立即提交首张读申请单；断线重连（指数退避）
+// 跨进程数据面：接管 hub 经 fork/exec 继承的 4 个 fd（tx = 本端写、rx = 本端读）。
+// 只对 rx 环挂 eventfd 读单；tx 环不挂（写者不是读者）。四 fd 所有权转移给 02（成功失败都关闭）。
+bool      adopt_data_rings(Ipc&, PeerId hub, int tx_memfd, int tx_efd,
+                           int rx_memfd, int rx_efd);
 RequestId request(Ipc&, PeerId to, IpcMessage, PipeId reply, uint64_t timeout_ns); // 发请求（ticket）
 void      respond(Ipc&, PeerId to, RequestId, IpcMessage, int32_t err);            // 回响应：头填 id 与 error_code
 void      notify(Ipc&, PeerId to, IpcMessage);                                     // 单向通知：id = 0，不登记不等待

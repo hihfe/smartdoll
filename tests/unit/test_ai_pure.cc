@@ -66,6 +66,13 @@ std::span<const std::byte> as_bytes(const std::vector<uint8_t>& pcm) {
     return std::span<const std::byte>(reinterpret_cast<const std::byte*>(pcm.data()), pcm.size());
 }
 
+std::vector<std::byte> bytes_of(std::initializer_list<uint8_t> values) {
+    std::vector<std::byte> out;
+    out.reserve(values.size());
+    for (uint8_t value : values) out.push_back(std::byte{value});
+    return out;
+}
+
 int16_t sample_at(std::span<const uint8_t> pcm, size_t index) {
     int16_t value = 0;
     std::memcpy(&value, pcm.data() + index * 2, sizeof(value));
@@ -89,6 +96,7 @@ struct DummyAsr : AsrEngine {
 };
 
 struct DummyTts : TtsEngine {
+    AudioFormat format() const override { return AudioFormat{16000, 1, 16, 0}; }
     std::expected<void, int32_t> synthesize(std::string_view, const TtsSpec&,
                                             const TtsBlockSink&) override {
         return {};
@@ -264,6 +272,78 @@ TEST_CASE("06：normalize 不支持的位深返回 kEngine 不抛异常", "[06][
     expect_engine_error(*fx);
 }
 
+TEST_CASE("06：normalize 空输入返回空 PCM 而不报错", "[06][pure]") {
+    struct Fx {
+        VoiceMeta meta = meta16();
+        std::vector<uint8_t> input;
+        std::expected<std::vector<uint8_t>, int32_t> output;
+    };
+
+    auto build_empty_input = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_normalize_empty = [](Fx& fx) {
+        fx.output = ai::normalize(as_bytes(fx.input), fx.meta, ai::kModelAudioFormat);
+    };
+    auto expect_empty_output = [](const Fx& fx) {
+        REQUIRE(fx.output.has_value());
+        REQUIRE(fx.output->empty());
+    };
+
+    auto fx = build_empty_input();
+    run_normalize_empty(*fx);
+    expect_empty_output(*fx);
+}
+
+TEST_CASE("06：normalize 16k→48k 重采样后采样点数按比例扩张", "[06][pure]") {
+    struct Fx {
+        VoiceMeta meta = meta16(16000);
+        std::vector<uint8_t> input = pcm16_constant(16, 8000);
+        std::expected<std::vector<uint8_t>, int32_t> output;
+    };
+
+    auto build_16k_input = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_resample_to_48k = [](Fx& fx) {
+        fx.output = ai::normalize(as_bytes(fx.input), fx.meta, AudioFormat{48000, 1, 16, 0});
+    };
+    auto expect_triple_samples = [](const Fx& fx) {
+        REQUIRE(fx.output.has_value());
+        REQUIRE(fx.output->size() == 96);
+        for (size_t i = 0; i < 48; ++i) REQUIRE(sample_at(*fx.output, i) == 8000);
+    };
+
+    auto fx = build_16k_input();
+    run_resample_to_48k(*fx);
+    expect_triple_samples(*fx);
+}
+
+TEST_CASE("06：normalize 采样率为 0 返回 kEngine", "[06][pure]") {
+    struct Fx {
+        VoiceMeta meta = meta16();
+        std::vector<uint8_t> input = pcm16({1});
+        std::expected<std::vector<uint8_t>, int32_t> output;
+    };
+
+    auto build_zero_rate_input = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->meta.sample_rate = 0;
+        return fx;
+    };
+    auto run_normalize_zero_rate = [](Fx& fx) {
+        fx.output = ai::normalize(as_bytes(fx.input), fx.meta, ai::kModelAudioFormat);
+    };
+    auto expect_engine_error = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.output.has_value());
+        REQUIRE(fx.output.error() == int32_t(AiErr::kEngine));
+    };
+
+    auto fx = build_zero_rate_input();
+    run_normalize_zero_rate(*fx);
+    expect_engine_error(*fx);
+}
+
 TEST_CASE("06：enhance 增强桩位恒等透传（AEC/AGC/降噪一期不实现）", "[06][pure]") {
     struct Fx {
         std::vector<uint8_t> input{0, 1, 2, 3, 250};
@@ -394,6 +474,50 @@ TEST_CASE("06：VAD 尾静音满 300ms 才切句（N-1 拍不切，N 拍切）",
     auto fx = build_vad_mid_speech();
     run_feed_silence_until_boundary(*fx);
     expect_cut_at_threshold(*fx);
+}
+
+TEST_CASE("06：VAD 中途重新有声会清空尾静音累计，需重新满 300ms 才切句", "[06][pure]") {
+    struct Fx {
+        ai::SpeechState state = make_state(kSegVad);
+        std::vector<uint8_t> voiced = pcm16_constant(160, 2000);
+        std::vector<uint8_t> silence = pcm16_constant(160, 0);
+        uint32_t resumed = 1;          // 初值故意非 0：Act 没跑到就过不了断言
+        uint32_t before_cut = 2;
+        uint32_t at_cut = 0;
+        uint64_t silence_before_resume = 0;
+        uint64_t silence_after_resume = 1;
+    };
+
+    constexpr uint32_t kSilenceBlocksBeforeResume = 10;   // 100ms
+    constexpr uint32_t kSilenceBlocksAfterResume = 29;    // 290ms
+
+    auto build_resumed_state = [] {
+        auto fx = std::make_unique<Fx>();
+        ai::vad_step(fx->state, fx->voiced, false);
+        for (uint32_t i = 0; i < kSilenceBlocksBeforeResume; ++i)
+            ai::vad_step(fx->state, fx->silence, false);
+        return fx;
+    };
+    auto run_resume_then_full_silence = [](Fx& fx) {
+        fx.silence_before_resume = fx.state.silence_ns;
+        fx.resumed = ai::vad_step(fx.state, fx.voiced, false);
+        fx.silence_after_resume = fx.state.silence_ns;
+        for (uint32_t i = 0; i < kSilenceBlocksAfterResume; ++i)
+            fx.before_cut = ai::vad_step(fx.state, fx.silence, false);
+        fx.at_cut = ai::vad_step(fx.state, fx.silence, false);
+    };
+    auto expect_silence_restarted = [](const Fx& fx) {
+        REQUIRE(fx.silence_before_resume == 100'000'000);
+        REQUIRE(fx.resumed == 0);
+        REQUIRE(fx.silence_after_resume == 0);
+        REQUIRE(fx.before_cut == 0);
+        REQUIRE(fx.at_cut == 2);
+        REQUIRE_FALSE(fx.state.in_speech);
+    };
+
+    auto fx = build_resumed_state();
+    run_resume_then_full_silence(*fx);
+    expect_silence_restarted(*fx);
 }
 
 TEST_CASE("06：整句缓冲到上限仍接收，超一拍即强制切句", "[06][pure]") {
@@ -643,7 +767,7 @@ TEST_CASE("06：pack_tts_block 回填块头 peer/sequence/is_final 与 PCM", "[0
         VoiceMeta meta = meta16();
         std::vector<std::byte> pcm{std::byte{0x11}, std::byte{0x22}};
         std::vector<std::byte> block;
-        ai::VoiceBlockHeader header{};
+        VoiceBlockHeader header{};
     };
 
     auto build_tts_block = [] {
@@ -661,13 +785,188 @@ TEST_CASE("06：pack_tts_block 回填块头 peer/sequence/is_final 与 PCM", "[0
         REQUIRE(fx.header.meta.sequence == 3);
         REQUIRE(fx.header.meta.is_final == 1);
         REQUIRE(fx.header.pcm_len == 2);
-        REQUIRE(fx.block.size() == sizeof(ai::VoiceBlockHeader) + 2);
-        REQUIRE(fx.block[sizeof(ai::VoiceBlockHeader)] == std::byte{0x11});
+        REQUIRE(fx.block.size() == sizeof(VoiceBlockHeader) + 2);
+        REQUIRE(fx.block[sizeof(VoiceBlockHeader)] == std::byte{0x11});
     };
 
     auto fx = build_tts_block();
     run_pack_block(*fx);
     expect_header_and_payload(*fx);
+}
+
+TEST_CASE("06：convert_pcm 把引擎原生 8k 单声道归一化为目标 16k", "[06][pure]") {
+    struct Fx {
+        std::vector<std::byte> input = bytes_of({0x40, 0x1f, 0x40, 0x1f});
+        std::expected<std::vector<std::byte>, int32_t> output;
+    };
+
+    auto build_native_pcm = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_convert = [](Fx& fx) {
+        fx.output = ai::convert_pcm(fx.input, AudioFormat{8000, 1, 16, 0},
+                                    AudioFormat{16000, 1, 16, 0});
+    };
+    auto expect_doubled_samples = [](const Fx& fx) {
+        REQUIRE(fx.output.has_value());
+        REQUIRE(fx.output->size() == 8);
+        for (size_t i = 0; i < 4; ++i) {
+            int16_t sample = 0;
+            std::memcpy(&sample, fx.output->data() + i * 2, sizeof(sample));
+            REQUIRE(sample == 8000);
+        }
+    };
+
+    auto fx = build_native_pcm();
+    run_convert(*fx);
+    expect_doubled_samples(*fx);
+}
+
+TEST_CASE("06：convert_pcm 原生规格非法时返回 kEngine 不抛异常", "[06][pure]") {
+    struct Fx {
+        std::vector<std::byte> input = bytes_of({1, 2, 3, 4});
+        std::expected<std::vector<std::byte>, int32_t> output;
+    };
+
+    auto build_bad_native = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_convert_bad = [](Fx& fx) {
+        fx.output = ai::convert_pcm(fx.input, AudioFormat{0, 1, 16, 0},
+                                    AudioFormat{16000, 1, 16, 0});
+    };
+    auto expect_engine_error = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.output.has_value());
+        REQUIRE(fx.output.error() == int32_t(AiErr::kEngine));
+    };
+
+    auto fx = build_bad_native();
+    run_convert_bad(*fx);
+    expect_engine_error(*fx);
+}
+
+TEST_CASE("06：chunk_pcm 整除时按 period_frames 平均切块", "[06][pure]") {
+    struct Fx {
+        std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+        AudioFormat fmt{16000, 1, 16, 2};   // 2 帧 = 4 字节
+        std::vector<std::vector<std::byte>> blocks;
+        size_t total = 0;
+    };
+
+    auto build_twelve_bytes = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_chunk = [](Fx& fx) {
+        fx.blocks = ai::chunk_pcm(fx.pcm, fx.fmt);
+        for (const auto& block : fx.blocks) fx.total += block.size();
+    };
+    auto expect_three_blocks = [](const Fx& fx) {
+        REQUIRE(fx.blocks.size() == 3);
+        REQUIRE(fx.blocks[0].size() == 4);
+        REQUIRE(fx.blocks[1].size() == 4);
+        REQUIRE(fx.blocks[2].size() == 4);
+        REQUIRE(fx.total == fx.pcm.size());
+        REQUIRE(fx.blocks[0][0] == std::byte{1});
+        REQUIRE(fx.blocks[2][3] == std::byte{12});
+    };
+
+    auto fx = build_twelve_bytes();
+    run_chunk(*fx);
+    expect_three_blocks(*fx);
+}
+
+TEST_CASE("06：chunk_pcm 余量不足一拍时作为最后一块输出", "[06][pure]") {
+    struct Fx {
+        std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4, 5, 6});
+        AudioFormat fmt{16000, 1, 16, 2};   // 2 帧 = 4 字节
+        std::vector<std::vector<std::byte>> blocks;
+    };
+
+    auto build_six_bytes = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_chunk = [](Fx& fx) {
+        fx.blocks = ai::chunk_pcm(fx.pcm, fx.fmt);
+    };
+    auto expect_full_then_remainder = [](const Fx& fx) {
+        REQUIRE(fx.blocks.size() == 2);
+        REQUIRE(fx.blocks[0].size() == 4);
+        REQUIRE(fx.blocks[1].size() == 2);
+        REQUIRE(fx.blocks[1][0] == std::byte{5});
+        REQUIRE(fx.blocks[1][1] == std::byte{6});
+    };
+
+    auto fx = build_six_bytes();
+    run_chunk(*fx);
+    expect_full_then_remainder(*fx);
+}
+
+TEST_CASE("06：chunk_pcm period_frames 为 0 时整块直出", "[06][pure]") {
+    struct Fx {
+        std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4, 5});
+        AudioFormat fmt{16000, 1, 16, 0};
+        std::vector<std::vector<std::byte>> blocks;
+    };
+
+    auto build_unbounded_period = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_chunk = [](Fx& fx) {
+        fx.blocks = ai::chunk_pcm(fx.pcm, fx.fmt);
+    };
+    auto expect_single_block = [](const Fx& fx) {
+        REQUIRE(fx.blocks.size() == 1);
+        REQUIRE(fx.blocks[0].size() == 5);
+    };
+
+    auto fx = build_unbounded_period();
+    run_chunk(*fx);
+    expect_single_block(*fx);
+}
+
+TEST_CASE("06：chunk_pcm 空输入返回空块集", "[06][pure]") {
+    struct Fx {
+        AudioFormat fmt{16000, 1, 16, 2};
+        std::vector<std::vector<std::byte>> blocks;
+    };
+
+    auto build_empty_input = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_chunk_empty = [](Fx& fx) {
+        fx.blocks = ai::chunk_pcm({}, fx.fmt);
+    };
+    auto expect_no_blocks = [](const Fx& fx) {
+        REQUIRE(fx.blocks.empty());
+    };
+
+    auto fx = build_empty_input();
+    run_chunk_empty(*fx);
+    expect_no_blocks(*fx);
+}
+
+TEST_CASE("06：chunk_pcm 非法帧格式返回空块集", "[06][pure]") {
+    struct Fx {
+        AudioFormat fmt{16000, 1, 16, 2};
+        std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4});
+        std::vector<std::vector<std::byte>> blocks;
+    };
+
+    auto build_bad_format = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->fmt.channels = 0;
+        return fx;
+    };
+    auto run_chunk_bad_format = [](Fx& fx) {
+        fx.blocks = ai::chunk_pcm(fx.pcm, fx.fmt);
+    };
+    auto expect_no_blocks = [](const Fx& fx) {
+        REQUIRE(fx.blocks.empty());
+    };
+
+    auto fx = build_bad_format();
+    run_chunk_bad_format(*fx);
+    expect_no_blocks(*fx);
 }
 
 TEST_CASE("06：SpeechSeg 事件带 task/seg_seq/pipe 与号段", "[06][pure]") {

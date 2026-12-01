@@ -175,6 +175,8 @@ struct Pipe {                // 管道：单消费者队列，消费串行（dra
 };
 ```
 
+**入队保序**：全局队列按目的 `pipe` 分道——每条目的管道持有一个 `ProducerToken` + 入队串行锁，同管道事件按 enqueue 顺序进入同一子队列；跨管道不承诺全局顺序。这样同一逻辑源（如 02 数据就绪 → 客户端桩 → 对话管道）的两拍不会被不同线程池线程投到不同子队列而抖序。
+
 ```cpp
 // ===== disp.cc：资源聚合体（实现文件） =====
 
@@ -182,7 +184,7 @@ struct Pipe {                // 管道：单消费者队列，消费串行（dra
 class Dispatcher {
 public:
     Ring       ring;      // liburing 薄壳：仅循环线程访问（单提交者）
-    MpmcQueue  queue;     // moodycamel 薄壳：多生产者安全
+    MpmcQueue  queue;     // moodycamel 薄壳：多生产者安全（入队按目的 pipe 分道保序）
     ThreadPool pool;      // BS::thread_pool 薄壳
     OpTable    ops;       // 账本
     int        wake_fd = -1;   // eventfd 唤醒通道

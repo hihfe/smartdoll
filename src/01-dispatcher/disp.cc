@@ -9,6 +9,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <any>
 #include <chrono>
 #include <condition_variable>
@@ -60,12 +61,19 @@ class MpmcQueue {            // moodycamel 薄壳
 
 public:
     bool enqueue(Event&& event) { return events_.enqueue(std::move(event)); }
+    bool enqueue(moodycamel::ProducerToken& token, Event&& event) {
+        return events_.enqueue(token, std::move(event));
+    }
+    std::unique_ptr<moodycamel::ProducerToken> make_token() {
+        return std::make_unique<moodycamel::ProducerToken>(events_);
+    }
     bool try_dequeue(Event& event) { return events_.try_dequeue(event); }
     size_t size_approx() const { return events_.size_approx(); }
 };
 
 class ThreadPool {           // BS::thread_pool 薄壳
-    BS::thread_pool pool_;
+    // 客户端同步 RPC 会在一个管道消费线程里等另一个管道的响应：至少两线程才不会自锁。
+    BS::thread_pool pool_{std::max(2u, std::thread::hardware_concurrency())};
 
 public:
     void push(std::function<void()> task) { pool_.push_task(std::move(task)); }
@@ -123,6 +131,13 @@ struct OpTable {             // 01 票根账本（Ledger 协议，见 with.h）
 
 class Dispatcher {
 public:
+    // 每个目的管道一个生产者令牌 + 串行锁：同一管道的事件按 enqueue 顺序入子队列，
+    // 避免「同一逻辑源的两条事件被不同池线程投递」时跨子队列乱序。
+    struct EnqueueLane {
+        std::mutex mu;
+        std::unique_ptr<moodycamel::ProducerToken> token;
+    };
+
     Ring       ring;
     MpmcQueue  queue;
     ThreadPool pool;
@@ -136,6 +151,23 @@ public:
     std::unordered_map<PipeId, std::shared_ptr<Pipe>> pipes;
     PipeId     next_pipe = 1;
     std::atomic<size_t> dropped{0};
+    std::mutex lanes_mu;
+    std::unordered_map<PipeId, std::unique_ptr<EnqueueLane>> lanes;
+
+    void enqueue(Event&& ev) {
+        EnqueueLane* lane = nullptr;
+        {
+            std::lock_guard lk(lanes_mu);
+            auto& slot = lanes[ev.pipe];
+            if (!slot) {
+                slot = std::make_unique<EnqueueLane>();
+                slot->token = queue.make_token();
+            }
+            lane = slot.get();
+        }
+        std::lock_guard lk(lane->mu);
+        (void)queue.enqueue(*lane->token, std::move(ev));
+    }
 
     bool stopped() const { return !running.load(); }   // live 切面查
     ~Dispatcher() {
@@ -204,7 +236,8 @@ static void drain_pipe(std::shared_ptr<Pipe> pipe);   // 前置声明（调度�
 
 void enqueue_event(Dispatcher& d, Event&& ev) {       // 入队点：backpressure 判定套在入队口
     bool ok = with(backpressure(d, ev), [&] {         // 业务：入队
-        return d.queue.enqueue(std::move(ev));
+        d.enqueue(std::move(ev));
+        return true;
     });
     if (!ok) d.dropped++;                             // 丢弃即计数
 }

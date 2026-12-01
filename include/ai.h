@@ -7,7 +7,9 @@
 //     LlmTransport 换成 net 桩，契约与号段不动。
 //   · Ai 以 AIPtr（删除器住实现文件）返回：类不完整也能销毁（同 DispatcherPtr/StreamIoPtr）。
 //   · 引擎接口（AsrEngine/TtsEngine）上移本文件：注入缝要求 mock 可见，真机壳仍住 ai.cc。
-//   · serve() 暂为空实现：02 尚无"登记 RPC 处理器"门面，待 02 补 handler 注册后接线。
+//   · serve(Ai&, PeerId) 启用 02 RPC：请求体 JSON 分派；远程任务事件经 ipc::notify
+//     信封回程（信封格式见 doc/modules/06-ai.md）。inbox() 供 06 启动时作 connect
+//     的 events 管道；serve 的 peer 是主进程对端（TTS 出块目标）。
 // 详见 doc/modules/06-ai.md。
 
 #include <cstddef>
@@ -31,6 +33,7 @@
 // 事件定义 = 策略行（policy.h，声明即注册）：满时策略随声明出生，不写分支。
 inline constexpr EventDef kTypeAiError     {500, kAi, Qos::kBlock};     // 子组件错误（负载 = AiErrorInfo）
 inline constexpr EventDef kTypeAiCancelDone{501, kAi, Qos::kBlock};     // 取消完成回执（负载 = TaskId）
+inline constexpr EventDef kTypeAiOpenAck   {502, kAi, Qos::kBlock};     // 客户端桩：asr_open 已建流（负载 = TaskId）
 inline constexpr EventDef kTypeAiDead      {503, kAi, Qos::kBlock};     // 引擎不可用（负载 = AiDeadInfo）
 
 inline constexpr EventDef kTypeSpeechBegin {510, kAi, Qos::kBlock};     // 语音开始（负载 = SpeechSeg）
@@ -110,7 +113,7 @@ struct LlmDone {            // kTypeLlmDone 负载
 
 struct TtsSpec {            // synthesize 参数
     uint32_t    route;      // 出块路由标签（块头 peer），06 不解释
-    AudioFormat fmt;        // 期望输出参数；period_frames = 出块粒度
+    AudioFormat fmt;        // 期望输出参数；06 负责反向归一化并按 period_frames 重切块
     std::string voice;      // 音色名，空 = 默认
 };
 
@@ -153,7 +156,10 @@ using TtsBlockSink = std::function<bool(TtsBlock&&)>;
 class TtsEngine {
 public:
     virtual ~TtsEngine() = default;
-    // 合成一个文本单元，逐块产出（period 粒度）；失败返 AiErr。
+    // 模型原生输出规格：06 据此把 PCM 反向归一化到 TtsSpec.fmt（period 字段不参与转换）。
+    virtual AudioFormat format() const = 0;
+    // 合成一个文本单元，逐块产出（模型原生粒度即可）；失败返 AiErr。
+    // 06 在出口统一做格式归一化与 period_frames 重切块，引擎不必关心终端 fmt。
     virtual std::expected<void, int32_t> synthesize(std::string_view text, const TtsSpec& spec,
                                                     const TtsBlockSink& emit) = 0;
 };
@@ -177,6 +183,33 @@ struct AiDeps {
     uint8_t                    dialect = 0;   // LLM 方言（0 = OpenAI 形）
 };
 
+// ===== sherpa-onnx 真机引擎装配参数（装配处使用；未编译进 sherpa 时工厂返回 kEngine） =====
+struct SherpaAsrConfig {
+    std::string model_type;   // transducer / paraformer / sense_voice / whisper / nemo_ctc
+    std::string model;        // 单模型族（paraformer / sense_voice / nemo_ctc）
+    std::string encoder;      // transducer / whisper
+    std::string decoder;      // transducer / whisper
+    std::string joiner;       // transducer
+    std::string tokens;       // 词表
+    std::string language;     // whisper / sense_voice，空 = 默认
+    std::string provider = "cpu";
+    int32_t     num_threads = 1;
+    bool        debug = false;
+};
+
+struct SherpaTtsConfig {
+    std::string model;        // VITS onnx
+    std::string tokens;       // 词表
+    std::string data_dir;     // espeak-ng-data
+    std::string lexicon;      // 可选词典
+    std::string dict_dir;     // 可选 jieba 词典
+    std::string provider = "cpu";
+    int32_t     speaker_id = 0;
+    float       speed = 1.0f;
+    int32_t     num_threads = 1;
+    bool        debug = false;
+};
+
 // ===== 门面：自由函数操作集，资源引用作第一参数 =====
 namespace ai {
 
@@ -189,10 +222,24 @@ using AiPtr = std::unique_ptr<Ai, AiDeleter>;
 
 // ---- 06 进程内（AI 进程启动时装配） ----
 AiPtr create(Dispatcher&, Timer&, Ipc&, AiDeps);   // 资源出生（RAII）+ 引擎注入
-void  serve(Ai&);            // 登记 RPC 处理器（02 handler 门面待补，当前空实现）
-void  stop(Ai&);             // 在飞任务 kBroken 结案 → 拆引擎；之后门面调用一律拒绝
+PipeId inbox(Ai&);           // 06 收件管道：06 启动时作 ipc::connect 的 events 参数
+void  serve(Ai&, PeerId);    // 启用 02 RPC（请求分派 + 事件 notify 回程）；peer = 主进程对端
+void  stop(Ai&);             // 在飞任务 kBroken 结案 → 拒新单；引擎随资源体析构（等代跑归零）释放
 
-// ---- 客户端（M2 对话进程；当前直接驱动进程内本体，02 RPC 桩后补） ----
+// ---- 客户端半边（M2 对话进程；异步桩，内部经 02 请求/响应） ----
+// 装配顺序：open_client(…, app_events) → ipc::connect(path, ai::inbox(ai)) → bind_hub(ai, peer)。
+// app_events 收 06 任务事件（510/511/512/550/551/580/581/500/501/502/503）与数据面块；
+// inbox(ai) 是客户端内部 RPC 管道（响应异步销账，不占业务线程）。
+// 客户端自行发任务号（请求带 hint），门面立即返回；asr_open 的建流完成以 502 回执为准。
+AiPtr open_client(Dispatcher&, Timer&, Ipc&, PipeId app_events);
+void  bind_hub(Ai&, PeerId hub);   // connect 之后绑定 hub 对端；绑定前调用一律返回 0
+bool  is_client(Ai&);              // true = 客户端桩（asr_open 以 502 回执表示建流完成）
+
+// ---- 引擎装配：真机 = sherpa-onnx（未编译或装载失败返回 kEngine） ----
+std::expected<std::shared_ptr<AsrEngine>, int32_t> make_sherpa_asr(const SherpaAsrConfig&);
+std::expected<std::shared_ptr<TtsEngine>, int32_t> make_sherpa_tts(const SherpaTtsConfig&);
+
+// ---- 客户端（M2 对话进程）：同一签名，client 模式下编成 02 请求并限时等待响应 ----
 TaskId asr_open(Ai&, const AsrSpec&, PipeId events);
 TaskId llm_request(Ai&, const LlmRequest&, PipeId events, uint64_t timeout_ns);
 TaskId synthesize(Ai&, const TtsSpec&, std::string_view text, PipeId events);

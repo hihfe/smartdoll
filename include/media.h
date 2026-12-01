@@ -6,6 +6,7 @@
 // 传输层只搬运、不解释。详见 doc/media.md。
 
 #include <cstdint>
+#include <type_traits>
 
 struct AudioFormat {          // 音频参数：05 设备侧与 06 语音前端共用
     uint32_t sample_rate;     // Hz
@@ -21,6 +22,14 @@ struct VoiceMeta {            // 语音元数据：终端线格式的 JSON 字�
     uint32_t sequence;        // 分块序号，从 0 开始
     uint8_t  is_final;        // 整句结束标志（非块结束标志）：含义归 06/M2
 };
+
+struct VoiceBlockHeader {    // 02 数据面块：定长头 + 裸 PCM（kKindVoicePcm）
+    uint32_t  peer;          // 流键 / 路由标签：= AsrSpec.src / TtsSpec.route
+    VoiceMeta meta;          // 块元数据（sequence / is_final 由 06 解释或产生）
+    uint32_t  pcm_len;       // 头后裸 PCM 字节数
+};
+static_assert(std::is_trivially_copyable_v<VoiceBlockHeader>,
+              "media: VoiceBlockHeader 必须可按字节 memcpy（共享内存线格式）");
 
 // 大块负载的种类（不透明编号）：语义由生产与消费双方约定，传输层不解释。
 constexpr uint32_t kKindVoicePcm = 1;   // 终端语音：负载 = 语音头 + 裸 PCM

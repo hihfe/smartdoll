@@ -1,0 +1,335 @@
+// ===== hub_main.cc：T3 星型中枢（拉起 05/06/dialog，转发控制面与数据面） =====
+// 一环一方向：hub→child / child→hub 两条 memfd 环，fork/exec 前建好并把 fd 经环境变量
+// 传给子进程（DOLL_RING_TX_* / DOLL_RING_RX_*）；child hello 后 hub 安装自身环。
+// hub 不做业务、不解释 PCM，路由约定见 include/relay.h。
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "disp.h"
+#include "hub_relay.h"
+#include "ipc.h"
+#include "ipc_internal.h"
+#include "relay.h"
+#include "tmr.h"
+
+extern char** environ;
+
+namespace {
+
+struct Options {
+    std::string sock;
+    std::string in = "data/hello.wav";
+    std::string out = "out/reply.wav";
+    std::string engine = "mock";
+    std::string reply = "你好，我是小希。";
+    std::string asr_dir;
+    std::string tts_dir;
+    uint32_t turns = 2;
+    uint32_t timeout_s = 120;
+    uint32_t period_ms = 20;
+    uint32_t capture_gap_ms = 5000;
+};
+
+struct ChildSlot {
+    std::string bin;
+    std::vector<std::string> args;
+    std::optional<ipc::ShmRing> hub_to_child;
+    std::optional<ipc::ShmRing> child_to_hub;
+    pid_t pid = -1;
+};
+
+void print_usage() {
+    std::fprintf(stderr,
+                 "usage: doll-hub --in <wav> --out <wav> [--engine mock|real] "
+                 "[--reply <text>] [--turns N] [--sock <uds>] [--timeout S]\n"
+                 "               [--asr-dir <dir>] [--tts-dir <dir>] [--period-ms N]\n");
+}
+
+bool parse_u32(const char* text, uint32_t& out) {
+    if (text == nullptr || *text == '\0') return false;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0') return false;
+    out = uint32_t(value);
+    return true;
+}
+
+bool parse_args(int argc, char** argv, Options& opt) {
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        const auto next = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "missing value for %s\n", name);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (std::strcmp(arg, "--in") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.in = v;
+        } else if (std::strcmp(arg, "--out") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.out = v;
+        } else if (std::strcmp(arg, "--engine") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.engine = v;
+        } else if (std::strcmp(arg, "--reply") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.reply = v;
+        } else if (std::strcmp(arg, "--asr-dir") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.asr_dir = v;
+        } else if (std::strcmp(arg, "--tts-dir") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.tts_dir = v;
+        } else if (std::strcmp(arg, "--sock") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.sock = v;
+        } else if (std::strcmp(arg, "--turns") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.turns)) return false;
+        } else if (std::strcmp(arg, "--timeout") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.timeout_s)) return false;
+        } else if (std::strcmp(arg, "--period-ms") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.period_ms)) return false;
+        } else if (std::strcmp(arg, "--capture-gap-ms") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.capture_gap_ms)) return false;
+        } else if (std::strcmp(arg, "--once") == 0) {
+            // 兼容验收命令：本实现本就单次运行后退出。
+        } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+            print_usage();
+            std::exit(0);
+        } else {
+            std::fprintf(stderr, "unknown argument: %s\n", arg);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string executable_dir() {
+    char buffer[4096];
+    const ssize_t size = ::readlink("/proc/self/exe", buffer, sizeof buffer - 1);
+    if (size <= 0) return ".";
+    buffer[size] = '\0';
+    return std::filesystem::path(buffer).parent_path().string();
+}
+
+bool spawn_child(ChildSlot& child) {
+    child.hub_to_child.emplace(ipc::kRingBytes);
+    child.child_to_hub.emplace(ipc::kRingBytes);
+    if (!child.hub_to_child->ok() || !child.child_to_hub->ok()) return false;
+
+    // 固定落到 3..6：posix_spawn 的 dup2 会清 CLOEXEC；源 fd 先抬到高位避免自我 dup。
+    const int sources[4] = {child.child_to_hub->memfd_fd(), child.child_to_hub->wake_fd(),
+                            child.hub_to_child->memfd_fd(), child.hub_to_child->wake_fd()};
+    int high[4] = {-1, -1, -1, -1};
+    for (int i = 0; i < 4; ++i) {
+        high[i] = ::fcntl(sources[i], F_DUPFD_CLOEXEC, 100);
+        if (high[i] < 0) {
+            for (int j = 0; j < i; ++j) ::close(high[j]);
+            return false;
+        }
+    }
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        for (int fd : high) ::close(fd);
+        return false;
+    }
+    for (int i = 0; i < 4; ++i)
+        posix_spawn_file_actions_adddup2(&actions, high[i], 3 + i);
+
+    std::vector<std::string> env_strings;
+    for (char** item = environ; item != nullptr && *item != nullptr; ++item) {
+        if (std::strncmp(*item, "DOLL_RING_", 10) == 0) continue;
+        env_strings.emplace_back(*item);
+    }
+    env_strings.push_back("DOLL_RING_TX_MEMFD=3");
+    env_strings.push_back("DOLL_RING_TX_EFD=4");
+    env_strings.push_back("DOLL_RING_RX_MEMFD=5");
+    env_strings.push_back("DOLL_RING_RX_EFD=6");
+    std::vector<char*> envp;
+    envp.reserve(env_strings.size() + 1);
+    for (std::string& item : env_strings) envp.push_back(item.data());
+    envp.push_back(nullptr);
+
+    std::vector<char*> argv;
+    argv.push_back(child.bin.data());
+    for (std::string& arg : child.args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    const int rc = ::posix_spawn(&pid, child.bin.c_str(), &actions, nullptr, argv.data(),
+                                 envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    for (int fd : high) ::close(fd);
+    if (rc != 0) {
+        std::fprintf(stderr, "doll-hub: posix_spawn %s failed: %s\n", child.bin.c_str(),
+                     std::strerror(rc));
+        return false;
+    }
+    child.pid = pid;
+    return true;
+}
+
+bool install_rings(Ipc& ipc_endpoint, doll::hub::Relay& relay, ChildSlot& child,
+                   PeerId peer) {
+    if (!child.hub_to_child || !child.child_to_hub) return false;
+    const RingId tx =
+        ipc::install_ring(ipc_endpoint, peer, ipc::RingDir::kTx,
+                          std::move(*child.hub_to_child), relay.inbox(), false);
+    child.hub_to_child.reset();
+    if (tx == 0) return false;
+    const RingId rx =
+        ipc::install_ring(ipc_endpoint, peer, ipc::RingDir::kRx,
+                          std::move(*child.child_to_hub), relay.inbox(), true);
+    child.child_to_hub.reset();
+    return rx != 0;
+}
+
+void terminate_children(std::map<uint8_t, ChildSlot>& children) {
+    for (auto& [role, child] : children) {
+        (void)role;
+        if (child.pid > 0) (void)::kill(child.pid, SIGTERM);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (auto& [role, child] : children) {
+        (void)role;
+        if (child.pid <= 0) continue;
+        bool reaped = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            int status = 0;
+            const pid_t done = ::waitpid(child.pid, &status, WNOHANG);
+            if (done == child.pid) {
+                reaped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!reaped) {
+            (void)::kill(child.pid, SIGKILL);
+            int status = 0;
+            (void)::waitpid(child.pid, &status, 0);
+        }
+        child.pid = -1;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse_args(argc, argv, opt)) {
+        print_usage();
+        return 2;
+    }
+    if (opt.turns == 0) opt.turns = 1;
+    if (opt.sock.empty())
+        opt.sock = "/tmp/doll-hub-" + std::to_string(::getpid()) + ".sock";
+    if (const auto parent = std::filesystem::path(opt.out).parent_path(); !parent.empty())
+        std::filesystem::create_directories(parent);
+
+    auto dispatcher = disp::create();
+    auto timer = tmr::create(*dispatcher);
+    auto ipc = ipc::create(*dispatcher, *timer);
+    doll::hub::Relay router(*dispatcher, *timer, *ipc);
+
+    const std::string dir = executable_dir();
+    const auto bin = [&](const char* env_name, const char* default_name) {
+        if (const char* env = std::getenv(env_name)) return std::string(env);
+        return (std::filesystem::path(dir) / default_name).string();
+    };
+
+    std::map<uint8_t, ChildSlot> children;
+    children[relay::kRoleStio] = ChildSlot{
+        bin("DOLL_STIO_BIN", "doll-stio"),
+        {"--sock", opt.sock, "--in", opt.in, "--out", opt.out, "--period-ms",
+         std::to_string(opt.period_ms), "--gap-ms", std::to_string(opt.capture_gap_ms)},
+        std::nullopt, std::nullopt, -1};
+    std::vector<std::string> ai_args{"--sock", opt.sock, "--engine", opt.engine,
+                                     "--reply", opt.reply};
+    if (!opt.asr_dir.empty()) {
+        ai_args.push_back("--asr-dir");
+        ai_args.push_back(opt.asr_dir);
+    }
+    if (!opt.tts_dir.empty()) {
+        ai_args.push_back("--tts-dir");
+        ai_args.push_back(opt.tts_dir);
+    }
+    children[relay::kRoleAi] =
+        ChildSlot{bin("DOLL_AI_BIN", "doll-ai"), ai_args, std::nullopt, std::nullopt, -1};
+    children[relay::kRoleDlg] = ChildSlot{
+        bin("DOLL_DLG_BIN", "doll-dialog"),
+        {"--sock", opt.sock, "--turns", std::to_string(opt.turns), "--timeout-ms",
+         std::to_string(opt.timeout_s * 1000u)},
+        std::nullopt, std::nullopt, -1};
+
+    ipc::listen(*ipc, opt.sock, router.inbox());
+    router.set_bound_hook([&](uint8_t role, PeerId peer) {
+        auto it = children.find(role);
+        if (it == children.end()) return false;
+        return install_rings(*ipc, router, it->second, peer);
+    });
+
+    bool spawned = true;
+    for (auto& [role, child] : children) {
+        (void)role;
+        if (!spawn_child(child)) {
+            spawned = false;
+            break;
+        }
+    }
+    if (!spawned) {
+        std::fprintf(stderr, "doll-hub: failed to spawn child processes\n");
+        terminate_children(children);
+        return 1;
+    }
+
+    std::atomic<bool> timed_out{false};
+    std::thread monitor([&] {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(opt.timeout_s);
+        while (!router.done() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!router.done()) timed_out.store(true);
+        disp::stop(*dispatcher);
+    });
+
+    disp::run(*dispatcher);
+    monitor.join();
+    terminate_children(children);
+    ipc::stop(*ipc);
+    ::unlink(opt.sock.c_str());
+
+    if (timed_out.load()) {
+        std::fprintf(stderr, "doll-hub: timed out after %u s\n", opt.timeout_s);
+        return 3;
+    }
+    return router.exit_code();
+}

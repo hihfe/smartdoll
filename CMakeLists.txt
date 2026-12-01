@@ -55,10 +55,81 @@ add_library(stio STATIC src/05-device-io/stio.cc)
 target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${ASOUND_LIB})
 target_include_directories(stio PRIVATE src/05-device-io)
 
-# AI 域（ASR/TTS/LLM 引擎经注入缝；一期全 mock，真机壳后补）
-add_library(ai06 STATIC src/06-ai/ai.cc)
+# AI 域（ASR/TTS/LLM 引擎经注入缝；sherpa-onnx 真机壳可选用）
+set(DOLL_SHERPA_ROOT "" CACHE PATH "sherpa-onnx root containing include/ and lib/")
+option(DOLL_WITH_SHERPA "Build sherpa-onnx ASR/TTS engines when the library is found" ON)
+
+find_path(SHERPA_INCLUDE_DIR sherpa-onnx-c-api.h
+    HINTS ${DOLL_SHERPA_ROOT}/include
+          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/include)
+find_library(SHERPA_C_API_LIB NAMES sherpa-onnx-c-api
+    HINTS ${DOLL_SHERPA_ROOT}/lib
+          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib)
+find_library(SHERPA_ORT_LIB NAMES onnxruntime
+    HINTS ${DOLL_SHERPA_ROOT}/lib
+          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib)
+
+# 未找到时不缓存 NOTFOUND：用户先 configure、后放库再 configure 也能重新探测。
+foreach(sherpa_var SHERPA_INCLUDE_DIR SHERPA_C_API_LIB SHERPA_ORT_LIB)
+    if(NOT ${sherpa_var})
+        unset(${sherpa_var} CACHE)
+    endif()
+endforeach()
+
+if(DOLL_WITH_SHERPA AND SHERPA_INCLUDE_DIR AND SHERPA_C_API_LIB AND SHERPA_ORT_LIB)
+    set(DOLL_SHERPA_FOUND ON)
+    message(STATUS "06 AI: sherpa-onnx engines enabled (${SHERPA_C_API_LIB})")
+else()
+    set(DOLL_SHERPA_FOUND OFF)
+    message(STATUS "06 AI: sherpa-onnx engines disabled (stub factories return kEngine)")
+endif()
+
+add_library(ai06 STATIC src/06-ai/ai.cc src/06-ai/ai_rpc.cc src/06-ai/ai_client.cc
+                        src/06-ai/mock_engines.cc)
 target_link_libraries(ai06 PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
 target_include_directories(ai06 PRIVATE src/06-ai)
+
+if(DOLL_SHERPA_FOUND)
+    target_sources(ai06 PRIVATE src/06-ai/sherpa.cc)
+    target_compile_definitions(ai06 PRIVATE DOLL_WITH_SHERPA=1)
+    target_include_directories(ai06 PRIVATE ${SHERPA_INCLUDE_DIR})
+    target_link_libraries(ai06 PRIVATE ${SHERPA_C_API_LIB} ${SHERPA_ORT_LIB})
+else()
+    target_sources(ai06 PRIVATE src/06-ai/sherpa_stub.cc)
+endif()
+
+# 对话业务层（M2）：四步编排 / 拼句 / 多轮 / 打断
+add_library(dlg STATIC src/biz-dialog/dlg.cc)
+target_link_libraries(dlg PUBLIC doll_contracts disp tmr ipc ai06)
+target_include_directories(dlg PRIVATE src/biz-dialog)
+
+# ===== T3 文件出入口与四进程可执行 =====
+add_library(doll_wav STATIC tools/audio/wav_io.cc tools/audio/wav_pcm_shell.cc)
+target_link_libraries(doll_wav PUBLIC doll_contracts stio)
+target_include_directories(doll_wav PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+
+add_library(doll_apps STATIC tools/apps/child_link.cc tools/apps/hub_relay.cc
+                             tools/apps/stio_events.cc)
+target_link_libraries(doll_apps PUBLIC doll_contracts disp tmr ipc)
+target_include_directories(doll_apps PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/apps)
+
+add_executable(doll-ai tools/apps/ai_main.cc)
+target_link_libraries(doll-ai PRIVATE doll_apps ai06 ipc tmr disp)
+target_include_directories(doll-ai PRIVATE src/06-ai)
+
+add_executable(doll-stio tools/apps/stio_main.cc)
+target_link_libraries(doll-stio PRIVATE doll_wav doll_apps stio ipc tmr disp)
+
+add_executable(doll-dialog tools/apps/dialog_main.cc)
+target_link_libraries(doll-dialog PRIVATE doll_apps dlg ai06 ipc tmr disp)
+target_include_directories(doll-dialog PRIVATE src/biz-dialog)
+
+add_executable(doll-hub tools/apps/hub_main.cc)
+target_link_libraries(doll-hub PRIVATE doll_apps ipc tmr disp)
+target_include_directories(doll-hub PRIVATE src/02-ipc)
+
+set_target_properties(doll-ai doll-stio doll-dialog doll-hub PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
 enable_testing()
 add_subdirectory(tests)

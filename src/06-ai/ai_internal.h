@@ -65,6 +65,7 @@ struct TaskEntry {
     TaskId      id = 0;
     uint8_t     kind = 0;
     PipeId      events = kNoPipe;
+    PeerId      peer = 0;         // 0 = 进程内本地；非 0 = 02 对端（事件走 notify 信封）
     uint32_t    tag = 0;          // ASR = AsrSpec.src；TTS = TtsSpec.route；LLM = 0
     TimerHandle th = 0;           // 04：LLM 首增量超时（出首增量即撤）
 };
@@ -74,13 +75,16 @@ public:
     using entry_type = TaskEntry;
     using id_type = TaskId;
 
-    TaskId add(uint8_t kind, PipeId events, uint32_t tag);
+    TaskId add(uint8_t kind, PipeId events, uint32_t tag, PeerId peer = 0);
+    TaskId add_with_id(TaskId hint, uint8_t kind, PipeId events, uint32_t tag,
+                       PeerId peer = 0);   // hint 冲突返回 0
     std::optional<TaskEntry> find(TaskId) const;     // 只读快照（不持锁返回指针）
     std::optional<TaskEntry> take(TaskId);           // 找到即摘除（终态唯一化）
     bool has(TaskId) const;
     void set_timer(TaskId, TimerHandle);
     std::vector<TaskEntry> take_all();
     std::vector<TaskEntry> take_kind(uint8_t kind);
+    bool has_kind(uint8_t kind) const;
     size_t size() const;
     uint64_t late_drops() const;
     void note_late();
@@ -97,6 +101,7 @@ struct SpeechState {
     TaskId      task = 0;
     AsrSpec     spec{};
     PipeId      events = kNoPipe;   // 业务事件收件管道（登记时定，切句不查账本）
+    PeerId      peer = 0;           // 0 = 本地；非 0 = 02 对端（事件走 notify 信封）
     uint32_t    next_seg = 0;       // 下一个整句序号
     uint64_t    expect_seq = 0;     // sequence 对账：跳号 = 丢块
     bool        in_speech = false;  // kSegVad 状态机；kSegUpstream 首拍即置位
@@ -118,7 +123,7 @@ struct LlmParseState {              // 每 LLM 任务一份：流断句缓冲
 // ===== 纯函数：查询 / 变换，无副作用，可直接单测 =====
 constexpr AudioFormat kModelAudioFormat{16000, 1, 16, 0};   // 模型输入规格（归一化目标）
 constexpr uint64_t    kVadSilenceCutNs = 300'000'000;        // 尾静音 300ms 判整句结束
-constexpr size_t      kSegMaxPcmBytes  = 16'000;             // 整句缓冲上限（0.5s @ 16k mono 16bit）
+constexpr size_t      kSegMaxPcmBytes  = 256'000;            // 整句缓冲上限（8s @ 16k mono 16bit）
 constexpr int32_t     kVadEnergyThreshold = 300;             // 有声判定（int16 平均振幅）
 
 std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte> pcm,
@@ -142,21 +147,93 @@ struct SpeechInfo {             // 白盒观测
 };
 std::optional<SpeechInfo> speech_info(Ai&, uint32_t src);     // 未登记 = nullopt
 size_t   stream_count(Ai&);
+size_t   task_count(Ai&);                                     // 在飞任务数（白盒观测）
 uint64_t late_drops(Ai&);                                     // 迟到/落空销账累计
-PipeId   inbox(Ai&);                                          // 06 收件管道（测试投内部事件用）
+uint64_t tts_write_drops(Ai&);                                // TTS 数据面写失败/无对端丢弃累计
+uint64_t notify_drops(Ai&);                                   // 远程事件信封编码失败丢弃累计
+uint64_t data_drops(Ai&);                                     // 入站块无流/头非法丢弃累计
 
 std::expected<std::string, int32_t> encode_llm_request(const LlmRequest&, uint8_t dialect);
 std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState&, std::string_view);
 std::string decode_llm_usage(std::string_view payload);       // 从一条 SSE JSON 里摘 usage 对象
 
-struct VoiceBlockHeader {       // 02 数据面块：定长头 + 裸 PCM（TTS 出块用）
-    uint32_t  peer;
-    VoiceMeta meta;
-    uint32_t  pcm_len;
-};
-static_assert(std::is_trivially_copyable_v<VoiceBlockHeader>);
-
 std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta, std::span<const std::byte> pcm);
+
+// ===== 02 RPC：请求解析 / 响应编码 / 事件 notify 信封 =====
+enum class RpcOp : uint8_t { kAsrOpen, kLlm, kTts, kCancel };
+
+struct RpcCall {
+    RpcOp       op = RpcOp::kCancel;
+    AsrSpec     asr{};
+    LlmRequest  llm{};
+    TtsSpec     tts{};
+    std::string text;
+    TaskId      task = 0;
+    TaskId      hint = 0;          // 客户端指定任务号；0 = 服务端发号
+    PipeId      events = kNoPipe;
+    uint64_t    timeout_ns = 0;
+};
+std::expected<RpcCall, int32_t> parse_rpc_call(std::string_view request_body);
+std::string encode_rpc_ok(TaskId task);
+std::string encode_rpc_fail();
+
+// 客户端半边：请求编码（纯函数）与响应解析。
+std::string encode_asr_open_request(const AsrSpec&, PipeId events, TaskId hint);
+std::string encode_llm_request_call(const LlmRequest&, PipeId events, uint64_t timeout_ns,
+                                    TaskId hint);
+std::string encode_tts_request(const TtsSpec&, std::string_view text, PipeId events,
+                               TaskId hint);
+std::string encode_cancel_request(TaskId);
+
+struct RpcResult {
+    bool   ok = false;
+    TaskId task = 0;
+};
+std::expected<RpcResult, int32_t> parse_rpc_response(std::string_view body);
+
+// 客户端装配（Ai 资源体内部持有）：RPC 管道 + hub 对端 + 在飞请求表。
+// 客户端自行发任务号（请求 hint），服务端回执只用于 502 / 失败事件，不阻塞调用线程。
+struct OutstandingCall {
+    TaskId task = 0;
+    RpcOp  op = RpcOp::kCancel;
+    PipeId events = kNoPipe;   // 该调用声明的事件管道（502 / 失败回执投这里）
+};
+
+struct ClientState {
+    Dispatcher* d = nullptr;
+    Ipc*        ipc = nullptr;
+    PipeId      inbox = kNoPipe;       // connect 的 events 管道（响应/通知/数据都到这）
+    PipeId      app_events = kNoPipe;  // 业务事件与数据块转投的管道
+    std::atomic<PeerId> hub{0};
+    std::atomic<bool>   live{true};
+    std::atomic<TaskId> next_task{1ull << 63};   // 与服务端自增号段隔离
+
+    std::mutex mu;
+    std::map<RequestId, OutstandingCall> outstanding;
+    std::map<RequestId, IpcMessageView>  early;   // 响应先于登记：留待调用线程补查
+};
+
+void on_client_event(ClientState&, const Event&);
+void client_shutdown(ClientState&);
+AiPtr make_client_ai(Dispatcher&, Timer&, Ipc&, std::unique_ptr<ClientState>);
+ClientState* client_of(Ai&);      // 非 client 模式返回 nullptr
+
+// 客户端门面落地：取本地任务号 → 发请求（不等待）→ 返回号；失败返回 0 / false。
+TaskId client_next_task(Ai&);
+bool   client_send(Ai&, RpcOp, TaskId task, PipeId events, std::string body,
+                   uint64_t timeout_ns);
+bool   client_cancel(Ai&, TaskId);
+
+std::expected<std::string, int32_t> encode_event_envelope(const Event&);
+std::expected<Event, int32_t> decode_event_envelope(std::string_view envelope_body);
+
+// TTS 出口：模型原生 PCM → TtsSpec.fmt，再按 period_frames 重切块。
+// 引擎只产原生格式；归一化与切块责任在 06，换引擎不漂移。
+std::expected<std::vector<std::byte>, int32_t> convert_pcm(std::span<const std::byte> pcm,
+                                                           const AudioFormat& from,
+                                                           const AudioFormat& to);
+std::vector<std::vector<std::byte>> chunk_pcm(std::span<const std::byte> pcm,
+                                              const AudioFormat& fmt);
 
 Event make_seg_event(TaskId, uint32_t seg_seq, EventType, PipeId, uint64_t now_ns);
 Event to_event(const AsrResult&, PipeId, uint64_t now_ns);

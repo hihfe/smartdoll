@@ -1,0 +1,72 @@
+# vendor/sherpa：sherpa-onnx 真机引擎依赖
+
+06 AI 的可选真机 ASR/TTS 后端。**未放置动态库时 CMake 自动回退到桩工厂**（`make_sherpa_*` 返回 `kEngine`），不影响构建与既有测试。
+
+| 件 | 版本 | 来源 | 落点 |
+|---|---|---|---|
+| C API 头 | v1.12.14 (Apache-2.0) | `sherpa-onnx/c-api/c-api.h` | `include/sherpa-onnx-c-api.h`（已入库） |
+| 动态库 | v1.12.14 linux-x64 shared | GitHub Release `sherpa-onnx-v1.12.14-linux-x64-shared.tar.bz2` | `lib/`（gitignore，本地/目标机放置） |
+
+## 为什么锁定 v1.12.14
+
+sherpa-onnx v2.0.0 起 VITS 的 `--vits-data-dir` 被废弃，文本输入必须由外部音素化器
+（如 piper_phonemize）转成 `phoneme_codepoints`，否则 `espeak-ng-data` 不生效。
+v1.12.14 仍支持 `data_dir` + 文本直入，适配层零额外依赖；升级 v2 时需同时引入音素化，
+只改 `src/06-ai/sherpa.cc`，06 契约不动。
+
+## 获取
+
+```bash
+tools/fetch_sherpa.sh              # 只取动态库（约 27MB 压缩包）
+tools/fetch_sherpa.sh --models     # 另取 ASR + 默认中文 TTS（fanchen-C）
+
+# 需要回退候选时再显式指定
+tools/fetch_sherpa.sh --models --tts-model aishell3   # 中文回退，原生 8 kHz
+tools/fetch_sherpa.sh --models --tts-model amy        # 英文回退
+tools/fetch_sherpa.sh --models --tts-model all        # 三个 TTS 全取
+```
+
+脚本默认走 `https://gh-proxy.com/` 前缀；直连可用 `GH_PROXY= tools/fetch_sherpa.sh`。
+模型目录已被 `.gitignore` 忽略，不入库。
+
+## 测试用模型
+
+| 用途 | 模型 | 原生采样率 | 装配要点 | 环境变量 |
+|---|---|---|---|---|
+| ASR | `sherpa-onnx-paraformer-zh-small-2024-03-09` | 16 kHz | `model.int8.onnx` + `tokens.txt` | `DOLL_SHERPA_ASR_DIR` |
+| TTS 默认 | `vits-zh-hf-fanchen-C` | 16 kHz | `vits-zh-hf-fanchen-C.onnx` + `tokens.txt` + `lexicon.txt` + `dict/` | `DOLL_SHERPA_TTS_DIR` |
+| TTS 回退 | `vits-zh-aishell3` | 8 kHz | `vits-aishell3.onnx` + `tokens.txt` + `lexicon.txt` | `DOLL_SHERPA_TTS_DIR` |
+| TTS 英文回退 | `vits-piper-en_US-amy-low` | 16 kHz | `en_US-amy-low.onnx` + `tokens.txt` + `espeak-ng-data/` | `DOLL_SHERPA_TTS_DIR` |
+
+> fanchen-C 的模型元数据带 `jieba=1`，**必须同时给 `dict_dir`**（压缩包内的 `dict/`），
+> 否则 sherpa 报 `Please provide --vits-dict-dir for Chinese TTS models using jieba`。
+> `SherpaTtsConfig` 已支持 `lexicon` / `dict_dir`，P0 冒烟已验证。
+
+不设置环境变量时真机用例 SKIP；设置了但模型或 WAV 缺失会失败。
+
+## 手工冒烟（wav→text / text→wav）
+
+```bash
+# 输入 WAV 默认用仓库内 data/hello.wav；也可用 DOLL_SHERPA_ASR_WAV 指定
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
+DOLL_SHERPA_TTS_OUT=/tmp/doll-reply.wav \
+ctest --test-dir build -R test_ai_sherpa --output-on-failure
+
+# 只跑真机用例（沿用上面环境变量；失败信息带识别文本/时长/RMS）
+build/tests/test_ai_sherpa "[06][sherpa][real][integration]"
+```
+
+- `wav→text`：`06：真机端到端——WAV 进 06 ASR 出文字`，断言识别文本非空；失败时 `CAPTURE` 输出文本。
+- `text→wav`：`06：真机端到端——文本进 06 TTS 出 PCM 块`，断言 16 kHz / 时长 > 1 s / RMS 高于静音；
+  设置 `DOLL_SHERPA_TTS_OUT` 时把 PCM 写成 16k/mono/16bit WAV 供试听。
+- WAV 规格：输入输出统一 16 kHz / 单声道 / 16 bit PCM（见 [../../doc/media.md](../../doc/media.md)）。
+
+## 构建
+
+```bash
+cmake -S . -B build -DDOLL_WITH_SHERPA=ON      # 默认 ON，找到库即启用
+cmake --build build -j
+```
+
+也可用 `-DDOLL_SHERPA_ROOT=/path/to/root` 指向含 `include/`、`lib/` 的自定义安装。

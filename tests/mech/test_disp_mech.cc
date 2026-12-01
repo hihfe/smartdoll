@@ -282,3 +282,120 @@ TEST_CASE("01：stop 后门面一律拒绝（live）；stop 排空照投", "[01]
     run_stop_then_reject_all_facades(*fx);
     expect_drained_then_facades_rejected(*fx);
 }
+
+
+TEST_CASE("01：管道消费者向另一管道连投事件保持顺序", "[01]") {
+    struct Fx {
+        LoopFixture f;
+        EventBox sink{*f.d};
+        PipeId source = kNoPipe;
+        uint32_t rounds = 500;
+        std::vector<std::pair<uint32_t, uint32_t>> observed;
+        bool all_in_order = true;
+    };
+
+    auto build_two_pipes = [] {
+        auto fx = std::make_unique<Fx>();
+        const PipeId sink = fx->sink.pipe();
+        Dispatcher* d = fx->f.d.get();
+        fx->source = disp::open_pipe(*d, [sink, d](const Event& ev) {
+            if (ev.type != 999) return;
+            for (uint32_t i = 0; i < 2; ++i) {
+                Event out{};
+                out.type = 1000 + i;
+                out.source = 0;
+                out.pipe = sink;
+                out.ts_ns = clock_ns();
+                out.payload = i;
+                out.def = nullptr;
+                disp::post(*d, std::move(out));
+            }
+        });
+        return fx;
+    };
+    auto run_rounds = [](Fx& fx) {
+        for (uint32_t round = 0; round < fx.rounds; ++round) {
+            Event trigger{};
+            trigger.type = 999;
+            trigger.pipe = fx.source;
+            trigger.ts_ns = clock_ns();
+            disp::post(*fx.f.d, std::move(trigger));
+            if (!fx.sink.wait_count(2u * (round + 1), ms(1000))) {
+                fx.all_in_order = false;
+                return;
+            }
+            const auto all = fx.sink.all();
+            const uint32_t first = std::any_cast<uint32_t>(all[2u * round].payload);
+            const uint32_t second = std::any_cast<uint32_t>(all[2u * round + 1].payload);
+            fx.observed.emplace_back(first, second);
+            if (first != 0 || second != 1) fx.all_in_order = false;
+        }
+    };
+    auto expect_order = [](const Fx& fx) {
+        REQUIRE(fx.all_in_order);
+        REQUIRE(fx.observed.size() == fx.rounds);
+    };
+
+    auto fx = build_two_pipes();
+    run_rounds(*fx);
+    expect_order(*fx);
+}
+
+
+TEST_CASE("01：两跳管道转发保持事件顺序", "[01]") {
+    struct Fx {
+        LoopFixture f;
+        EventBox sink{*f.d};
+        PipeId source = kNoPipe;
+        PipeId relay = kNoPipe;
+        uint32_t rounds = 2000;
+        bool ordered = true;
+    };
+
+    auto build_chain = [] {
+        auto fx = std::make_unique<Fx>();
+        const PipeId sink = fx->sink.pipe();
+        Dispatcher* d = fx->f.d.get();
+        fx->relay = disp::open_pipe(*d, [sink, d](const Event& ev) {
+            if (ev.type != 1000 && ev.type != 1001) return;
+            Event out = ev;
+            out.pipe = sink;
+            disp::post(*d, std::move(out));
+        });
+        const PipeId relay = fx->relay;
+        fx->source = disp::open_pipe(*d, [relay, d](const Event& ev) {
+            if (ev.type != 999) return;
+            for (uint32_t i = 0; i < 2; ++i) {
+                Event out{};
+                out.type = 1000 + i;
+                out.pipe = relay;
+                out.ts_ns = clock_ns();
+                out.payload = i;
+                disp::post(*d, std::move(out));
+            }
+        });
+        return fx;
+    };
+    auto run_chain = [](Fx& fx) {
+        for (uint32_t round = 0; round < fx.rounds; ++round) {
+            Event trigger{};
+            trigger.type = 999;
+            trigger.pipe = fx.source;
+            trigger.ts_ns = clock_ns();
+            disp::post(*fx.f.d, std::move(trigger));
+            if (!fx.sink.wait_count(2u * (round + 1), ms(1000))) {
+                fx.ordered = false;
+                return;
+            }
+            const auto all = fx.sink.all();
+            if (std::any_cast<uint32_t>(all[2u * round].payload) != 0 ||
+                std::any_cast<uint32_t>(all[2u * round + 1].payload) != 1)
+                fx.ordered = false;
+        }
+    };
+    auto expect_ordered = [](const Fx& fx) { REQUIRE(fx.ordered); };
+
+    auto fx = build_chain();
+    run_chain(*fx);
+    expect_ordered(*fx);
+}

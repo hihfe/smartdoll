@@ -1,0 +1,193 @@
+// ===== dialog_main.cc：biz-dialog 子进程入口 =====
+// connect hub → adopt rings → 装配 06 客户端桩 → begin → 等 N 轮 → 收尾。
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "ai.h"
+#include "child_link.h"
+#include "disp.h"
+#include "dlg.h"
+#include "dlg_internal.h"
+#include "ipc.h"
+#include "tmr.h"
+
+namespace {
+
+struct Options {
+    std::string sock;
+    uint32_t turns = 2;
+    uint32_t timeout_ms = 60'000;
+};
+
+struct Tally {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t turns = 0;
+    bool idle = false;
+};
+
+bool parse_u32(const char* text, uint32_t& out) {
+    if (text == nullptr || *text == '\0') return false;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0') return false;
+    out = uint32_t(value);
+    return true;
+}
+
+bool parse_args(int argc, char** argv, Options& opt) {
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (std::strcmp(arg, "--sock") == 0 && i + 1 < argc) {
+            opt.sock = argv[++i];
+        } else if (std::strcmp(arg, "--turns") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opt.turns)) return false;
+        } else if (std::strcmp(arg, "--timeout-ms") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opt.timeout_ms)) return false;
+        } else {
+            std::fprintf(stderr, "doll-dialog: unknown argument %s\n", arg);
+            return false;
+        }
+    }
+    return !opt.sock.empty() && opt.turns > 0;
+}
+
+DialogSpec make_spec() {
+    DialogSpec spec;
+    spec.persona = "小希";
+    spec.max_history = 8;
+    spec.llm_first_ns = 20'000'000'000ull;
+    spec.idle_ns = 60'000'000'000ull;
+    spec.watch_ns = 5'000'000'000ull;
+    spec.sentence_max = 60;
+    return spec;
+}
+
+Route make_route() {
+    Route route;
+    route.kind = kRouteLocal;
+    route.mic = 7;
+    route.spk = 7;
+    route.fmt = AudioFormat{16000, 1, 16, 320};
+    return route;
+}
+
+void notify_stio(Ipc& ipc, PeerId hub, const char* op) {
+    if (hub == 0) return;
+    IpcMessage message{};
+    message.body = std::string(R"({"op":")") + op + R"(","dst":"stio"})";
+    ipc::notify(ipc, hub, std::move(message));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse_args(argc, argv, opt)) return 2;
+
+    auto dispatcher = disp::create();
+    auto timer = tmr::create(*dispatcher);
+    auto ipc = ipc::create(*dispatcher, *timer);
+
+    Tally tally;
+    const PipeId obs = disp::open_pipe(*dispatcher, [&](const Event& ev) {
+        if (ev.type != kTypeDlgTurnEnd) return;
+        {
+            std::lock_guard lk(tally.mu);
+            ++tally.turns;
+        }
+        if (std::getenv("DOLL_TRACE")) {
+            const auto turn = std::any_cast<Turn>(ev.payload);
+            std::fprintf(stderr, "[dialog] turn %u status=%d heard=%s reply=%s\n",
+                         turn.turn_seq, turn.status, turn.heard.c_str(), turn.reply.c_str());
+        }
+        tally.cv.notify_all();
+    });
+
+    auto dialog = dlg::create(*dispatcher, *timer, *ipc, make_spec(), obs);
+    auto ai = ai::open_client(*dispatcher, *timer, *ipc, dlg::inbox(*dialog));
+
+    PeerId hub = 0;
+    hub = doll::app::join_hub(*ipc, opt.sock, ai::inbox(*ai), "dialog", [&](PeerId peer) {
+        ai::bind_hub(*ai, peer);
+        dlg::bind_hub(*dialog, peer);
+    });
+    if (hub == 0) {
+        std::fprintf(stderr, "doll-dialog: join hub failed (%s)\n", opt.sock.c_str());
+        return 1;
+    }
+    dlg::bind_ai(*dialog, *ai);
+
+    std::thread loop([&] { disp::run(*dispatcher); });
+
+    const SessionId session = dlg::begin(*dialog, make_route());
+    if (session == 0) {
+        std::fprintf(stderr, "doll-dialog: begin failed\n");
+        disp::stop(*dispatcher);
+        loop.join();
+        return 1;
+    }
+    if (std::getenv("DOLL_TRACE")) std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
+
+    // 异步桩：等 asr_open 的 502 建流回执后再放 05 采集，避免开头音频被丢。
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    bool asr_ready = false;
+    while (std::chrono::steady_clock::now() < ready_deadline) {
+        const auto info = dlg::info(*dialog, session);
+        if (info && info->asr_ready) {
+            asr_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!asr_ready) {
+        std::fprintf(stderr, "doll-dialog: asr_open not ready\n");
+        dlg::stop(*dialog);
+        ai::stop(*ai);
+        disp::stop(*dispatcher);
+        loop.join();
+        return 1;
+    }
+    notify_stio(*ipc, hub, "start");
+
+    bool completed = false;
+    {
+        std::unique_lock lk(tally.mu);
+        tally.cv.wait_for(lk, std::chrono::milliseconds(opt.timeout_ms),
+                          [&] { return tally.turns >= opt.turns || tally.idle; });
+        completed = tally.turns >= opt.turns;
+    }
+
+    if (completed) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto info = dlg::info(*dialog, session);
+            if (!info || info->state == kDlgListening || info->state == kDlgIdle) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    notify_stio(*ipc, hub, "stop");
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));   // 等 05 落 WAV 头
+
+    IpcMessage bye{};
+    bye.body = completed ? R"({"op":"bye","ok":true})" : R"({"op":"bye","ok":false})";
+    ipc::notify(*ipc, hub, std::move(bye));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    dlg::end(*dialog, session, int32_t(DlgErr::kOk));
+    dlg::stop(*dialog);
+    ai::stop(*ai);
+    disp::stop(*dispatcher);
+    loop.join();
+    disp::close_pipe(*dispatcher, obs);
+    ipc::stop(*ipc);
+    return completed ? 0 : 1;
+}

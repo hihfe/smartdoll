@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# e2e_dialog_real：真 sherpa-onnx ASR/TTS 一轮冒烟。
+# 未设置 DOLL_SHERPA_ASR_DIR / DOLL_SHERPA_TTS_DIR 时以 77 退出（CTest SKIP）。
+# 设置但模型/库不可用时按失败处理。
+set -euo pipefail
+
+HUB=${1:?missing doll-hub path}
+OUT_DIR=${2:?missing output dir}
+
+if [[ -z "${DOLL_SHERPA_ASR_DIR:-}" || -z "${DOLL_SHERPA_TTS_DIR:-}" ]]; then
+    echo "e2e_dialog_real: DOLL_SHERPA_ASR_DIR / DOLL_SHERPA_TTS_DIR not set, skip"
+    exit 77
+fi
+
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+
+"$HUB" \
+    --in data/hello.wav \
+    --out "$OUT_DIR/reply-real.wav" \
+    --engine real \
+    --turns 1 \
+    --once \
+    --timeout 120 \
+    --asr-dir "$DOLL_SHERPA_ASR_DIR" \
+    --tts-dir "$DOLL_SHERPA_TTS_DIR"
+
+python3 - "$OUT_DIR/reply-real.wav" <<'PY'
+import math
+import struct
+import sys
+import wave
+
+path = sys.argv[1]
+with wave.open(path, "rb") as wav:
+    assert wav.getnchannels() == 1
+    assert wav.getsampwidth() == 2
+    assert wav.getframerate() == 16000
+    frames = wav.getnframes()
+    raw = wav.readframes(frames)
+
+duration = frames / 16000
+assert duration > 0.5, f"expected >0.5s audio, got {duration:.3f}s"
+samples = struct.unpack("<%dh" % (len(raw) // 2), raw)
+rms = math.sqrt(sum(v * v for v in samples) / len(samples))
+assert rms > 300, f"expected non-silent audio, rms={rms:.1f}"
+print(f"e2e real ok: {duration:.3f}s rms={rms:.1f}")
+PY

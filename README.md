@@ -5,7 +5,7 @@
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
 ![Build](https://img.shields.io/badge/build-CMake-064F8C)
-![Tests](https://img.shields.io/badge/tests-146%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-261%20passed-brightgreen)
 
 ## 项目简介
 
@@ -50,7 +50,7 @@ flowchart LR
 
 ### 设计要点
 
-- **Proactor 事件模型**：所有子进程的异步完成事件统一汇入 `io_uring`，经无锁队列交给分发器与线程池，避免阻塞事件循环。
+- **Proactor 事件模型**：所有子进程的异步完成事件统一汇入 `io_uring`，经无锁队列（按目的管道分道保序）交给分发器与线程池，避免阻塞事件循环。
 - **子进程自带底座**：每个子进程各持一套 `01 分发器 + 02 IPC + 04 定时器`，拥有独立事件循环与时间堆。
 - **控制与数据分离**：控制指令走 Unix Domain Socket；音频等大块数据走 `memfd + mmap` 共享内存环（零拷贝）；`eventfd` 只负责唤醒。
 - **定时器是进程内原语**：`04` 持有时间堆（Boost.Heap），按堆顶用 `timerfd_settime` 设时，到期完成项回到统一收货口，不设独立定时器进程。
@@ -68,12 +68,12 @@ flowchart LR
 | M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
 | M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 设计完成，待落地 |
 | M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | 🚧 流式侧已落地，事务侧待落地 |
-| M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | 🚧 契约与编排已落地，引擎为 mock |
-| M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | 📝 设计完成，待落地 |
+| M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选） |
+| M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
 | M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
 | M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
 
-> 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS/LLM 通过注入缝接入，测试中使用 mock 引擎，真机 `sherpa-onnx` 壳后续补齐。
+> 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS/LLM 通过注入缝接入。ASR/TTS 已内置 sherpa-onnx 真机适配层（可选依赖，见下），无动态库时自动回退到桩工厂。
 
 ## 目录结构
 
@@ -99,6 +99,8 @@ flowchart LR
 │   ├── mech/                # 机制 / 并发 / 时序测试
 │   └── common/              # 夹具与假 PCM 设备
 ├── doc/                     # 架构、选型、策略、测试规范与模块设计
+├── data/                    # 测试/冒烟 WAV 夹具（hello.wav）
+├── tools/                   # WAV 壳、四进程入口与依赖拉取脚本
 ├── vendor/                  # 无外网环境的底座依赖落点
 └── CMakeLists.txt
 ```
@@ -131,7 +133,50 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-当前共 **146 条测试**，覆盖纯函数、契约审查、机制编排、并发与超时收尾，全部通过。
+当前共 **261 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、四进程 mock/real e2e、并发与超时收尾，全部通过。
+
+### 四进程对话链路（T3）
+
+```bash
+# mock：不依赖模型，CI 常绿
+./build/tools/doll-hub \
+    --in data/hello.wav --out out/reply.wav --engine mock --turns 2 --once
+
+# 真机：模型存在才跑（CTest 未设置环境变量时 SKIP）
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
+ctest --test-dir build -R e2e_dialog_real --output-on-failure
+```
+
+`doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-ai`（06 ASR/TTS/LLM）、
+`doll-dialog`（biz-dialog）三个子进程；控制面走 UDS，音频走 fork 继承的共享内存环。
+`--engine mock` 时 ASR/TTS/LLM 全部进程内 mock，`--engine real` 走 sherpa-onnx。
+对话侧为异步 RPC 桩（客户端发任务号，asr_open 以 502 回执建流），支持多会话与
+`--capture-gap-ms`（采集回卷前静音，默认 5000 ms）驱动的多轮 demo。
+
+### 真机 ASR / TTS（可选）
+
+06 通过 `ai::make_sherpa_asr` / `ai::make_sherpa_tts` 装配 sherpa-onnx。库与模型可放
+`vendor/sherpa/`（不入库）：
+
+```bash
+tools/fetch_sherpa.sh --models      # ASR + 默认中文 TTS（fanchen-C）
+cmake -S . -B build -DDOLL_WITH_SHERPA=ON
+cmake --build build -j"$(nproc)"
+
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
+DOLL_SHERPA_TTS_OUT=/tmp/doll-reply.wav \
+ctest --test-dir build -R test_ai_sherpa --output-on-failure
+```
+
+`DOLL_SHERPA_TTS_OUT` 可选，设置后把 TTS 结果写成 16k/mono/16bit WAV 供试听；ASR 输入
+默认用 `data/hello.wav`，也可用 `DOLL_SHERPA_ASR_WAV` 指定。中文 TTS 回退候选
+`vits-zh-aishell3`（原生 8 kHz）与英文回退 `vits-piper-en_US-amy-low` 用
+`tools/fetch_sherpa.sh --models --tts-model aishell3|amy` 获取。
+
+未放动态库时 CMake 自动编译桩工厂（返回 `kEngine`），既有测试不受影响；真机用例在未设置
+上述环境变量时 SKIP。版本锁定、模型目录布局与手工冒烟命令见 [vendor/sherpa/README.md](vendor/sherpa/README.md)。
 
 > 若系统已安装 `liburing-dev` 与 `libconcurrentqueue-dev`，也可以改用系统包；默认构建优先使用 `vendor/sysroot/`，详见 [vendor/README.md](vendor/README.md)。
 
@@ -178,13 +223,14 @@ ctest --test-dir build --output-on-failure
 
 - [x] 01 事件分发核心 + 04 定时器 + 02 IPC
 - [x] 05 流式设备 IO（采集 / 播放 / 共享内存环）
-- [x] 06 AI 域契约、任务编排与 mock 引擎
+- [x] 06 AI 域契约、任务编排、mock 引擎与 02 RPC 服务端
 - [ ] 05 事务 IO（libperiphery、看门狗、事件型设备）
 - [ ] 03 网络（终端连接、LLM 文本流、重连退避）
 - [ ] 07 仿生设备服务 + biz-bionic 行为调度
-- [ ] 对话分支 biz-dialog 四步流水线
-- [ ] 主进程进程监护与拉起
-- [ ] 真机接入：sherpa-onnx、ALSA、硬件 BOM
+- [x] 对话分支 biz-dialog 四步流水线（WAV 本地路 + 多轮 + barge-in）
+- [x] 主进程拉起与等待（hub 星型转发 + 四进程 mock/real e2e）
+- [ ] 主进程崩溃重启 / SCM_RIGHTS 重连
+- [ ] 真机接入：ALSA 声卡、硬件 BOM（sherpa-onnx 已可选接入）
 
 ## 许可证
 

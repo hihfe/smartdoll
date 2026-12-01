@@ -11,6 +11,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -21,6 +22,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -77,7 +79,6 @@ const EventDef* row_of(EventType type) {
 // ===== 机制层常量与合成事件 =====
 
 constexpr size_t kReadChunk = 4096;     // 每次 UDS 读的粒度（分帧状态按头 payload_len 攒）
-constexpr size_t kRingBytes = 1u << 16; // 每环 64KiB（数据面薄层，环满交调用方处置）
 
 struct SpinLock {                       // 写侧收敛（同环多线程 write_data 串行）
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
@@ -131,22 +132,29 @@ struct PeerRecord {                     // 每对端一份（unique_ptr 持有�
     bool writing = false;
 };
 
-struct RingRecord {                     // 每环一份（本阶段每对端一条，环回读写同体）
+struct RingRecord {                     // 每环一份（环回时读写同体；跨进程按方向 tx/rx 各一条）
     RingId   id = 0;
     PeerId   peer = 0;
+    ipc::RingDir dir = ipc::RingDir::kTx; // 方向：kTx = 本端写、kRx = 本端读
     PipeId   deliver = 0;               // kTypeIpcDataReady / kTypeIpcDataLost 投递管道
     ipc::ShmRing ring;                  // 环 + eventfd
     SpinLock wlock;                     // 写侧收敛（环本体仍 SPSC）
     uint64_t expect = 0;                // 下一期望 seq（对账基准）
     OpCtx    wake{};                    // eventfd 常驻读单原型（完成即重挂）
     uint64_t wake_buf = 0;
+    bool     wake_armed = false;        // 已挂 eventfd 读单（只有读端挂；adopted tx 不挂）
 
     std::mutex mu;                      // 拉取态交接：peek 与 on_wake 唤醒串行（读者互斥）
     std::condition_variable cv;
     bool pull = false;                  // 拉取态：on_wake 只唤醒不投 DataReady（首调 take_data 置位，不回退）
 
-    RingRecord(RingId ring_id, PeerId peer_id, PipeId deliver_pipe, size_t capacity)
-        : id(ring_id), peer(peer_id), deliver(deliver_pipe), ring(capacity) {}
+    RingRecord(RingId ring_id, PeerId peer_id, ipc::RingDir ring_dir, PipeId deliver_pipe,
+               size_t capacity)
+        : id(ring_id), peer(peer_id), dir(ring_dir), deliver(deliver_pipe), ring(capacity) {}
+
+    RingRecord(RingId ring_id, PeerId peer_id, ipc::RingDir ring_dir, PipeId deliver_pipe,
+               ipc::ShmRing&& adopted)
+        : id(ring_id), peer(peer_id), dir(ring_dir), deliver(deliver_pipe), ring(std::move(adopted)) {}
 };
 
 struct RequestEntry {                   // 请求表条目（Ledger 条目协议：id/inflight/cancelled/th）
@@ -163,7 +171,7 @@ struct RequestTable {                   // request_id → RequestEntry（Ledger 
     using id_type    = uint64_t;
 
     std::mutex mu;
-    std::unordered_map<RequestId, RequestEntry> by_id;
+    std::map<RequestId, RequestEntry> by_id;   // 节点式：ticket/settle 跨锁持条目引用，插入不得重排
     uint64_t next = 1;
     // 销账唯一裁决点 = inbox 消费线程（登记在调用线程）：late_drops 只被 settle 线程 ++，
     // 观测在测试等待后读，无并发写；表内一把锁护增删查，find 出来的条目指针在同一次 settle 内用。
@@ -171,6 +179,7 @@ struct RequestTable {                   // request_id → RequestEntry（Ledger 
 
     uint64_t alloc_id() { std::lock_guard lk(mu); return next++; }
     RequestEntry& insert(RequestEntry e) {
+        std::lock_guard lk(mu);   // 并发登记必锁；std::map 节点稳定，引用可跨锁持有
         auto [it, _] = by_id.emplace(e.id, std::move(e));
         return it->second;
     }
@@ -213,6 +222,7 @@ public:
     std::unordered_map<PeerId, std::unique_ptr<PeerRecord>> peers;   // 停机前不摘（读单 buf 悬垂防护）
     std::unordered_map<RingId, std::unique_ptr<RingRecord>> rings;
     std::unordered_map<PeerId, RingId> tx_ring;             // write_data 的 PeerId → 环
+    std::unordered_map<PeerId, RingId> rx_ring;             // 跨进程 adopt 的读环：PeerId → 环（take_data/on_wake 优先）
     RequestTable pending;               // 请求账本
 
     std::atomic<int>  listen_fd{-1};
@@ -314,6 +324,25 @@ ShmRing::ShmRing(size_t capacity) {
 fail:
     ::close(memfd_);
     memfd_ = -1;
+}
+
+ShmRing::ShmRing(int memfd, int efd, size_t map_size) {
+    memfd_ = memfd;
+    efd_ = efd;
+    if (memfd_ < 0 || efd_ < 0) goto fail;
+    if (map_size == 0) {
+        struct stat st{};
+        if (::fstat(memfd_, &st) != 0 || st.st_size <= 0) goto fail;
+        map_size = size_t(st.st_size);
+    }
+    if (map_size < sizeof(ShmHead) + kMinCap) goto fail;
+    map_size_ = map_size;
+    map_ = ::mmap(nullptr, map_size_, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
+    if (map_ == MAP_FAILED) { map_ = nullptr; goto fail; }
+    return;
+fail:                                    // 接管即负责关闭：失败也由本对象关掉，避免 fd 泄漏
+    if (memfd_ >= 0) { ::close(memfd_); memfd_ = -1; }
+    if (efd_ >= 0) { ::close(efd_); efd_ = -1; }
 }
 
 ShmRing::~ShmRing() {
@@ -418,6 +447,10 @@ void ShmRing::skip_seq(uint64_t count) {
 
 int ShmRing::wake_fd() const { return efd_; }
 
+int ShmRing::memfd_fd() const { return memfd_; }
+
+bool ShmRing::ok() const { return map_ != nullptr && efd_ >= 0; }
+
 uint64_t ShmRing::delivered() const {
     return map_ ? std::atomic_ref<uint64_t>(head_of(map_)->deliver).load(std::memory_order_seq_cst)
                 : 0;
@@ -515,6 +548,7 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
         if (it == ip.peers.end() || it->second->dead) return;
         rec = it->second.get();
         rec->dead = true;
+        ip.rx_ring.erase(pid);              // 读环随连接作废；写环留到 stop（环回测试语义不变）
     }
     {
         std::lock_guard lk(rec->wmu);       // 写队列一并作废
@@ -655,6 +689,18 @@ RingRecord* find_ring(Ipc& ip, RingId id) {
     return it == ip.rings.end() ? nullptr : it->second.get();
 }
 
+// 读环查询：跨进程优先 rx_ring（对端写、本端读），单进程环回回退 tx_ring
+RingRecord* read_ring_for(Ipc& ip, PeerId to) {
+    std::lock_guard lk(ip.mu);
+    if (auto rx = ip.rx_ring.find(to); rx != ip.rx_ring.end()) {
+        if (auto r = ip.rings.find(rx->second); r != ip.rings.end()) return r->second.get();
+    }
+    if (auto tx = ip.tx_ring.find(to); tx != ip.tx_ring.end()) {
+        if (auto r = ip.rings.find(tx->second); r != ip.rings.end()) return r->second.get();
+    }
+    return nullptr;
+}
+
 // 取环（无则建）：每对端一条，建时首挂 eventfd 读单（空→非空唤醒）
 RingRecord* ring_for(Ipc& ip, PeerId to) {
     std::lock_guard lk(ip.mu);
@@ -667,7 +713,7 @@ RingRecord* ring_for(Ipc& ip, PeerId to) {
         if (r != ip.rings.end()) return r->second.get();
     }
     RingId rid = ip.next_ring++;
-    auto rr = std::make_unique<RingRecord>(rid, to, deliver, kRingBytes);
+    auto rr = std::make_unique<RingRecord>(rid, to, RingDir::kTx, deliver, kRingBytes);
     RingRecord* raw = rr.get();
     OpCtx wake_op{};
     wake_op.kind = IoKind::kEventFdWake;
@@ -678,6 +724,7 @@ RingRecord* ring_for(Ipc& ip, PeerId to) {
     wake_op.len = sizeof(raw->wake_buf);
     wake_op.row = &kOpUringIo;
     raw->wake = wake_op;
+    raw->wake_armed = true;
     ip.rings.emplace(rid, std::move(rr));
     ip.tx_ring[to] = rid;
     disp::submit_op(ip.d, wake_op);                      // 首挂（锁外经 01 代交亦可，此处已持锁但不回取）
@@ -685,16 +732,8 @@ RingRecord* ring_for(Ipc& ip, PeerId to) {
 }
 
 void on_wake(Ipc& ip, const Event& ev) {
-    RingRecord* rr = nullptr;
-    {
-        std::lock_guard lk(ip.mu);
-        auto it = ip.tx_ring.find(ev.source);
-        if (it != ip.tx_ring.end()) {
-            auto r = ip.rings.find(it->second);
-            if (r != ip.rings.end()) rr = r->second.get();
-        }
-    }
-    if (!rr) return;
+    RingRecord* rr = read_ring_for(ip, ev.source);
+    if (!rr || !rr->wake_armed) return;                  // 未挂读单的环不作事件路（adopted tx）
     disp::submit_op(ip.d, rr->wake);                     // 读完成必重挂（rearm）
     std::lock_guard lk(rr->mu);                          // 读者互斥：与 take_data 的 peek 串行
     if (rr->pull) {                                      // 拉取态：只唤醒取块方，不投事件
@@ -746,6 +785,62 @@ void acceptor_loop(Ipc& ip) {                            // 专用线程：poll 
 }
 
 }  // namespace（机制层内脏：文件内可见，不跨模块直调）
+
+// ===== 跨进程环装配 =====
+
+RingId install_ring(Ipc& ip, PeerId peer, RingDir dir, ShmRing&& ring, PipeId deliver,
+                    bool arm_wake) {
+    if (!ring.ok()) return 0;
+    RingId rid = 0;
+    OpCtx wake_op{};
+    {
+        std::lock_guard lk(ip.mu);
+        auto pit = ip.peers.find(peer);
+        if (pit == ip.peers.end() || pit->second->dead) return 0;
+        auto& table = dir == RingDir::kTx ? ip.tx_ring : ip.rx_ring;
+        if (table.find(peer) != table.end()) return 0;    // 同向重复装配拒绝
+        rid = ip.next_ring++;
+        auto rec = std::make_unique<RingRecord>(rid, peer, dir, deliver, std::move(ring));
+        RingRecord* raw = rec.get();
+        if (arm_wake) {                                   // 只读端挂 eventfd 读单
+            wake_op.kind = IoKind::kEventFdWake;
+            wake_op.fd = raw->ring.wake_fd();
+            wake_op.source = peer;
+            wake_op.pipe = ip.inbox;
+            wake_op.buf = &raw->wake_buf;
+            wake_op.len = sizeof(raw->wake_buf);
+            wake_op.row = &kOpUringIo;
+            raw->wake = wake_op;
+            raw->wake_armed = true;
+        }
+        ip.rings.emplace(rid, std::move(rec));
+        table[peer] = rid;
+    }
+    if (arm_wake) disp::submit_op(ip.d, wake_op);         // 锁外提交（可能跨线程代交）
+    return rid;
+}
+
+bool adopt_data_rings(Ipc& ip, PeerId hub, int tx_memfd, int tx_efd,
+                      int rx_memfd, int rx_efd) {
+    ShmRing tx(tx_memfd, tx_efd);                         // 先接管：失败也由 ShmRing 关闭四 fd
+    ShmRing rx(rx_memfd, rx_efd);
+    return with(live(ip), [&]() -> bool {
+        if (!tx.ok() || !rx.ok()) return false;
+        PeerRecord* rec = lookup_peer(ip, hub);           // connect 后调用：对端已入表
+        if (!rec || rec->dead) return false;
+        const PipeId deliver = rec->events;
+        const RingId tx_id = install_ring(ip, hub, RingDir::kTx, std::move(tx), deliver, false);
+        if (tx_id == 0) return false;
+        const RingId rx_id = install_ring(ip, hub, RingDir::kRx, std::move(rx), deliver, true);
+        if (rx_id == 0) {                                 // 半装配回滚（tx 未挂读单，直接摘）
+            std::lock_guard lk(ip.mu);
+            ip.rings.erase(tx_id);
+            ip.tx_ring.erase(hub);
+            return false;
+        }
+        return true;
+    });
+}
 
 // ===== 门面 =====
 
@@ -853,7 +948,8 @@ void release(Ipc& ip, DataBlockView& v) {
 std::optional<DataBlockView> take_data(Ipc& ip, PeerId to, uint64_t timeout_ns) {
     std::optional<DataBlockView> out;
     with(live(ip), [&] {
-        RingRecord* rr = ring_for(ip, to);
+        RingRecord* rr = read_ring_for(ip, to);          // 跨进程优先 rx 环
+        if (!rr) rr = ring_for(ip, to);                  // 单进程环回兜底：本进程建环
         if (!rr) {                                       // 对端不在：按超时空转退避（防忙轮）
             std::this_thread::sleep_for(std::chrono::nanoseconds(timeout_ns));
             return;
@@ -905,6 +1001,7 @@ void close_connections(Ipc& ip) {
         }
         ip.rings.clear();
         ip.tx_ring.clear();
+        ip.rx_ring.clear();
     }
     if (listen_fd >= 0) ::close(listen_fd);
     const int stop_wake_fd = ip.stop_fd.exchange(-1);
