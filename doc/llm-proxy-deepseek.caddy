@@ -1,0 +1,13 @@
+# DeepSeek 本地反代：TLS 终结在 Caddy，玩偶侧只对 http://127.0.0.1:8080 说明文 HTTP。
+# 启动：DOLL_LLM_API_KEY=sk-... caddy run --adapter caddyfile --config doc/llm-proxy-deepseek.caddy
+# 06 会把 Authorization: Bearer <key> 放进请求头，Caddy 原样转发；此文件不保存 key。
+:8080 {
+    reverse_proxy https://api.deepseek.com {
+        header_up Host api.deepseek.com
+        # SSE：禁响应缓冲，增量才能流到玩偶
+        flush_interval -1
+        transport http {
+            tls_server_name api.deepseek.com
+        }
+    }
+}

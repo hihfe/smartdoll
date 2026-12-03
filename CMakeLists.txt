@@ -55,6 +55,13 @@ add_library(stio STATIC src/05-device-io/stio.cc)
 target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${ASOUND_LIB})
 target_include_directories(stio PRIVATE src/05-device-io)
 
+# 网络域（03：HTTP/1.1 明文客户端纯函数 + P2 连接状态机 / 02 RPC 对端半边）
+add_library(net03 STATIC src/03-net/http.cc src/03-net/net.cc src/03-net/rpc.cc
+                        src/03-net/terminal.cc)
+# disp/tmr/ipc 公开传导：net.cc 调 01/04/02 门面，静态库消费方（测试/上层）需一并链上
+target_link_libraries(net03 PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
+target_include_directories(net03 PRIVATE src/03-net)
+
 # AI 域（ASR/TTS/LLM 引擎经注入缝；sherpa-onnx 真机壳可选用）
 set(DOLL_SHERPA_ROOT "" CACHE PATH "sherpa-onnx root containing include/ and lib/")
 option(DOLL_WITH_SHERPA "Build sherpa-onnx ASR/TTS engines when the library is found" ON)
@@ -86,7 +93,7 @@ endif()
 
 add_library(ai06 STATIC src/06-ai/ai.cc src/06-ai/ai_rpc.cc src/06-ai/ai_client.cc
                         src/06-ai/mock_engines.cc)
-target_link_libraries(ai06 PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
+target_link_libraries(ai06 PUBLIC doll_contracts disp tmr ipc net03 PRIVATE doll_vendor)
 target_include_directories(ai06 PRIVATE src/06-ai)
 
 if(DOLL_SHERPA_FOUND)
@@ -117,6 +124,10 @@ add_executable(doll-ai tools/apps/ai_main.cc)
 target_link_libraries(doll-ai PRIVATE doll_apps ai06 ipc tmr disp)
 target_include_directories(doll-ai PRIVATE src/06-ai)
 
+add_executable(doll-net tools/apps/net_main.cc)
+target_link_libraries(doll-net PRIVATE doll_apps net03 ipc tmr disp doll_vendor)
+target_include_directories(doll-net PRIVATE src/03-net)
+
 add_executable(doll-stio tools/apps/stio_main.cc)
 target_link_libraries(doll-stio PRIVATE doll_wav doll_apps stio ipc tmr disp)
 
@@ -128,7 +139,7 @@ add_executable(doll-hub tools/apps/hub_main.cc)
 target_link_libraries(doll-hub PRIVATE doll_apps ipc tmr disp)
 target_include_directories(doll-hub PRIVATE src/02-ipc)
 
-set_target_properties(doll-ai doll-stio doll-dialog doll-hub PROPERTIES
+set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
 enable_testing()

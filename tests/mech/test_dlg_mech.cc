@@ -20,6 +20,7 @@
 #include "ai_internal.h"
 #include "ai_mock.h"
 #include "common/fixture.h"
+#include "common/llm_injector.h"
 #include "dlg.h"
 #include "dlg_internal.h"
 #include "ipc_internal.h"
@@ -99,7 +100,7 @@ struct DlgHarness {
     EventBox    obs;
     std::shared_ptr<AsrEngine>    asr;
     std::shared_ptr<TtsEngine>    tts;
-    std::shared_ptr<LlmTransport> llm;
+    LlmInjector   llm;
     ai::AiPtr     ai;
     dlg::DialogPtr dialog;
     std::string path;
@@ -108,6 +109,8 @@ struct DlgHarness {
     bool        up = false;
     uint32_t    feed_seq = 0;
     std::map<uint32_t, uint32_t> feed_seqs;
+    std::atomic<bool> pump_stop{false};
+    std::thread       llm_pump;
 
     explicit DlgHarness(bool with_llm = true, bool with_tts = true, uint32_t llm_delay_ms = 0,
                         DialogSpec spec = make_spec())
@@ -116,13 +119,13 @@ struct DlgHarness {
                std::to_string(g_dlg_sock.fetch_add(1)) + ".sock";
         asr = ai::mock::make_asr("介绍一下自己");
         if (with_tts) tts = ai::mock::make_tts();
-        if (with_llm) llm = ai::mock::make_scripted_llm(*f.d, {"你好，", "我是小希。"},
-                                                        llm_delay_ms);
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm = llm.get();
+        if (with_llm) deps.llm_endpoint.addr = "test";   // 事件注入模式
         ai = ai::create(*f.d, *t, *ip, deps);
+        llm.d = f.d.get();
+        llm.events = ai::inbox(*ai);
         ipc::listen(*ip, path, ai::inbox(*ai));
         dialog = dlg::create(*f.d, *t, *ip, spec, obs.pipe());
         dialog_peer = ipc::connect(*ip, path, dlg::inbox(*dialog));
@@ -132,9 +135,33 @@ struct DlgHarness {
         dlg::bind_hub(*dialog, 0);
         dlg::set_tag_out(*dialog, false);
         sid = dlg::begin(*dialog, make_route());
+        if (with_llm) {
+            llm_pump = std::thread([this, llm_delay_ms] {
+                const std::vector<std::string> chunks{"你好，", "我是小希。"};
+                while (!pump_stop.load(std::memory_order_acquire)) {
+                    if (!ai::has_llm_task(*ai)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
+                    }
+                    for (const std::string& chunk : chunks) {
+                        if (pump_stop.load() || !ai::has_llm_task(*ai)) break;
+                        if (llm_delay_ms)
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(llm_delay_ms));
+                        llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"" +
+                                 chunk + "\"}}]}\n\n");
+                    }
+                    if (ai::has_llm_task(*ai)) llm.push("data: [DONE]\n\n");
+                    while (!pump_stop.load() && ai::has_llm_task(*ai))
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+        }
     }
 
     ~DlgHarness() {
+        pump_stop.store(true, std::memory_order_release);
+        if (llm_pump.joinable()) llm_pump.join();
         dlg::stop(*dialog);
         ai::stop(*ai);
         dialog.reset();

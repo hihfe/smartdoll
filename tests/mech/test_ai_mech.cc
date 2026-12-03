@@ -24,6 +24,7 @@
 #include "ai.h"
 #include "ai_internal.h"
 #include "common/fixture.h"
+#include "common/llm_injector.h"
 #include "ipc_internal.h"
 
 using namespace doll::test;
@@ -130,43 +131,6 @@ struct MockTts : TtsEngine {
     }
 };
 
-struct MockLlm : LlmTransport {
-    Dispatcher* d = nullptr;
-    PipeId      events = kNoPipe;
-    uint64_t    conn = 0;
-    std::mutex  mu;
-    std::vector<std::string> sent;
-
-    uint64_t open(PipeId pipe) override {
-        events = pipe;
-        conn = 1;
-        return conn;
-    }
-    bool send_text(uint64_t, std::string_view body) override {
-        std::lock_guard lk(mu);
-        sent.emplace_back(body);
-        return true;
-    }
-    void close(uint64_t) override {}
-
-    size_t sent_count() {
-        std::lock_guard lk(mu);
-        return sent.size();
-    }
-    std::string sent_at(size_t index) {
-        std::lock_guard lk(mu);
-        return sent.at(index);
-    }
-    void push(std::string text) {
-        disp::post(*d, Event{ai::kTypeAiLlmText, 0, events, clock_ns(),
-                             ai::LlmText{conn, std::move(text)}, &ai::kTypeAiLlmText});
-    }
-    void down() {
-        disp::post(*d, Event{ai::kTypeAiLlmDown, 0, events, clock_ns(),
-                             ai::LlmDown{conn, 0}, &ai::kTypeAiLlmDown});
-    }
-};
-
 struct AiHarness {
     LoopFixture f;
     TimerPtr    t;
@@ -174,7 +138,7 @@ struct AiHarness {
     EventBox    box;
     std::shared_ptr<MockAsr> asr = std::make_shared<MockAsr>();
     std::shared_ptr<MockTts> tts = std::make_shared<MockTts>();
-    MockLlm     llm;
+    LlmInjector llm;
     ai::AiPtr   ai;
     std::string path;
     PeerId      peer = 0;
@@ -187,13 +151,14 @@ struct AiHarness {
         ipc::listen(*ip, path, box.pipe());
         peer = ipc::connect(*ip, path, box.pipe());
         peers_up = wait_until([&] { return ipc::peer_ids(*ip).size() == 2; }, kWait);
-        llm.d = f.d.get();
         AiDeps deps;
         if (with_asr) deps.asr = asr;
         if (with_tts) deps.tts = tts;
-        deps.llm = &llm;
+        deps.llm_endpoint.addr = "test";   // 非空 + net=nullptr = 事件注入模式
         deps.data_peer = with_data_peer ? peer : 0;
         ai = ai::create(*f.d, *t, *ip, std::move(deps));
+        llm.d = f.d.get();
+        llm.events = ai::inbox(*ai);
     }
 
     ~AiHarness() {
@@ -494,8 +459,8 @@ TEST_CASE("06：LLM 正常流——报文送达、增量保序、usage 透传、
         return fx;
     };
     auto run_push_stream = [](Fx& fx) {
-        fx.sent_seen = wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
-        if (fx.sent_seen) fx.sent_body = fx.h->llm.sent_at(0);
+        fx.sent_seen = wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
+        if (fx.sent_seen) fx.sent_body = ai::last_llm_body(*fx.h->ai);
         fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n");
         fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n");
         fx.h->llm.push("data: {\"usage\":{\"total_tokens\":42}}\n");
@@ -543,7 +508,7 @@ TEST_CASE("06：LLM 首增量超时结案 Done(kTimeout)，迟到增量丢弃", 
         return fx;
     };
     auto run_wait_timeout_then_push = [](Fx& fx) {
-        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
         fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
         if (auto ev = fx.h->find(kTypeLlmDone))
             fx.done = std::any_cast<LlmDone>(ev->payload);
@@ -580,7 +545,7 @@ TEST_CASE("06：LLM 连接断开未决任务以 Done(kBroken) 结案", "[06][mec
         return fx;
     };
     auto run_down = [](Fx& fx) {
-        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
         fx.h->llm.down();
         fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
         if (auto ev = fx.h->find(kTypeLlmDone))
@@ -613,7 +578,7 @@ TEST_CASE("06：LLM 坏流以 Done(kBadStream) 结案", "[06][mech]") {
         return fx;
     };
     auto run_push_bad_chunk = [](Fx& fx) {
-        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
         fx.h->llm.push("data: {bad}\n");
         fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
         if (auto ev = fx.h->find(kTypeLlmDone))
@@ -629,6 +594,120 @@ TEST_CASE("06：LLM 坏流以 Done(kBadStream) 结案", "[06][mech]") {
     auto fx = build_request();
     run_push_bad_chunk(*fx);
     expect_bad_stream_done(*fx);
+}
+
+TEST_CASE("06：LLM 206 非 2xx 以 Done(kRejected) 结案", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_head_401 = [](Fx& fx) {
+        (void)wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
+        fx.h->llm.head(401);
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_rejected = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kRejected));
+    };
+
+    auto fx = build_request();
+    run_head_401(*fx);
+    expect_rejected(*fx);
+}
+
+TEST_CASE("06：LLM 207 why=0 未见 [DONE] 以 Done(kBadStream) 结案", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool done_seen = false;
+        std::optional<LlmDone> done;
+    };
+
+    auto build_request = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_end_without_done = [](Fx& fx) {
+        (void)wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
+        fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n");
+        (void)wait_until([&] { return fx.h->box.count(kTypeLlmDelta) == 1; }, kWait);
+        fx.h->llm.end(0);
+        fx.done_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_bad_stream = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done_seen);
+        REQUIRE(fx.done.has_value());
+        REQUIRE(fx.done->status == int32_t(AiErr::kBadStream));
+    };
+
+    auto fx = build_request();
+    run_end_without_done(*fx);
+    expect_bad_stream(*fx);
+}
+
+TEST_CASE("06：LLM 207/203 kTimeout 映射 Done(kTimeout)", "[06][mech]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId end_task = 0;
+        TaskId down_task = 0;
+        std::optional<LlmDone> end_done;
+        std::optional<LlmDone> down_done;
+    };
+
+    auto build_requests = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->end_task = ai::llm_request(*fx->h->ai, make_llm_request(), fx->h->box.pipe(), 0);
+        return fx;
+    };
+    auto run_end_timeout = [](Fx& fx) {
+        (void)wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
+        fx.h->llm.end(int32_t(NetErr::kTimeout));
+        (void)wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone))
+            fx.end_done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto run_down_timeout = [](Fx& fx) {
+        (void)wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 1; }, kWait);
+        fx.down_task = ai::llm_request(*fx.h->ai, make_llm_request(), fx.h->box.pipe(), 0);
+        (void)wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
+        fx.h->llm.down(int32_t(NetErr::kTimeout));
+        (void)wait_until([&] { return fx.h->box.count(kTypeLlmDone) == 2; }, kWait);
+        if (auto ev = fx.h->find(kTypeLlmDone, 1))
+            fx.down_done = std::any_cast<LlmDone>(ev->payload);
+    };
+    auto expect_timeout_mapping = [](const Fx& fx) {
+        REQUIRE(fx.end_task != 0);
+        REQUIRE(fx.down_task != 0);
+        REQUIRE(fx.end_done.has_value());
+        REQUIRE(fx.down_done.has_value());
+        REQUIRE(fx.end_done->status == int32_t(AiErr::kTimeout));
+        REQUIRE(fx.down_done->status == int32_t(AiErr::kTimeout));
+    };
+
+    auto fx = build_requests();
+    run_end_timeout(*fx);
+    run_down_timeout(*fx);
+    expect_timeout_mapping(*fx);
 }
 
 TEST_CASE("06：LLM 取消后停收增量，迟到文本丢弃且回 501", "[06][mech]") {
@@ -649,7 +728,7 @@ TEST_CASE("06：LLM 取消后停收增量，迟到文本丢弃且回 501", "[06]
         return fx;
     };
     auto run_cancel_between_chunks = [](Fx& fx) {
-        wait_until([&] { return fx.h->llm.sent_count() == 1; }, kWait);
+        wait_until([&] { return ai::has_llm_task(*fx.h->ai); }, kWait);
         fx.h->llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n");
         fx.first_delta_seen = wait_until([&] { return fx.h->box.count(kTypeLlmDelta) == 1; }, kWait);
         fx.cancelled = ai::cancel(*fx.h->ai, fx.task);

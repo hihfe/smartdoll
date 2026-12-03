@@ -7,7 +7,8 @@ set(DOLL_WHITEBOX_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/04-timer
     ${CMAKE_SOURCE_DIR}/src/02-ipc
     ${CMAKE_SOURCE_DIR}/src/05-device-io
-    ${CMAKE_SOURCE_DIR}/src/06-ai)
+    ${CMAKE_SOURCE_DIR}/src/06-ai
+    ${CMAKE_SOURCE_DIR}/src/03-net)
 
 add_executable(test_with unit/test_with.cc)
 target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS})
@@ -16,6 +17,45 @@ catch_discover_tests(test_with)
 add_executable(test_contracts unit/test_contracts.cc)
 target_link_libraries(test_contracts PRIVATE ${DOLL_TEST_LIBS})
 catch_discover_tests(test_contracts)
+
+add_executable(test_net_contracts unit/test_net_contracts.cc)
+target_link_libraries(test_net_contracts PRIVATE ${DOLL_TEST_LIBS})
+catch_discover_tests(test_net_contracts)
+
+add_executable(test_net_http_pure unit/test_net_http_pure.cc)
+target_link_libraries(test_net_http_pure PRIVATE ${DOLL_TEST_LIBS} net03)
+target_include_directories(test_net_http_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_net_http_pure)
+
+add_executable(test_net_frame_pure unit/test_net_frame_pure.cc)
+target_link_libraries(test_net_frame_pure PRIVATE ${DOLL_TEST_LIBS} net03)
+target_include_directories(test_net_frame_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_net_frame_pure)
+
+add_executable(test_net_rpc_pure unit/test_net_rpc_pure.cc)
+target_link_libraries(test_net_rpc_pure PRIVATE ${DOLL_TEST_LIBS} net03)
+target_include_directories(test_net_rpc_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_net_rpc_pure)
+
+add_executable(test_net_http_mech mech/test_net_http_mech.cc)
+target_link_libraries(test_net_http_mech PRIVATE ${DOLL_TEST_LIBS} net03 ipc tmr disp doll_vendor)
+target_include_directories(test_net_http_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_net_http_mech)
+
+add_executable(test_net_terminal_mech mech/test_net_terminal_mech.cc)
+target_link_libraries(test_net_terminal_mech PRIVATE ${DOLL_TEST_LIBS} net03 ipc tmr disp)
+target_include_directories(test_net_terminal_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_net_terminal_mech)
 
 add_executable(test_disp_pure unit/test_disp_pure.cc)
 target_link_libraries(test_disp_pure PRIVATE ${DOLL_TEST_LIBS} disp)
@@ -150,6 +190,10 @@ target_include_directories(test_dlg_mech PRIVATE
     ${DOLL_WHITEBOX_INCLUDES}
     ${CMAKE_SOURCE_DIR}/src/biz-dialog)
 catch_discover_tests(test_dlg_mech)
+
+add_executable(test_pollany unit/test_pollany.cc)
+target_link_libraries(test_pollany PRIVATE ${DOLL_TEST_LIBS})
+catch_discover_tests(test_pollany)
 
 add_executable(test_wav_io unit/test_wav_io.cc)
 target_link_libraries(test_wav_io PRIVATE ${DOLL_TEST_LIBS} doll_wav)

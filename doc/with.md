@@ -88,5 +88,5 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
 - **注释单点**：机械语义只在切面定义处写一次（with.h 切面看上表 enter/exit/拒绝列，`block`/`heap` 看 02/04 定义行，别处只留索引）；调用点的业务注释只答"做什么"，最多带一个切面名当索引（形如 `// ticket：登记本单`），禁复述顺序、收尾、计数条款——语义改动只动切面定义，调用点注释不腐。
 - **切面查表不判策略**：策略值以行指针挂 `Aspect.state`（`backpressure`→`EventDef`、`ticket`/`settle`→`OpPolicy`、`intercept`→`ErrPolicy`，见 [policy.md](./policy.md)）；**行指针一律显式作参**——查行的切面签名必收行（错类别编译不过），工厂内不隐式查注册表，调用点传哪个行一眼可见。
 - **平铺即组合**：多切面一次平铺（形如 `with(ticket(…), settle(…), lambda)`），禁嵌套；仅当切面参数依赖本体产出的量（背压要等事件造出）才就地二起 `with`——该点收进内脏编排函数（如 01 的 `enqueue_event`）。
-- **与 RAII / 纯函数分工**：RAII 管资源生死，`with` 管一次动作的前后置；判定类内脏（`should_drop`、`translate`）仍是纯函数、被切面调用。
+- **与 RAII / 库薄壳 / 纯函数分工**：RAII 管资源生死，`with` 管一次动作的前后置，库薄壳（如 `pollany.h` 把 `poll` + EINTR 重试 + stop 唤醒收成一次等待）管不可再拆的等待；判定类内脏（`should_drop`、`translate`）仍是纯函数、被切面调用。
 - **切面只增机械**：切面里长出业务分支即出库；演进只许收紧顺序与计数（演进防火墙）。

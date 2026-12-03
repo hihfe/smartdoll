@@ -16,11 +16,12 @@ constexpr uint8_t kRoleHub  = 1;
 constexpr uint8_t kRoleStio = 2;
 constexpr uint8_t kRoleAi   = 3;
 constexpr uint8_t kRoleDlg  = 4;
+constexpr uint8_t kRoleNet  = 5;
 
 constexpr size_t kTagBytes = 1;
 
 inline bool known_role(uint8_t role) {
-    return role >= kRoleHub && role <= kRoleDlg;
+    return role >= kRoleHub && role <= kRoleNet;
 }
 
 // [role] + payload：对话进程向 hub 发数据前的封装。

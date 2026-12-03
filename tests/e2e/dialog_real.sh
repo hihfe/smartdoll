@@ -16,6 +16,18 @@ rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 TRACE="$OUT_DIR/trace.log"
 
+LLM_ARGS=()
+if [[ -n "${DOLL_LLM_URL:-}" ]]; then
+    LLM_ARGS+=(--llm-url "$DOLL_LLM_URL")
+    if [[ -n "${DOLL_LLM_MODEL:-}" ]]; then
+        LLM_ARGS+=(--llm-model "$DOLL_LLM_MODEL")
+    fi
+fi
+
+# 真 LLM 回复通常比 mock 长；采集回卷间隔要大于 TTS 合成/播放时长，
+# 否则 WAV 壳会再次触发 SpeechBegin，被当成 barge-in 打断本轮。
+GAP_MS=${DOLL_CAPTURE_GAP_MS:-30000}
+
 START_NS=$(date +%s%N)
 set +e
 DOLL_TRACE=1 "$HUB" \
@@ -25,8 +37,10 @@ DOLL_TRACE=1 "$HUB" \
     --turns 1 \
     --once \
     --timeout 120 \
+    --capture-gap-ms "$GAP_MS" \
     --asr-dir "$DOLL_SHERPA_ASR_DIR" \
     --tts-dir "$DOLL_SHERPA_TTS_DIR" \
+    "${LLM_ARGS[@]}" \
     2>"$TRACE"
 RC=$?
 set -e

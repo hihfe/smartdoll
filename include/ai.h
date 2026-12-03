@@ -2,9 +2,11 @@
 
 // ===== ai.h：06 AI 域契约类型 + 门面（应用层唯一可见面） =====
 // 落地偏移（相对 doc/modules/06-ai.md，用法一致、形微调）：
-//   · create 增 AiDeps 注入形：03 Net 尚未落地，LLM 文本流先经 LlmTransport 注入缝；
-//     ASR/TTS 引擎同样经注入缝（一期全 mock，真机 sherpa-onnx 壳后补）。03 落地后把
-//     LlmTransport 换成 net 桩，契约与号段不动。
+//   · create 增 AiDeps 注入形：LLM 经 03 客户端桩（AiDeps.net）走 kHttpStream；
+//     06 直连 200/203/206/207 事件（P3 已退役 LlmTransport 三件套）。ASR/TTS 引擎同样经注入缝
+//     （一期全 mock，真机 sherpa-onnx 壳后补）。
+//   · AiDeps.net == nullptr 且 llm_endpoint.addr 非空 = 测试事件注入模式（不发送，测试直接往
+//     AI inbox 投 kTypeNet*）；llm_endpoint.addr 空 = LLM 不可用（拒新单）。
 //   · Ai 以 AIPtr（删除器住实现文件）返回：类不完整也能销毁（同 DispatcherPtr/StreamIoPtr）。
 //   · 引擎接口（AsrEngine/TtsEngine）上移本文件：注入缝要求 mock 可见，真机壳仍住 ai.cc。
 //   · serve(Ai&, PeerId) 启用 02 RPC：请求体 JSON 分派；远程任务事件经 ipc::notify
@@ -25,6 +27,7 @@
 #include "disp.h"
 #include "ipc.h"
 #include "media.h"
+#include "net.h"
 #include "policy.h"
 #include "tmr.h"
 
@@ -164,23 +167,22 @@ public:
                                                     const TtsBlockSink& emit) = 0;
 };
 
-// LLM 文本流注入缝（03 未落地前的 mock 形）：
-// open 登记 06 收件管道，send_text 发报文，close 关连接。
-// 真机切换为 03 客户端桩后本接口退役。
-class LlmTransport {
-public:
-    virtual ~LlmTransport() = default;
-    virtual uint64_t open(PipeId events) = 0;
-    virtual bool     send_text(uint64_t conn, std::string_view body) = 0;
-    virtual void     close(uint64_t conn) = 0;
+// ===== LLM 端点（06 请求语义 + 03 装配面；model 是方言字段，归 06 的 encode_llm_request 注入） =====
+struct LlmEndpoint {
+    std::string addr;        // "host:port"（03 connect 用，无 scheme）
+    std::string path;        // "/v1/chat/completions"
+    std::string api_key;     // Bearer key；空 = 不发 Authorization（反代已注入时用）
+    std::string model;       // 请求体 model 字段
+    uint32_t    timeout_ms = 20000;   // 03 读空闲超时兜底；首增量业务超时仍归 llm_request 的 timeout_ns
 };
 
 struct AiDeps {
     std::shared_ptr<AsrEngine> asr;          // 空 = ASR 分件置死（拒新单）
     std::shared_ptr<TtsEngine> tts;          // 空 = TTS 分件置死
-    LlmTransport*              llm = nullptr; // 空 = LLM 分件置死
     PeerId                     data_peer = 0; // TTS PCM 出块的 02 对端（06 子进程唯一对端）
     uint8_t                    dialect = 0;   // LLM 方言（0 = OpenAI 形）
+    Net*                       net = nullptr; // 03 客户端桩：空 = 测试事件注入模式（addr 非空时）
+    LlmEndpoint                llm_endpoint;  // LLM 端点；addr 空 = LLM 不可用
 };
 
 // ===== sherpa-onnx 真机引擎装配参数（装配处使用；未编译进 sherpa 时工厂返回 kEngine） =====

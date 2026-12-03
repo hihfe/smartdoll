@@ -26,6 +26,7 @@
 #include "ai.h"
 #include "ai_internal.h"
 #include "common/fixture.h"
+#include "common/llm_injector.h"
 #include "ipc_internal.h"
 
 using namespace doll::test;
@@ -126,35 +127,6 @@ struct MockTts : TtsEngine {
     }
 };
 
-struct MockLlm : LlmTransport {
-    Dispatcher* d = nullptr;
-    PipeId      events = kNoPipe;
-    uint64_t    conn = 0;
-    std::mutex  mu;
-    std::vector<std::string> sent;
-
-    uint64_t open(PipeId pipe) override {
-        events = pipe;
-        conn = 1;
-        return conn;
-    }
-    bool send_text(uint64_t, std::string_view body) override {
-        std::lock_guard lk(mu);
-        sent.emplace_back(body);
-        return true;
-    }
-    void close(uint64_t) override {}
-
-    size_t sent_count() {
-        std::lock_guard lk(mu);
-        return sent.size();
-    }
-    std::string sent_at(size_t index) {
-        std::lock_guard lk(mu);
-        return sent.at(index);
-    }
-};
-
 std::string asr_body(uint32_t src, PipeId events) {
     json body;
     body["op"] = "asr_open";
@@ -207,7 +179,7 @@ struct RpcHarness {
     EventBox    box;
     std::shared_ptr<MockAsr> asr = std::make_shared<MockAsr>();
     std::shared_ptr<MockTts> tts = std::make_shared<MockTts>();
-    MockLlm     llm;
+    LlmInjector llm;
     ai::AiPtr   ai;
     std::string path;
     PeerId      ai_side_peer = 0;    // 06 看到的对端（主进程）
@@ -217,13 +189,14 @@ struct RpcHarness {
     RpcHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), box(*f.d) {
         path = "/tmp/doll-ai-rpc-" + std::to_string(::getpid()) + "-" +
                std::to_string(g_rpc_sock.fetch_add(1)) + ".sock";
-        llm.d = f.d.get();
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm = &llm;
+        deps.llm_endpoint.addr = "test";
         deps.data_peer = 0;
         ai = ai::create(*f.d, *t, *ip, std::move(deps));
+        llm.d = f.d.get();
+        llm.events = ai::inbox(*ai);
         ipc::listen(*ip, path, ai::inbox(*ai));
         main_side_peer = ipc::connect(*ip, path, box.pipe());
         is_connected = wait_until([&] { return ipc::peer_ids(*ip).size() == 2; }, kWait);
@@ -474,7 +447,7 @@ TEST_CASE("06+02：llm RPC 组出 messages/options 报文并建单", "[06][rpc][
         std::unique_ptr<RpcHarness> h;
         RpcHarness::RpcResult result;
         std::optional<TaskId> task;
-        size_t sent = 0;
+        size_t started = 0;
         std::string body;
     };
 
@@ -486,13 +459,13 @@ TEST_CASE("06+02：llm RPC 组出 messages/options 报文并建单", "[06][rpc][
     auto run_llm_rpc = [](Fx& fx) {
         fx.result = fx.h->request(llm_body(fx.h->box.pipe()));
         fx.task = fx.h->task_of(fx.result);
-        fx.sent = fx.h->llm.sent_count();
-        if (fx.sent > 0) fx.body = fx.h->llm.sent_at(0);
+        fx.started = ai::has_llm_task(*fx.h->ai) ? 1u : 0u;
+        if (fx.started > 0) fx.body = ai::last_llm_body(*fx.h->ai);
     };
     auto expect_llm_request_assembled = [](const Fx& fx) {
         REQUIRE(fx.task.has_value());
         REQUIRE(*fx.task != 0u);
-        REQUIRE(fx.sent == 1u);
+        REQUIRE(fx.started == 1u);
         const json body = json::parse(fx.body);
         REQUIRE(body["stream"] == true);
         REQUIRE(body["messages"]["content"] == "你好");

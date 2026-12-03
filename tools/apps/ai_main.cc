@@ -1,9 +1,12 @@
 // ===== ai_main.cc：06 AI 子进程入口（真机 sherpa / mock 两形态） =====
 // connect hub → adopt rings → 装配引擎 → serve → 事件循环。
+// LLM 经 03 客户端桩（net::open_client）走 kHttpStream；--llm-mock 时由 03 --mock 回脚本 SSE。
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ai.h"
@@ -11,17 +14,29 @@
 #include "child_link.h"
 #include "disp.h"
 #include "ipc.h"
+#include "net.h"
 #include "tmr.h"
 #include "trace.h"
 
 namespace {
 
+void print_usage() {
+    std::fprintf(stderr,
+                 "usage: doll-ai --sock <uds> [--engine mock|real]\n"
+                 "               [--asr-dir <dir>] [--tts-dir <dir>]\n"
+                 "               [--llm-url <url>] [--llm-model <name>] [--llm-mock] [--help]\n"
+                 "env:  DOLL_LLM_API_KEY（LLM Bearer key；缺省不发 Authorization）\n");
+}
+
 struct Options {
     std::string sock;
     std::string engine = "mock";
-    std::string reply = "你好，我是小希。";
     std::string asr_dir;
     std::string tts_dir;
+    std::string llm_url;
+    std::string llm_model;
+    std::string llm_api_key;
+    bool        llm_mock = false;
 };
 
 bool parse_args(int argc, char** argv, Options& opt) {
@@ -31,17 +46,25 @@ bool parse_args(int argc, char** argv, Options& opt) {
             opt.sock = argv[++i];
         } else if (std::strcmp(arg, "--engine") == 0 && i + 1 < argc) {
             opt.engine = argv[++i];
-        } else if (std::strcmp(arg, "--reply") == 0 && i + 1 < argc) {
-            opt.reply = argv[++i];
         } else if (std::strcmp(arg, "--asr-dir") == 0 && i + 1 < argc) {
             opt.asr_dir = argv[++i];
         } else if (std::strcmp(arg, "--tts-dir") == 0 && i + 1 < argc) {
             opt.tts_dir = argv[++i];
+        } else if (std::strcmp(arg, "--llm-url") == 0 && i + 1 < argc) {
+            opt.llm_url = argv[++i];
+        } else if (std::strcmp(arg, "--llm-model") == 0 && i + 1 < argc) {
+            opt.llm_model = argv[++i];
+        } else if (std::strcmp(arg, "--llm-mock") == 0) {
+            opt.llm_mock = true;
+        } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+            print_usage();
+            std::exit(0);
         } else {
             std::fprintf(stderr, "doll-ai: unknown argument %s\n", arg);
             return false;
         }
     }
+    if (const char* key = std::getenv("DOLL_LLM_API_KEY")) opt.llm_api_key = key;
     return !opt.sock.empty();
 }
 
@@ -51,6 +74,20 @@ std::string pick_file(const std::filesystem::path& dir, const std::vector<std::s
         if (std::filesystem::exists(path)) return path.string();
     }
     return {};
+}
+
+// "http://host[:port]/path" → addr "host:port" + path；TLS 归反代，仅认 http://。
+bool split_llm_url(const std::string& url, std::string& addr, std::string& path) {
+    constexpr std::string_view kScheme = "http://";
+    if (!std::string_view(url).starts_with(kScheme)) return false;
+    const std::string_view rest(url.data() + kScheme.size(), url.size() - kScheme.size());
+    const size_t slash = rest.find('/');
+    const std::string_view authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
+    if (authority.empty()) return false;
+    path = slash == std::string_view::npos ? "/" : std::string(rest.substr(slash));
+    addr = std::string(authority);
+    if (addr.find(':') == std::string::npos) addr += ":80";
+    return true;
 }
 
 }  // namespace
@@ -66,7 +103,6 @@ int main(int argc, char** argv) {
 
     std::shared_ptr<AsrEngine> asr;
     std::shared_ptr<TtsEngine> tts;
-    std::shared_ptr<LlmTransport> llm;
 
     if (opt.engine == "real") {
         SherpaAsrConfig asr_cfg;
@@ -103,21 +139,34 @@ int main(int argc, char** argv) {
         }
         tts = *built_tts;
         doll::trace::markf("ai", "tts_ready", doll::trace::now_ns(), t_boot, "engine=real");
-        llm = ai::mock::make_scripted_llm(*dispatcher, {opt.reply});
     } else {
         asr = ai::mock::make_asr("介绍一下自己");
         tts = ai::mock::make_tts(AudioFormat{16000, 1, 16, 0}, 440.0, 100);
-        llm = ai::mock::make_scripted_llm(*dispatcher, {opt.reply});
+    }
+
+    auto net = net::open_client(*dispatcher, *timer, *ipc);
+
+    AiDeps deps;
+    deps.asr = asr;
+    deps.tts = tts;
+    deps.net = net.get();
+    deps.llm_endpoint.model = opt.llm_model;
+    deps.llm_endpoint.api_key = opt.llm_api_key;
+    deps.llm_endpoint.timeout_ms = 20000;
+    if (opt.llm_mock) {
+        deps.llm_endpoint.addr = "mock";
+        deps.llm_endpoint.path = "/v1/chat/completions";
+    } else if (!opt.llm_url.empty()) {
+        if (!split_llm_url(opt.llm_url, deps.llm_endpoint.addr, deps.llm_endpoint.path)) {
+            std::fprintf(stderr, "doll-ai: invalid --llm-url %s\n", opt.llm_url.c_str());
+            return 1;
+        }
     }
 
     if (opt.engine != "real")
         doll::trace::markf("ai", "engines_ready", doll::trace::now_ns(), t_boot,
                            "engine=%s", opt.engine.c_str());
 
-    AiDeps deps;
-    deps.asr = asr;
-    deps.tts = tts;
-    deps.llm = llm.get();
     auto ai = ai::create(*dispatcher, *timer, *ipc, deps);
 
     const PeerId hub = doll::app::join_hub(
@@ -127,9 +176,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "doll-ai: join hub failed (%s)\n", opt.sock.c_str());
         return 1;
     }
+    net::bind_hub(*net, hub);
 
     disp::run(*dispatcher);
     ai::stop(*ai);
+    net::stop(*net);
     ipc::stop(*ipc);
     return 0;
 }

@@ -23,6 +23,7 @@ uint8_t role_of_name(const std::string& name) {
     if (name == "stio") return relay::kRoleStio;
     if (name == "ai") return relay::kRoleAi;
     if (name == "dialog") return relay::kRoleDlg;
+    if (name == "net") return relay::kRoleNet;
     if (name == "hub") return relay::kRoleHub;
     return 0;
 }
@@ -32,6 +33,7 @@ std::string name_of_role(uint8_t role) {
         case relay::kRoleStio: return "stio";
         case relay::kRoleAi: return "ai";
         case relay::kRoleDlg: return "dialog";
+        case relay::kRoleNet: return "net";
         default: return "hub";
     }
 }
@@ -82,7 +84,7 @@ bool Relay::bind(PeerId peer, const std::string& name) {
         return false;
     }
     flush_notifies(role);
-    if (role == relay::kRoleAi) flush_requests();
+    flush_requests();
     return true;
 }
 
@@ -113,32 +115,42 @@ void Relay::flush_notifies(uint8_t role) {
     notify_queue_.swap(rest);
 }
 
-void Relay::forward_request(PeerId origin, RequestId origin_req, const std::string& body) {
-    const PeerId target = peer_of(relay::kRoleAi);
+void Relay::forward_request(uint8_t dst, PeerId origin, RequestId origin_req,
+                            const std::string& body) {
+    const PeerId target = peer_of(dst);
     if (target == 0) {
-        request_queue_.push_back(QueuedRequest{origin, origin_req, body});
+        request_queue_.push_back(QueuedRequest{origin, origin_req, dst, body});
         return;
     }
     IpcMessage message{};
     message.body = body;
     const RequestId id = ipc::request(ipc_, target, std::move(message), inbox_, kForwardTimeoutNs);
-    pending_[id] = Pending{origin, origin_req};
+    pending_[id] = Pending{origin, origin_req, dst};
     if (doll::trace::enabled())
-        std::fprintf(stderr, "[relay] forward origin=%u req=%llu -> ai=%u hid=%llu\n", origin,
-                     (unsigned long long)origin_req, target, (unsigned long long)id);
+        std::fprintf(stderr, "[relay] forward origin=%u req=%llu -> role=%u peer=%u hid=%llu\n",
+                     origin, (unsigned long long)origin_req, unsigned(dst), target,
+                     (unsigned long long)id);
 }
 
 void Relay::flush_requests() {
     std::vector<QueuedRequest> queued;
     queued.swap(request_queue_);
     for (const QueuedRequest& item : queued)
-        forward_request(item.origin, item.origin_req, item.body);
+        forward_request(item.dst, item.origin, item.origin_req, item.body);
 }
 
 void Relay::fail_pending(PeerId target, int32_t err) {
-    (void)target;
     std::map<RequestId, Pending> pending;
-    pending.swap(pending_);
+    {
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (peer_of(it->second.dst) == target) {
+                pending.emplace(it->first, it->second);
+                it = pending_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     for (auto& [id, item] : pending) {
         (void)id;
         IpcMessage response{};
@@ -148,15 +160,20 @@ void Relay::fail_pending(PeerId target, int32_t err) {
 }
 
 void Relay::on_request(const IpcMessageView& view) {
-    if (doll::trace::enabled()) std::fprintf(stderr, "[relay] request from role=%u\n", unsigned(role_of(view.from)));
-    if (role_of(view.from) != relay::kRoleDlg) {
+    const uint8_t src = role_of(view.from);
+    if (doll::trace::enabled())
+        std::fprintf(stderr, "[relay] request from role=%u\n", unsigned(src));
+    uint8_t dst = 0;
+    if (src == relay::kRoleDlg) dst = relay::kRoleAi;
+    else if (src == relay::kRoleAi) dst = relay::kRoleNet;
+    if (dst == 0) {
         IpcMessage response{};
         response.body = R"({"ok":false,"task":0})";
         ipc::respond(ipc_, view.from, view.head.request_id, std::move(response),
                      int32_t(IpcError::kRejected));
         return;
     }
-    forward_request(view.from, view.head.request_id, view.body);
+    forward_request(dst, view.from, view.head.request_id, view.body);
 }
 
 void Relay::on_response(const IpcMessageView& view) {
@@ -197,7 +214,12 @@ void Relay::on_notify(const IpcMessageView& view) {
         return;
     }
     const uint8_t src = role_of(view.from);
-    if (src == relay::kRoleStio || src == relay::kRoleAi) {
+    if (src == relay::kRoleNet) {
+        if (doll::trace::enabled())
+            std::fprintf(stderr, "[relay] notify net -> ai body=%.120s\n",
+                         view.body.c_str());
+        send_notify(relay::kRoleAi, view.body);
+    } else if (src == relay::kRoleStio || src == relay::kRoleAi) {
         if (doll::trace::enabled())
             std::fprintf(stderr, "[relay] notify src=%u body=%.120s\n", unsigned(src),
                          view.body.c_str());
@@ -220,7 +242,8 @@ void Relay::on_data(const Event& ev) {
             if (target != 0 && data.size() > relay::kTagBytes)
                 forwarded = ipc::write_data(ipc_, target, data.subspan(relay::kTagBytes));
         }
-    } else if (src == relay::kRoleStio || src == relay::kRoleAi) {
+    } else if (src == relay::kRoleStio || src == relay::kRoleAi ||
+               src == relay::kRoleNet) {
         const PeerId target = peer_of(relay::kRoleDlg);
         if (target != 0 && !data.empty()) {
             std::vector<std::byte> out(relay::kTagBytes + data.size());
@@ -252,7 +275,10 @@ void Relay::on_broken(PeerId peer, int32_t why) {
         return;
     }
     fail_pending(peer, int32_t(IpcError::kBroken));
-    if (role != 0) {
+    if (role == relay::kRoleNet) {
+        const json body{{"op", "peer_down"}, {"role", "net"}};
+        send_notify(relay::kRoleAi, body.dump());
+    } else if (role != 0) {
         const json body{{"op", "peer_down"}, {"role", name_of_role(role)}};
         send_notify(relay::kRoleDlg, body.dump());
     }

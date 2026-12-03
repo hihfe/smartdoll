@@ -13,7 +13,7 @@
 5. **编解码与投递**：终端 `MessageHeader`/`MessageBody` ↔ `Frame`（nlohmann/json）；语音不进 JSON——元数据 + PCM 打包 `NetVoiceBlock` 走 02 数据面；入站翻语义事件（200–299）投登记管道，出站按 `target` 投对应终端。
 6. **错误与背压**：两层错误语义（01 拦传输层 → 03 归纳连接状态）；发送失败即销账；语音块丢旧留新 + 计数，文本块/消息/状态关键阻塞。
 
-**不负责**：LLM/ASR/TTS 协议语义（归 06——ASR/TTS 是本地推理（sherpa-onnx）不经本层，LLM 只经本层收发字节）；路由/转发决策（归 M2，不上线格式、不进本层）；本地声卡 IO（05）；01/02/04/05 机制本体；TLS/HTTP 等安全与应用层协议（二期，见规则"优化预留"）。
+**不负责**：LLM/ASR/TTS 协议语义（归 06——ASR/TTS 是本地推理（sherpa-onnx）不经本层，LLM 只经本层收发字节）；路由/转发决策（归 M2，不上线格式、不进本层）；本地声卡 IO（05）；01/02/04/05 机制本体；TLS（归本地反代终结，本层只说明文，见规则"优化预留"）。HTTP/1.1 **明文客户端**不再是二期：连接与传输帧（状态行/头、chunked、体边界、keep-alive、读空闲超时）随一期落地，报文语义（请求体 JSON、SSE 断句、`[DONE]`、错误映射）仍归 06——归属与迁移见 [../plan-llm-http-boundary.md](../plan-llm-http-boundary.md)。
 
 ## 线格式（终端协议）
 
@@ -46,6 +46,8 @@ inline constexpr EventDef kTypeNetUp         {202, kNet, Qos::kBlock};  // 连�
 inline constexpr EventDef kTypeNetDown       {203, kNet, Qos::kBlock};  // 连接断开（负载 = NetConnInfo，why 有效）：对端断 / 错误 / close
 inline constexpr EventDef kTypeNetReconnect  {204, kNet, Qos::kBlock};  // 内部：出站重连退避到期，只回 03 自己的 inbox——业务看不到它
 inline constexpr EventDef kTypeNetConnectDone{205, kNet, Qos::kBlock};  // 内部：代跑 connect 完成回流，只回 03 自己的 inbox——业务看不到它
+inline constexpr EventDef kTypeNetHttpHead   {206, kNet, Qos::kBlock};  // HTTP 响应头（负载 = HttpHead）：03 只报事实，不判 4xx/5xx 是错误
+inline constexpr EventDef kTypeNetTextEnd    {207, kNet, Qos::kBlock};  // 文本流结束（负载 = NetTextEnd）：按帧完整 / 截断
 
 using ConnId     = uint64_t;   // 连接编号：accept/connect 分配，重连复用（同 02 的 PeerId 语义），0 = 无效；
                                // 兼任 SourceId（03 域约定，域看 source）
@@ -53,19 +55,14 @@ using TerminalId = uint32_t;   // 终端编号 = 消息的 source/target 标识�
 
 constexpr uint8_t kTextStream = 1;   // 连接形：文本流，不拼报文（LLM 等）
 constexpr uint8_t kFramed     = 2;   // 连接形：线格式，分帧收发（终端）
+constexpr uint8_t kHttpStream = 3;   // 连接形：HTTP/1.1 客户端（明文，一期）
 
 struct NetText {              // kTypeNetText 负载
     ConnId      conn;
     std::string chunk;        // UTF-8 文本段：按到达切段，断句归 06（按行/SSE 自己拼）
 };
 
-struct VoiceMeta {            // 语音元数据：线上进 JSON
-    uint32_t sample_rate;     // Hz
-    uint16_t channels;
-    uint16_t bits_per_sample;
-    uint32_t sequence;        // 分块序号，从 0 开始
-    uint8_t  is_final;        // 整句结束标志（非块结束标志）
-};
+// VoiceMeta 引自 media.h（共享语音契约唯一定义处），本模块只搬运不解释，不重复定义。
 
 // ===== 终端消息契约（voice 不入消息事件，走数据面） =====
 struct MessageHeader {
@@ -92,8 +89,33 @@ struct OutgoingMessage {      // 出站消息（send_message 参数）
 struct NetConnInfo {          // kTypeNetUp / kTypeNetDown 负载
     ConnId     conn;
     TerminalId terminal;      // 终端连接有效；出站连接 = 0
-    int32_t    why;           // kTypeNetDown：传输层原因码；kTypeNetUp = 0
+    int32_t    why;           // kTypeNetDown = NetErr（03 传输事实）；kTypeNetUp = 0
 };
+
+// ===== HTTP 客户端契约（一期明文；连接与传输帧归 03，报文语义归 06） =====
+struct HttpHeader     { std::string name; std::string value; };
+
+struct HttpRequestSpec {
+    std::string             method;   // "POST"
+    std::string             path;     // "/v1/chat/completions"
+    std::vector<HttpHeader> headers;  // Content-Type / Accept / Authorization（06 填）
+    std::string             body;     // 06 组装好的 JSON
+};
+
+struct HttpHead {                     // kTypeNetHttpHead 负载
+    ConnId                  conn;
+    int32_t                 status;   // 200 / 401 / 500 …：03 只报事实，判定归 06
+    std::vector<HttpHeader> headers;  // content-type / retry-after / x-request-id …
+};
+
+struct NetTextEnd {                   // kTypeNetTextEnd 负载
+    ConnId  conn;
+    int32_t why;            // 0 = 按帧完整结束（NetErr::kOk）；非 0 = NetErr（截断/读错）
+    uint64_t bytes;         // 体字节数，观测用
+};
+
+// 传输错误码（203/207 的 why；03 的事实码，不依赖 AiErr）：
+// enum class NetErr : int32_t { kOk=0, kBroken=-1, kTimeout=-2, kBadStream=-3, kTooLarge=-4, kClosed=-5 };
 
 struct NetVoiceBlock {        // 02 数据面块格式（终端语音，双向共用）：块 = 定长 POD 头 + 裸 PCM
     TerminalId peer;          // 哪个终端
@@ -103,20 +125,32 @@ struct NetVoiceBlock {        // 02 数据面块格式（终端语音，双向�
 };
 
 class Net;                    // 资源聚合体（定义在实现文件）：应用层只见名字，用指针/引用持有
+struct NetDeleter { void operator()(Net*) const; };
+using NetPtr = std::unique_ptr<Net, NetDeleter>;
 
 // ===== 门面：自由函数操作集，资源引用作第一参数 =====
-// create 双形态，同一契约两个半边：03 进程内 = 本体；客户端进程 = 桩（02 对端引用 + 事件分派）。
+// 同一契约两个半边：03 进程内 = create 本体；客户端进程 = open_client 桩（02 对端引用 + 事件分派）。
 namespace net {
 
 // ---- 03 进程内（网络进程启动时装配） ----
-std::unique_ptr<Net> create(Dispatcher&, Timer&, Ipc&);   // 资源出生（RAII）
+NetPtr create(Dispatcher&, Timer&, Ipc&);                  // 资源出生（RAII）
+PipeId inbox(Net&);                                       // 03 收件管道：启动时作 ipc::connect 的 events 参数
 void listen(Net&, uint16_t port, PipeId events);          // 终端侧：accept 分配 ConnId、首挂读申请单
 void serve(Net&);                                         // 登记 RPC 处理器：客户端门面的对端半边
 void stop(Net&);                                          // 资源死：未决请求 kBroken 回填 → 关连接，之后门面调用一律拒绝（`live`）
+void set_mock(Net&, std::string reply);                   // 03 --mock：不建 TCP，send_http 回脚本 SSE
+
+// ---- 客户端桩（06 等进程内装配；门面经 02 到 03，事件经 notify 回程） ----
+NetPtr open_client(Dispatcher&, Timer&, Ipc&);
+void set_client_events(Net&, PipeId events);              // 业务事件管道（06 传 ai::inbox）
+void bind_hub(Net&, PeerId hub);                          // 02 对端（hub；03 在其后按 op 路由）
+bool is_client(Net&);
+void on_client_event(Net&, const Event&);                 // 06 把 kTypeIpcNotify/kTypeIpcBroken 转给桩
 
 // ---- 客户端（任意进程，桩函数内部经 02 到 03；事件经 02 投回声明的管道） ----
 ConnId connect(Net&, const std::string& addr, uint8_t shape, PipeId events, uint64_t timeout_ns);
 bool   send_text(Net&, ConnId, std::string_view);                            // 文本流出站：追加写，不拼报文
+bool   send_http(Net&, ConnId, const HttpRequestSpec&);                       // HTTP 出站：本地入队即返；Up 前允许挂一个 pending
 bool   close_conn(Net&, ConnId);                                             // 主动关闭并停止自动重连
 bool   send_message(Net&, const OutgoingMessage&);                           // 终端消息出站：装帧按 target 投递
 bool   send_voice(Net&, TerminalId, VoiceMeta, std::span<const std::byte>);  // 语音出站：NetVoiceBlock 上 02 数据面
@@ -202,10 +236,17 @@ void drop_conn(Net&, ConnId, int32_t why);   // kTypeNetDown + 摘账关连接�
 | 操作 | 半边 | 调用线程 | 语义 |
 |---|---|---|---|
 | `create(Dispatcher&, Timer&, Ipc&)` | 双形态 | 启动时 | 资源出生（RAII）：03 进程内造本体，客户端进程造桩 |
+| `inbox(Net&)` | 进程内 | 启动时 | 03 收件管道：03 进程用 `ipc::connect(path, inbox(net))` 接入 02（RPC 请求与 01 IO 完成同管道） |
 | `listen(Net&, port, events)` | 进程内 | 启动时 | 终端侧监听：accept 分配 `ConnId`、登记 `TerminalId` 归属、首挂读申请单；`events` 收 201/202/203 |
 | `serve(Net&)` | 进程内 | 启动时 | 登记 RPC 处理器：客户端门面的对端半边，逐 op 分派 |
-| `connect(Net&, addr, shape, events, timeout)` | 客户端 | 任意线程 | 出站连接（LLM 等）：代跑 `getaddrinfo`+`connect`，返回 `ConnId`；`events` 收 200/202/203 |
+| `set_mock(Net&, reply)` | 进程内 | 启动时 | `--mock`：不建 TCP；`send_http` 回 206/200/207 脚本 SSE（e2e/调试） |
+| `open_client(d, t, ip) → NetPtr` | 客户端 | 启动时 | 客户端桩：无监听；门面调用编 02 请求，事件经 notify 回程 |
+| `set_client_events(net, events)` | 客户端 | 启动时 | 业务事件管道（06 传 `ai::inbox`）；桩把 03 事件映射回本地 `ConnId` 后投这里 |
+| `bind_hub(net, hub)` | 客户端 | connect 后 | 绑定 02 对端（hub）；绑定前 `connect` 立即回 203 |
+| `on_client_event(net, ev)` | 客户端 | 02 回调 | 06 把 `kTypeIpcNotify`/`kTypeIpcBroken` 转给桩解码 |
+| `connect(Net&, addr, shape, events, timeout)` | 客户端 | 任意线程 | 出站连接（LLM 等）：代跑 `getaddrinfo`+`connect`，返回 `ConnId`；`events` 收 200/202/203（kHttpStream 另收 206/207） |
 | `send_text(Net&, conn, text)` | 客户端 | 任意线程 | 文本流出站：追加写，不拼报文；背压/断连回 `false` |
+| `send_http(Net&, conn, spec)` | 客户端 | 任意线程 | HTTP 请求出站：本地入队即返（不等建连/回包）；Up 前挂一个 pending；在飞/已关/背压回 `false` |
 | `close_conn(Net&, conn)` | 客户端 | 任意线程 | 主动关闭并停止自动重连 |
 | `send_message(Net&, OutgoingMessage)` | 客户端 | 任意线程 | 终端消息出站：装帧（JSON）按 `target` 投递；查无此终端回 `false` |
 | `send_voice(Net&, terminal, meta, pcm)` | 客户端 | 任意线程 | 语音出站：打包 `NetVoiceBlock` 写 02 数据面；环满回 `false` |
@@ -221,6 +262,7 @@ void drop_conn(Net&, ConnId, int32_t why);   // kTypeNetDown + 摘账关连接�
 |---|---|---|---|
 | `connect` | `request` | `{"op":"connect","addr":"host:port","shape":1,"events":42}` | 响应 `{"ok":true,"conn":7}` / `{"ok":false,"err":…}`；成功后 `events` 收事件 |
 | `send_text` | `request` | `{"op":"send_text","conn":7,"text":"…"}` | 响应 `{"ok":true}` / `{"ok":false,"err":kBusy/kBroken}` |
+| `send_http` | `request` | `{"op":"send_http","conn":7,"spec":{…method/path/headers/body…}}` | 响应 `{"ok":true}`（本地入队即返）/ `{"ok":false,"err":kBusy/kBroken}`；事件经 `events` 回程 |
 | `close_conn` | `request` | `{"op":"close","conn":7}` | 响应 `{"ok":true}` |
 | `send_message` | `request` | `{"op":"send_message","target":…,"msg":{…}}` | 响应 `{"ok":true}` / `{"ok":false,"err":…}` |
 | `send_voice` | 02 数据面 | 块 = `NetVoiceBlock`（`ipc::write_data`） | 环满 `false`；03 收 `kTypeIpcDataReady` 自取，不经请求 |
@@ -250,6 +292,8 @@ sequenceDiagram
     Note over NET: 读完成走 rearm
 ```
 
+**装配（当前落地）**：`doll-net --listen <port>`（hub 参数 `--terminal-port <port>`）监听终端 TCP；201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面（`NetVoiceBlock`）；M2 侧的终端业务消费（语音并入 ASR、消息路由）仍待接线。
+
 ### 出站文本流流水线（LLM 形）
 
 ```mermaid
@@ -272,6 +316,27 @@ sequenceDiagram
     NET->>C: kTypeNetText（NetText.chunk）→ events
     Note over NET: 断连：kTypeNetDown + 自动重连（指数退避挂 04，ConnId 复用）
 ```
+
+### HTTP 客户端流水线（kHttpStream，一期明文）
+
+归属：**连接与传输帧**（DNS、socket、connect、读写、状态行/头、chunked、体边界、keep-alive、重连、读空闲超时）归 03；**报文语义**（请求体 JSON、SSE 断句、`[DONE]`、增量解析、错误映射）归 06。TLS 归本地反代，本层不引 OpenSSL。决策见 [../plan-llm-http-boundary.md](../plan-llm-http-boundary.md)。
+
+```text
+事件顺序（每连接串行）：
+202 Up → 206 HttpHead → 200 Body* → 207 TextEnd
+                            └─ 中途断：203 NetDown（可能没有 207）
+```
+
+- `206`：状态码 + 头；03 不判 4xx/5xx 是错误，只报事实，判定归 06。
+- `207`：按 HTTP 帧完整结束（`why=0`）或截断（`why!=0`，`NetErr`）。
+- `203`：所有断连照发；06 只在有在飞任务时结案，空闲断连忽略。
+- `send_http`：03 进程侧本地入队即返；Up 前允许挂一个 pending；已有在飞请求 / 已关 / 背压返回 `false`。
+- **不重放**：03 恢复连接只恢复空闲连接，**绝不重放在飞请求**（LLM POST 非幂等）；在飞失败发 `203`；`close_conn` 停止重连。是否重试由 06/M2 决定。
+- **超时**：03 只设读空闲超时（不设总时长，防误杀长 SSE）；业务超时（首增量/任务）归 06。
+- **体边界**：`Content-Length`、`chunked`、`Connection: close`（EOF）三种都支持；单发与 keep-alive 同状态机（响应头 `Connection` 决定是否复用，复用期间下一请求可在同一连接发出）。
+- **限长**：头 16KB、单 chunk 16MB、体上限按行配置；超限断连报 `NetErr::kTooLarge`。
+- **不支持**：1xx、重定向、HTTP/2——按 `kBadStream`/`kRejected` 处理并以 206 状态码报事实。
+- **装配**：`doll-net` 以 `role=net` 入 hub；06 的客户端桩把 `connect`/`send_http` 编成 02 请求发 hub，hub 按来源角色转 net；net 的 200/202/203/206/207 以 notify 回 hub→ai。`--llm-mock` 时 `doll-net --mock` 不建 TCP，直接回脚本 SSE。
 
 ### 与 01/02/04 的对接
 
@@ -327,7 +392,7 @@ net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进
 - **风格**：沿用 01 约定——外壳函数式、类退居资源聚合体：门面 = `net` 自由函数（头文件），内脏分纯/编排住 `net`（实现文件，不跨模块直调）；类只做资源聚合体与库薄壳，原语就是门面函数；契约/账本是纯结构体，不带方法。
 - **门面准入**：新操作先问能否用既有门面组合实现——能则写成门面语法糖（参数适配、无新不变量），不能才新增门面原语；门面只增原语，不增类方法（演进防火墙）。
 - **机械性切面**：与业务无关且重复的机械动作一律 `with(切面…, 本体)` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`、客户端桩壳 `rpc`、常驻读单 `rearm`、代跑 `defer`、背压 `backpressure`、inbox 分流 `with(ev, …)`；"读完成必重挂""用完必 release"等顺序条款由切面吸收；新增机械动作先过切面准入（工厂 + 参数审查）。
-- **号段**：03 占 200–299——200 文本块、201 消息、202/203 连接状态、204/205 内部（只回 03 自己的 inbox，业务看不到）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
+- **号段**：03 占 200–299——200 文本块、201 消息、202/203 连接状态、204/205 内部（只回 03 自己的 inbox，业务看不到）、206 HTTP 响应头、207 文本流结束；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
 - **线格式**：终端协议以「线格式」一节定死（`format` 固定 "pcm"，不作字段）；帧头校验失败即断连——定界不可信，与 02 的 `kBadMagic` 同理；单帧 JSON 解析失败只丢该帧（帧界仍可信）。
 - **文本流**：出站连接按到达切段，03 不断句、不拼报文——断句（按行/SSE/长度前缀）归 06；`send_text` 即追加写，消息边界由 06 的字节流自己定。
 - **连接**：读写申请单经 01 代交（单提交者约定），每连接常驻一张读单（`with(rearm(…))` 结构形）；`getaddrinfo`/`connect` 阻塞走 `disp::submit` 代跑、完成 `post()` 回流（`with(defer(…))` 结构形，同 05 代跑机制），不占申请单账本；出站断连自动重连（指数退避：档位 = `Backoff` 行，见 [../policy.md](../policy.md)，挂 04 的 `tmr::after`，到期 `kTypeNetReconnect` 回 `inbox`），`ConnId` 重连复用（同 02 的 `PeerId` 语义），`close_conn` 停止重连；终端侧不主动重连，每终端一条活连接、新连接顶掉旧的（旧的照发 `kTypeNetDown`）。
@@ -340,6 +405,7 @@ net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进
 | `kTypeNetText` 200 | `kBlock` 关键阻塞 | 文本流丢块即报文坏，不可丢 |
 | `kTypeNetMessage` 201 | `kBlock` 关键阻塞 | 消息即业务输入 |
 | `kTypeNetUp` / `kTypeNetDown` 202/203 | `kBlock` 关键阻塞 | 状态事件关乎重连与归属决策 |
+| `kTypeNetHttpHead` / `kTypeNetTextEnd` 206/207 | `kBlock` 关键阻塞 | HTTP 收尾事实：06 据此结案，丢即账错 |
 | 语音块 `kKindVoicePcm` | `kQosRealtime` 丢旧留新 + 计数 | 实时流，旧不如新 |
 
 - **请求/响应**：客户端门面走 02 既有语义——发送失败即销账（`kBroken`/`kBusy` 回填），超时与迟到响应由 02 的 `inbox` 裁决收口，03 不另立请求表。
@@ -347,4 +413,4 @@ net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进
 - **线程安全**：03 进程内 `inbox` 消费单线程裁决（分帧、销账、投递串行，同 02 的销账裁决点）；门面任意线程可调（跨进程经 02，进程内照 01 的 `post()` 代交）；`ConnHub` 一把锁护增删查；分帧状态每连接单线程。
 - **生命周期**：`ConnId` 单调发号、连接存续期稳定（重连复用）；`TerminalId` 取自协议、归属索引随连接生死登记；`TcpPeer` RAII 管 fd，`NetVoiceBlock` 生命周期走 `block`，禁裸 `new/delete`；库类型（fd、sockaddr、json 对象）不出模块边界。
 - **stop()**：未决客户端请求 `kBroken` 回填 → 关连接撤登记 → 释放；之后门面调用一律拒绝（`live`）。
-- **优化预留**：TLS 后挂库薄壳（TcpPeer 换内胆，契约不变）；出站连接池/多路复用；HTTP/SSE 形文本流（仍走 `kTextStream`，断句归 06）；语音环多播（多消费者订阅同一终端语音时改复制/多播环，`NetVoiceBlock` 布局不变）；UDP/QUIC 二期。
+- **优化预留**：TLS 后挂库薄壳（TcpPeer 换内胆，契约不变）；出站连接池/多路复用；HTTP/2 与重定向/1xx（一期明文 HTTP/1.1 客户端已落地，见"HTTP 客户端流水线"）；语音环多播（多消费者订阅同一终端语音时改复制/多播环，`NetVoiceBlock` 布局不变）；UDP/QUIC 二期。

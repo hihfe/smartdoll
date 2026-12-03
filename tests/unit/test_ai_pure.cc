@@ -103,26 +103,19 @@ struct DummyTts : TtsEngine {
     }
 };
 
-struct DummyLlm : LlmTransport {
-    uint64_t open(PipeId) override { return 1; }
-    bool send_text(uint64_t, std::string_view) override { return true; }
-    void close(uint64_t) override {}
-};
-
 struct AiFacadeFixture {
     DispatcherPtr d = disp::create();
     TimerPtr      t = tmr::create(*d);
     IpcPtr        ip = ipc::create(*d, *t);
     std::shared_ptr<DummyAsr> asr = std::make_shared<DummyAsr>();
     std::shared_ptr<DummyTts> tts = std::make_shared<DummyTts>();
-    DummyLlm      llm;
     ai::AiPtr     ai;
 
     AiFacadeFixture() {
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm = &llm;
+        deps.llm_endpoint.addr = "test";   // 事件注入模式
         ai = ai::create(*d, *t, *ip, std::move(deps));
     }
     ~AiFacadeFixture() {
@@ -363,6 +356,75 @@ TEST_CASE("06：enhance 增强桩位恒等透传（AEC/AGC/降噪一期不实现
     auto fx = build_enhance_input();
     run_enhance(*fx);
     expect_identity(*fx);
+}
+
+TEST_CASE("06：TTS 文本清洗丢弃 emoji 并保留中文标点", "[06][pure]") {
+    struct Fx {
+        std::string input;
+        std::string output;
+    };
+
+    auto build_mixed_text = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->input = "你好，小希！😊";
+        return fx;
+    };
+    auto run_sanitize = [](Fx& fx) {
+        fx.output = ai::sanitize_tts_text(fx.input);
+    };
+    auto expect_emoji_dropped = [](const Fx& fx) {
+        REQUIRE(fx.output == "你好，小希！");
+    };
+
+    auto fx = build_mixed_text();
+    run_sanitize(*fx);
+    expect_emoji_dropped(*fx);
+}
+
+TEST_CASE("06：TTS 文本清洗把换行与连续空白折叠为单空格", "[06][pure]") {
+    struct Fx {
+        std::string input;
+        std::string output;
+    };
+
+    auto build_wrapped_text = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->input = "你好\n\n 世界\t！";
+        return fx;
+    };
+    auto run_sanitize = [](Fx& fx) {
+        fx.output = ai::sanitize_tts_text(fx.input);
+    };
+    auto expect_single_space = [](const Fx& fx) {
+        REQUIRE(fx.output == "你好 世界 ！");
+    };
+
+    auto fx = build_wrapped_text();
+    run_sanitize(*fx);
+    expect_single_space(*fx);
+}
+
+TEST_CASE("06：TTS 文本清洗只剩不可发音字符时返回空串", "[06][pure]") {
+    struct Fx {
+        std::string input;
+        std::string output;
+    };
+
+    auto build_emoji_only = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->input = "😊🎉🚀";
+        return fx;
+    };
+    auto run_sanitize = [](Fx& fx) {
+        fx.output = ai::sanitize_tts_text(fx.input);
+    };
+    auto expect_empty = [](const Fx& fx) {
+        REQUIRE(fx.output.empty());
+    };
+
+    auto fx = build_emoji_only();
+    run_sanitize(*fx);
+    expect_empty(*fx);
 }
 
 TEST_CASE("06：上游切句模式首块即语音开始，且不因静音自切", "[06][pure]") {
@@ -620,17 +682,89 @@ TEST_CASE("06：encode_llm_request 把 messages/options 组装成流式报文", 
         return std::make_unique<Fx>();
     };
     auto run_encode = [](Fx& fx) {
-        fx.body = ai::encode_llm_request(fx.request, 0);
+        fx.body = ai::encode_llm_request(fx.request, 0, "");
     };
     auto expect_openai_shape = [](const Fx& fx) {
         REQUIRE(fx.body.has_value());
-        REQUIRE(*fx.body ==
-                R"({"messages":{"role":"user","content":"hi"},"stream":true,"options":{"temperature":0.2}})");
+        REQUIRE(fx.body->find(R"("messages":{"content":"hi","role":"user"})") !=
+                std::string::npos);
+        REQUIRE(fx.body->find(R"("stream":true)") != std::string::npos);
+        REQUIRE(fx.body->find(R"("options":{"temperature":0.2})") != std::string::npos);
+        REQUIRE(fx.body->find(R"("model")") == std::string::npos);   // 空 model 不注入
     };
 
     auto fx = build_request_case();
     run_encode(*fx);
     expect_openai_shape(*fx);
+}
+
+TEST_CASE("06：encode_llm_request 注入 model 方言字段", "[06][pure]") {
+    struct Fx {
+        LlmRequest request = make_llm_request();
+        std::expected<std::string, int32_t> body;
+    };
+
+    auto build_model_case = [] { return std::make_unique<Fx>(); };
+    auto run_encode_model = [](Fx& fx) {
+        fx.body = ai::encode_llm_request(fx.request, 0, "gpt-4o-mini");
+    };
+    auto expect_model_field = [](const Fx& fx) {
+        REQUIRE(fx.body.has_value());
+        REQUIRE(fx.body->find(R"("model":"gpt-4o-mini")") != std::string::npos);
+    };
+
+    auto fx = build_model_case();
+    run_encode_model(*fx);
+    expect_model_field(*fx);
+}
+
+TEST_CASE("06：feed_done_scan 跨段识别 [DONE] 并清空尾缓冲", "[06][pure]") {
+    struct Fx {
+        std::string tail;
+        bool first = true;    // 初值与期望（false）相反
+        bool second = false;  // 初值 false：Act 没跑到就过不了断言
+        std::string leftover = "x";
+    };
+
+    auto build_done_scan = [] { return std::make_unique<Fx>(); };
+    auto run_split_done = [](Fx& fx) {
+        fx.first = ai::feed_done_scan(fx.tail, "data: {\"x\":1}\n\ndata: [DO");
+        fx.second = ai::feed_done_scan(fx.tail, "NE]\n");
+        fx.leftover = fx.tail;
+    };
+    auto expect_done_detected = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.first);
+        REQUIRE(fx.second);
+        REQUIRE(fx.leftover.empty());
+    };
+
+    auto fx = build_done_scan();
+    run_split_done(*fx);
+    expect_done_detected(*fx);
+}
+
+TEST_CASE("06：is_net_peer_down 识别 hub 的 net 断连控制消息", "[06][pure]") {
+    struct Fx {
+        bool net_down = false;
+        bool other_role = true;
+        bool bad = true;
+    };
+
+    auto build_peer_down_cases = [] { return std::make_unique<Fx>(); };
+    auto run_parse_peer_down = [](Fx& fx) {
+        fx.net_down = ai::is_net_peer_down(R"({"op":"peer_down","role":"net"})");
+        fx.other_role = ai::is_net_peer_down(R"({"op":"peer_down","role":"ai"})");
+        fx.bad = ai::is_net_peer_down("{");
+    };
+    auto expect_only_net_down = [](const Fx& fx) {
+        REQUIRE(fx.net_down);
+        REQUIRE_FALSE(fx.other_role);
+        REQUIRE_FALSE(fx.bad);
+    };
+
+    auto fx = build_peer_down_cases();
+    run_parse_peer_down(*fx);
+    expect_only_net_down(*fx);
 }
 
 TEST_CASE("06：encode_llm_request 非法 messages JSON 返回 kBadStream", "[06][pure]") {
@@ -643,7 +777,7 @@ TEST_CASE("06：encode_llm_request 非法 messages JSON 返回 kBadStream", "[06
         return std::make_unique<Fx>();
     };
     auto run_encode_bad = [](Fx& fx) {
-        fx.body = ai::encode_llm_request(fx.request, 0);
+        fx.body = ai::encode_llm_request(fx.request, 0, "");
     };
     auto expect_bad_stream = [](const Fx& fx) {
         REQUIRE_FALSE(fx.body.has_value());

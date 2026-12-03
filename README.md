@@ -5,7 +5,7 @@
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
 ![Build](https://img.shields.io/badge/build-CMake-064F8C)
-![Tests](https://img.shields.io/badge/tests-261%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-320%20passed-brightgreen)
 
 ## 项目简介
 
@@ -66,14 +66,14 @@ flowchart LR
 | M0 基础层 | 01 事件分发核心 | [doc/modules/01-dispatcher.md](doc/modules/01-dispatcher.md) | ✅ 已落地 |
 | M0 基础层 | 02 进程间通信（IPC） | [doc/modules/02-ipc.md](doc/modules/02-ipc.md) | ✅ 已落地 |
 | M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
-| M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 设计完成，待落地 |
+| M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 HTTP 客户端 + 终端线格式/分帧已落地；hub 终端事件接线待接 |
 | M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | 🚧 流式侧已落地，事务侧待落地 |
 | M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选） |
 | M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
 | M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
 | M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
 
-> 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS/LLM 通过注入缝接入。ASR/TTS 已内置 sherpa-onnx 真机适配层（可选依赖，见下），无动态库时自动回退到桩工厂。
+> 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS 通过引擎注入缝接入，LLM 经 03 客户端桩走 HTTP/SSE。ASR/TTS 已内置 sherpa-onnx 真机适配层（可选依赖，见下），无动态库时自动回退到桩工厂。
 
 ## 目录结构
 
@@ -100,7 +100,7 @@ flowchart LR
 │   └── common/              # 夹具与假 PCM 设备
 ├── doc/                     # 架构、选型、策略、测试规范与模块设计
 ├── data/                    # 测试/冒烟 WAV 夹具（hello.wav）
-├── tools/                   # WAV 壳、四进程入口与依赖拉取脚本
+├── tools/                   # WAV 壳、多进程入口、LLM 本地反代与依赖拉取脚本
 ├── vendor/                  # 无外网环境的底座依赖落点
 └── CMakeLists.txt
 ```
@@ -133,9 +133,9 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-当前共 **261 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、四进程 mock/real e2e、并发与超时收尾，全部通过。
+当前共 **320 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾，全部通过。
 
-### 四进程对话链路（T3）
+### 多进程对话链路（T3）
 
 ```bash
 # mock：不依赖模型，CI 常绿
@@ -148,15 +148,50 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
 ctest --test-dir build -R e2e_dialog_real --output-on-failure
 ```
 
-`doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-ai`（06 ASR/TTS/LLM）、
-`doll-dialog`（biz-dialog）三个子进程；控制面走 UDS，音频走 fork 继承的共享内存环。
-`--engine mock` 时 ASR/TTS/LLM 全部进程内 mock，`--engine real` 走 sherpa-onnx。
+`doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-net`（03 HTTP 客户端）、
+`doll-ai`（06 ASR/TTS/LLM 报文语义）、`doll-dialog`（biz-dialog）四个子进程；
+控制面走 UDS，音频走 fork 继承的共享内存环。`--engine mock` 时 ASR/TTS 进程内 mock，
+LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 在给定
+`--llm-url` 时经 03 真连本地反代，否则仍走 03 mock。
 对话侧为异步 RPC 桩（客户端发任务号，asr_open 以 502 回执建流），支持多会话与
 `--capture-gap-ms`（采集回卷前静音，默认 5000 ms）驱动的多轮 demo。
+
+终端接入：`doll-net --listen <port>`（hub 参数 `--terminal-port <port>`）监听终端 TCP；
+201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面。M2 侧的终端业务
+消费（语音并入 ASR、消息路由）仍待接线。
 
 加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
 句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下两个脚本
 默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
+
+### 真 LLM（本地反代 + 03 HTTP 客户端）
+
+TLS 由本地反代终结，03/06 只对 `http://127.0.0.1:8080` 说明文 HTTP。DeepSeek 示例：
+
+```bash
+# 方式 A：Caddy
+DOLL_LLM_API_KEY=sk-... caddy run --adapter caddyfile --config doc/llm-proxy-deepseek.caddy
+
+# 方式 B：没有 Caddy 时，用仓库自带的最小反代（Python 标准库，无第三方依赖）
+python3 tools/llm_proxy.py            # 127.0.0.1:8080 -> https://api.deepseek.com
+
+# 跑一轮真 LLM（真回复通常较长，采集回卷间隔调到 30s，避免 WAV 壳回卷触发 barge-in）
+DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
+    --in data/hello.wav --out out/reply.wav --engine real --turns 1 --once \
+    --capture-gap-ms 30000 \
+    --llm-url http://127.0.0.1:8080/v1/chat/completions \
+    --llm-model deepseek-chat
+```
+
+`DOLL_LLM_API_KEY` 由 06 填入 `Authorization`，经 03 发给本地反代；反代只终结 TLS 并
+转发，不保存 key。DeepSeek 兼容 OpenAI 的 `/v1/chat/completions` 与 SSE；服务端实际
+模型名以其响应中的 `model` 为准。已有 OpenAI 反代配置见 `doc/llm-proxy.caddy`，只需换
+`reverse_proxy` 上游与 `--llm-model`。
+
+`doll-hub` 拉起 `doll-net`（03 HTTP 客户端）；06 只组请求体 JSON / 解析 SSE，
+`connect`/`send_http` 经 02 到 03，03 负责 DNS/TCP/状态行/头/chunked/keep-alive/
+读空闲超时与断连重连。e2e 脚本可用 `DOLL_LLM_URL` / `DOLL_LLM_MODEL` 打开真 LLM；
+未设置时 LLM 仍走 03 mock，ASR/TTS 走 sherpa-onnx。
 
 ### 真机 ASR / TTS（可选）
 
@@ -230,10 +265,12 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 - [x] 05 流式设备 IO（采集 / 播放 / 共享内存环）
 - [x] 06 AI 域契约、任务编排、mock 引擎与 02 RPC 服务端
 - [ ] 05 事务 IO（libperiphery、看门狗、事件型设备）
-- [ ] 03 网络（终端连接、LLM 文本流、重连退避）
+- [x] 03 网络 HTTP 客户端（LLM 文本流、重连退避、02 RPC/客户端桩）
+- [x] 03 终端线格式/accept/消息/语音帧（12B 头 + JSON + PCM）
+- [ ] 03 hub 终端事件接线（201/语音块到 M2）
 - [ ] 07 仿生设备服务 + biz-bionic 行为调度
 - [x] 对话分支 biz-dialog 四步流水线（WAV 本地路 + 多轮 + barge-in）
-- [x] 主进程拉起与等待（hub 星型转发 + 四进程 mock/real e2e）
+- [x] 主进程拉起与等待（hub 星型转发 + 多进程 mock/real e2e）
 - [ ] 主进程崩溃重启 / SCM_RIGHTS 重连
 - [ ] 真机接入：ALSA 声卡、硬件 BOM（sherpa-onnx 已可选接入）
 

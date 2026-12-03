@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "ipc_internal.h"
+#include "pollany.h"
 
 namespace {
 
@@ -772,9 +773,7 @@ void acceptor_loop(Ipc& ip) {                            // 专用线程：poll 
         const int stop_wake_fd = ip.stop_fd.load();
         if (lfd < 0 || stop_wake_fd < 0) break;
         pollfd fds[2] = {{lfd, POLLIN, 0}, {stop_wake_fd, POLLIN, 0}};
-        const int poll_ready = ::poll(fds, 2, -1);
-        if (poll_ready < 0) { if (errno == EINTR) continue; break; }
-        if (fds[1].revents) break;                       // 停机唤醒
+        if (pollany::any(fds, stop_wake_fd, -1) != pollany::Result::kReady) break;
         if (fds[0].revents & POLLIN) {
             const int client_fd = ::accept(lfd, nullptr, nullptr);
             if (client_fd >= 0) {

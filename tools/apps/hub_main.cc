@@ -40,8 +40,11 @@ struct Options {
     std::string reply = "你好，我是小希。";
     std::string asr_dir;
     std::string tts_dir;
+    std::string llm_url;
+    std::string llm_model;
     uint32_t turns = 2;
     uint32_t timeout_s = 120;
+    uint16_t terminal_port = 0;
     uint32_t period_ms = 20;
     uint32_t capture_gap_ms = 5000;
 };
@@ -58,7 +61,9 @@ void print_usage() {
     std::fprintf(stderr,
                  "usage: doll-hub --in <wav> --out <wav> [--engine mock|real] "
                  "[--reply <text>] [--turns N] [--sock <uds>] [--timeout S]\n"
-                 "               [--asr-dir <dir>] [--tts-dir <dir>] [--period-ms N]\n");
+                 "               [--asr-dir <dir>] [--tts-dir <dir>] [--period-ms N]\n"
+                 "               [--llm-url <url>] [--llm-model <name>] [--terminal-port <port>]\n"
+                 "env:  DOLL_LLM_API_KEY（透传给 doll-ai；反代注入时可缺省）\n");
 }
 
 bool parse_u32(const char* text, uint32_t& out) {
@@ -104,6 +109,19 @@ bool parse_args(int argc, char** argv, Options& opt) {
             const char* v = next(arg);
             if (!v) return false;
             opt.tts_dir = v;
+        } else if (std::strcmp(arg, "--llm-url") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.llm_url = v;
+        } else if (std::strcmp(arg, "--llm-model") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.llm_model = v;
+        } else if (std::strcmp(arg, "--terminal-port") == 0) {
+            uint32_t port = 0;
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, port) || port > 65535) return false;
+            opt.terminal_port = uint16_t(port);
         } else if (std::strcmp(arg, "--sock") == 0) {
             const char* v = next(arg);
             if (!v) return false;
@@ -274,8 +292,7 @@ int main(int argc, char** argv) {
         {"--sock", opt.sock, "--in", opt.in, "--out", opt.out, "--period-ms",
          std::to_string(opt.period_ms), "--gap-ms", std::to_string(opt.capture_gap_ms)},
         std::nullopt, std::nullopt, -1};
-    std::vector<std::string> ai_args{"--sock", opt.sock, "--engine", opt.engine,
-                                     "--reply", opt.reply};
+    std::vector<std::string> ai_args{"--sock", opt.sock, "--engine", opt.engine};
     if (!opt.asr_dir.empty()) {
         ai_args.push_back("--asr-dir");
         ai_args.push_back(opt.asr_dir);
@@ -284,8 +301,30 @@ int main(int argc, char** argv) {
         ai_args.push_back("--tts-dir");
         ai_args.push_back(opt.tts_dir);
     }
+    if (!opt.llm_url.empty()) {
+        ai_args.push_back("--llm-url");
+        ai_args.push_back(opt.llm_url);
+    }
+    if (!opt.llm_model.empty()) {
+        ai_args.push_back("--llm-model");
+        ai_args.push_back(opt.llm_model);
+    }
+    if (opt.llm_url.empty()) ai_args.push_back("--llm-mock");
     children[relay::kRoleAi] =
         ChildSlot{bin("DOLL_AI_BIN", "doll-ai"), ai_args, std::nullopt, std::nullopt, -1};
+
+    std::vector<std::string> net_args{"--sock", opt.sock};
+    if (opt.terminal_port != 0) {
+        net_args.push_back("--listen");
+        net_args.push_back(std::to_string(opt.terminal_port));
+    }
+    if (opt.llm_url.empty()) {   // 无 LLM URL：03 走 mock，06 仍经真实 net 门面
+        net_args.push_back("--mock");
+        net_args.push_back("--reply");
+        net_args.push_back(opt.reply);
+    }
+    children[relay::kRoleNet] =
+        ChildSlot{bin("DOLL_NET_BIN", "doll-net"), net_args, std::nullopt, std::nullopt, -1};
     children[relay::kRoleDlg] = ChildSlot{
         bin("DOLL_DLG_BIN", "doll-dialog"),
         {"--sock", opt.sock, "--turns", std::to_string(opt.turns), "--timeout-ms",

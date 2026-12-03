@@ -1,5 +1,5 @@
 // hub 星型转发机制测：hello 角色绑定、请求代理（含 ai 未到时的缓冲）、响应回 origin、
-// notify 转发、非 dialog 请求拒绝。数据面路由由四进程 e2e 覆盖。
+// notify 转发、非 dialog/ai 请求拒绝。数据面路由由四进程 e2e 覆盖。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -33,13 +33,17 @@ struct HubHarness {
     IpcPtr      ip;
     EventBox    dlg_box;
     EventBox    ai_box;
+    EventBox    stio_box;
+    EventBox    net_box;
     std::unique_ptr<doll::hub::Relay> relay;
     std::string path;
     PeerId      dlg_id = 0;
     PeerId      ai_id = 0;
+    PeerId      stio_id = 0;
+    PeerId      net_id = 0;
     bool        up = false;
 
-    HubHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), dlg_box(*f.d), ai_box(*f.d) {
+    HubHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), dlg_box(*f.d), ai_box(*f.d), stio_box(*f.d), net_box(*f.d) {
         path = "/tmp/doll-hub-test-" + std::to_string(::getpid()) + "-" +
                std::to_string(g_hub_sock.fetch_add(1)) + ".sock";
         relay = std::make_unique<doll::hub::Relay>(*f.d, *t, *ip);
@@ -179,7 +183,7 @@ TEST_CASE("hub：ai 未到时 dialog 请求缓冲，绑定后补发", "[hub][mec
     expect_flush(*fx);
 }
 
-TEST_CASE("hub：非 dialog 来源的请求回 kRejected", "[hub][mech]") {
+TEST_CASE("hub：非 dialog/ai 来源的请求回 kRejected", "[hub][mech]") {
     struct Fx {
         std::unique_ptr<HubHarness> h;
         std::optional<IpcMessageView> rejected;
@@ -190,17 +194,19 @@ TEST_CASE("hub：非 dialog 来源的请求回 kRejected", "[hub][mech]") {
         fx->h = std::make_unique<HubHarness>();
         fx->h->dlg_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->dlg_box.pipe());
         fx->h->ai_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->ai_box.pipe());
+        fx->h->stio_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->stio_box.pipe());
         fx->h->say_hello(fx->h->dlg_id, "dialog");
         fx->h->say_hello(fx->h->ai_id, "ai");
-        wait_until([&] { return fx->h->relay->bound_roles() == 2; }, kWait);
+        fx->h->say_hello(fx->h->stio_id, "stio");
+        wait_until([&] { return fx->h->relay->bound_roles() == 3; }, kWait);
         return fx;
     };
-    auto run_ai_request = [](Fx& fx) {
+    auto run_stio_request = [](Fx& fx) {
         IpcMessage message{};
         message.body = R"({"op":"asr_open"})";
-        ipc::request(*fx.h->ip, fx.h->ai_id, std::move(message), fx.h->ai_box.pipe(),
+        ipc::request(*fx.h->ip, fx.h->stio_id, std::move(message), fx.h->stio_box.pipe(),
                      2'000'000'000ull);
-        fx.rejected = fx.h->wait_message(fx.h->ai_box, kTypeIpcResponse);
+        fx.rejected = fx.h->wait_message(fx.h->stio_box, kTypeIpcResponse);
     };
     auto expect_rejected = [](const Fx& fx) {
         REQUIRE(fx.rejected.has_value());
@@ -208,8 +214,39 @@ TEST_CASE("hub：非 dialog 来源的请求回 kRejected", "[hub][mech]") {
     };
 
     auto fx = build_all_bound();
-    run_ai_request(*fx);
+    run_stio_request(*fx);
     expect_rejected(*fx);
+}
+
+TEST_CASE("hub：net 断连向 ai 发 peer_down=net", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        std::optional<IpcMessageView> notice;
+    };
+
+    auto build_bound_net = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        fx->h->ai_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->ai_box.pipe());
+        fx->h->net_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->net_box.pipe());
+        fx->h->say_hello(fx->h->ai_id, "ai");
+        fx->h->say_hello(fx->h->net_id, "net");
+        wait_until([&] { return fx->h->relay->bound_roles() == 2; }, kWait);
+        return fx;
+    };
+    auto run_kill_net = [](Fx& fx) {
+        ipc::kill_peer(*fx.h->ip, fx.h->net_id);
+        fx.notice = fx.h->wait_message(fx.h->ai_box, kTypeIpcNotify, kWait);
+    };
+    auto expect_peer_down_notice = [](const Fx& fx) {
+        REQUIRE(fx.notice.has_value());
+        REQUIRE(fx.notice->body.find("peer_down") != std::string::npos);
+        REQUIRE(fx.notice->body.find("net") != std::string::npos);
+    };
+
+    auto fx = build_bound_net();
+    run_kill_net(*fx);
+    expect_peer_down_notice(*fx);
 }
 
 
@@ -268,4 +305,37 @@ TEST_CASE("hub：角色表读写并发不崩且绑定结果可见", "[hub][mech]
     auto fx = build_unbound_hub();
     run_bind_with_readers(*fx);
     expect_consistent(*fx);
+}
+
+TEST_CASE("hub：net 终端事件 notify 带 dst=dialog 转给对话进程", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        std::optional<IpcMessageView> delivered;
+    };
+
+    auto build_dialog_net = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        fx->h->dlg_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->dlg_box.pipe());
+        fx->h->net_id = ipc::connect(*fx->h->ip, fx->h->path, fx->h->net_box.pipe());
+        fx->h->say_hello(fx->h->dlg_id, "dialog");
+        fx->h->say_hello(fx->h->net_id, "net");
+        wait_until([&] { return fx->h->relay->bound_roles() == 2; }, kWait);
+        return fx;
+    };
+    auto run_net_notify = [](Fx& fx) {
+        IpcMessage message{};
+        message.body = R"({"dst":"dialog","ev":201,"from":7})";
+        ipc::notify(*fx.h->ip, fx.h->net_id, std::move(message));
+        fx.delivered = fx.h->wait_message(fx.h->dlg_box, kTypeIpcNotify, kWait);
+    };
+    auto expect_dialog_delivery = [](const Fx& fx) {
+        REQUIRE(fx.delivered.has_value());
+        REQUIRE(fx.delivered->body.find("\"ev\":201") != std::string::npos);
+        REQUIRE(fx.delivered->body.find("\"dst\":\"dialog\"") != std::string::npos);
+    };
+
+    auto fx = build_dialog_net();
+    run_net_notify(*fx);
+    expect_dialog_delivery(*fx);
 }

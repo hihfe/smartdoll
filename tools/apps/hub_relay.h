@@ -51,13 +51,15 @@ private:
     void flush_notifies(uint8_t role);
     void flush_requests();
     void send_notify(uint8_t role, const std::string& body);
-    void forward_request(PeerId origin, RequestId origin_req, const std::string& body);
+    void forward_request(uint8_t dst, PeerId origin, RequestId origin_req,
+                         const std::string& body);
     void fail_pending(PeerId target, int32_t err);
     void finish(int code);
 
     struct Pending {
         PeerId    origin = 0;
         RequestId origin_req = 0;
+        uint8_t   dst = 0;
     };
     struct QueuedNotify {
         uint8_t     dst = 0;
@@ -66,6 +68,7 @@ private:
     struct QueuedRequest {
         PeerId      origin = 0;
         RequestId   origin_req = 0;
+        uint8_t     dst = 0;
         std::string body;
     };
 

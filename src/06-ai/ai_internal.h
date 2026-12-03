@@ -6,8 +6,8 @@
 // 落地偏移（相对 doc/modules/06-ai.md）：
 //   · 任务账本用 take() 原子销账（一把锁内查 + 摘），不落 settle 切面——settle 协议的
 //     find() 返回裸指针跨线程会被 cancel/stop 摘掉；并发用例要求终态唯一化在锁内完成。
-//   · 03 文本流事件先用内部形 kTypeAiLlmText / kTypeAiLlmDown（506/507）承接，
-//     LlmTransport mock 与测试直接投递；03 落地后换 kTypeNetText / kTypeNetDown。
+//   · LLM 直连 03 事件 kTypeNetHttpHead/kTypeNetText/kTypeNetTextEnd/kTypeNetDown；
+//     kTypeAiLlmText/kTypeAiLlmDown（506/507）已随 LlmTransport 退役。
 //   · 509 = 进程内音频注入（feed_audio）：等价 02 数据面块，绕过环；仅测试/调试用。
 #include <atomic>
 #include <cstddef>
@@ -27,24 +27,12 @@
 namespace ai {
 
 // ===== 内部事件（只回 06 自己的 inbox） =====
-inline constexpr EventDef kTypeAiLlmText{506, kAi, Qos::kBlock};  // 03 文本流块（NetText 落位前的内部形）
-inline constexpr EventDef kTypeAiLlmDown{507, kAi, Qos::kBlock};  // 03 断连（NetDown 落位前的内部形）
 inline constexpr EventDef kTypeAiAudioFeed{509, kAi, Qos::kBlock}; // 进程内音频注入（测试/调试）
 
 struct AudioFeed {          // kTypeAiAudioFeed 负载
     uint32_t               src;
     VoiceMeta              meta;
     std::vector<std::byte> pcm;
-};
-
-struct LlmText {            // kTypeAiLlmText 负载（03 NetText 的落位形）
-    uint64_t    conn;
-    std::string text;
-};
-
-struct LlmDown {            // kTypeAiLlmDown 负载（03 NetDown 的落位形）
-    uint64_t conn;
-    int32_t  why;
 };
 
 struct AsrRunDone {         // kTypeAsrRunDone 负载
@@ -115,6 +103,7 @@ struct SpeechState {
 
 struct LlmParseState {              // 每 LLM 任务一份：流断句缓冲
     std::string acc;
+    std::string done_tail;          // [DONE] 跨段扫描的未换行尾
     std::string usage;
     bool        done = false;
     uint64_t    deltas = 0;
@@ -130,6 +119,7 @@ std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte
                                                       const VoiceMeta& meta,
                                                       const AudioFormat& target);
 std::vector<uint8_t> enhance(std::span<const uint8_t> pcm);   // AEC/AGC/降噪桩位：一期恒等透传
+std::string sanitize_tts_text(std::string_view text);        // 丢掉 TTS 模型不支持的符号（emoji 等）
 
 bool     seg_is_voiced(std::span<const uint8_t> pcm16);
 uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_final);
@@ -148,14 +138,19 @@ struct SpeechInfo {             // 白盒观测
 std::optional<SpeechInfo> speech_info(Ai&, uint32_t src);     // 未登记 = nullopt
 size_t   stream_count(Ai&);
 size_t   task_count(Ai&);                                     // 在飞任务数（白盒观测）
+bool     has_llm_task(Ai&);                                   // 在飞 LLM 任务（白盒观测/测试泵）
+std::string last_llm_body(Ai&);                               // 最近一次 LLM 请求体（白盒观测）
+bool     is_net_peer_down(std::string_view body);             // hub 控制消息：{"op":"peer_down","role":"net"}
 uint64_t late_drops(Ai&);                                     // 迟到/落空销账累计
 uint64_t tts_write_drops(Ai&);                                // TTS 数据面写失败/无对端丢弃累计
 uint64_t notify_drops(Ai&);                                   // 远程事件信封编码失败丢弃累计
 uint64_t data_drops(Ai&);                                     // 入站块无流/头非法丢弃累计
 
-std::expected<std::string, int32_t> encode_llm_request(const LlmRequest&, uint8_t dialect);
+std::expected<std::string, int32_t> encode_llm_request(const LlmRequest&, uint8_t dialect,
+                                                       std::string_view model);
 std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState&, std::string_view);
 std::string decode_llm_usage(std::string_view payload);       // 从一条 SSE JSON 里摘 usage 对象
+bool feed_done_scan(std::string& tail, std::string_view text); // SSE [DONE] 跨段扫描
 
 std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta, std::span<const std::byte> pcm);
 

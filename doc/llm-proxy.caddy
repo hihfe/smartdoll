@@ -1,0 +1,16 @@
+# LLM 本地反代样例（计划 doc/plan-llm-interface.md 附录 A；修正一处：flush_interval 移入 reverse_proxy 块内）：
+# TLS 终结在反代，玩偶侧只对 http://127.0.0.1:PORT 说明文 HTTP（D2）。
+# 启动：DOLL_LLM_API_KEY=sk-... caddy run --adapter caddyfile --config doc/llm-proxy.caddy
+# 兼容端点（DeepSeek/通义/本地 vLLM）只改 reverse_proxy 目标与 header_up，代码零改动。
+:8080 {
+    reverse_proxy https://api.openai.com {
+        header_up Host api.openai.com
+        header_up Authorization "Bearer {env.DOLL_LLM_API_KEY}"
+        # SSE：禁响应缓冲，增量才能流到玩偶（flush_interval 是 reverse_proxy 子指令，
+        # 计划附录 A 原文置于站点层，caddy 2.6 validate 不通过，已移入块内）
+        flush_interval -1
+        transport http {
+            tls_server_name api.openai.com
+        }
+    }
+}

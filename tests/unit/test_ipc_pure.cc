@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ipc_internal.h"
+#include "pollany.h"
 
 namespace {
 
@@ -31,7 +32,8 @@ IpcHeader good_header() {
 // eventfd 探测：poll 不破坏计数（efd 阻塞形——01 读单在内核睡等，测试不能 read 干等）
 bool wake_pending(int fd) {
     pollfd p{fd, POLLIN, 0};
-    return ::poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+    return pollany::any(std::span{&p, 1}, -1, 0) == pollany::Result::kReady &&
+           (p.revents & POLLIN);
 }
 
 uint64_t drain_wake(int fd) {

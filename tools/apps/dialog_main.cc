@@ -168,7 +168,8 @@ int main(int argc, char** argv) {
     }
 
     if (completed) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        // 真 LLM 回复会被切成多句串行合成；等 TTS 队列排空再收尾，不能只等 10s。
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (std::chrono::steady_clock::now() < deadline) {
             const auto info = dlg::info(*dialog, session);
             if (!info || info->state == kDlgListening || info->state == kDlgIdle) break;

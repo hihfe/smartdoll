@@ -12,6 +12,8 @@
 #include <random>
 #include <utility>
 
+#include <nlohmann/json.hpp>
+
 #include "with.h"
 
 namespace ai {
@@ -52,6 +54,72 @@ bool is_json_envelope(std::string_view text) {
     const char last = text.back();
     if (!((first == '{' && last == '}') || (first == '[' && last == ']'))) return false;
     return text.find('"') != std::string_view::npos;
+}
+
+// UTF-8 解码：成功时 i 指向下一码点；非法序列返回 false 并至少前进 1 字节。
+bool decode_utf8(std::string_view text, size_t& i, uint32_t& cp) {
+    const size_t start = i;
+    const auto byte = [&](size_t at) { return static_cast<unsigned char>(text[at]); };
+    const unsigned char lead = byte(i);
+    if (lead < 0x80) {
+        cp = lead;
+        ++i;
+        return true;
+    }
+    int extra = 0;
+    uint32_t min = 0;
+    if ((lead & 0xE0) == 0xC0) {
+        cp = lead & 0x1F;
+        extra = 1;
+        min = 0x80;
+    } else if ((lead & 0xF0) == 0xE0) {
+        cp = lead & 0x0F;
+        extra = 2;
+        min = 0x800;
+    } else if ((lead & 0xF8) == 0xF0) {
+        cp = lead & 0x07;
+        extra = 3;
+        min = 0x10000;
+    } else {
+        i = start + 1;
+        return false;
+    }
+    if (i + size_t(extra) >= text.size()) {
+        i = text.size();
+        return false;
+    }
+    for (int k = 1; k <= extra; ++k) {
+        const unsigned char next = byte(i + size_t(k));
+        if ((next & 0xC0) != 0x80) {
+            i = start + size_t(k);
+            return false;
+        }
+        cp = (cp << 6) | (next & 0x3F);
+    }
+    i = start + size_t(extra) + 1;
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        i = start + 1;
+        return false;
+    }
+    return true;
+}
+
+bool is_tts_space(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0xA0 || cp == 0x3000;
+}
+
+// 只保留中文 TTS（VITS）能稳定处理的字符；emoji/符号会让 sherpa 直接合成失败。
+bool is_tts_speakable(uint32_t cp) {
+    if (cp >= 0x20 && cp <= 0x7E) return true;                     // ASCII 可打印
+    if (cp >= 0x00C0 && cp <= 0x024F) return true;                  // 拉丁扩展
+    if (cp >= 0x2000 && cp <= 0x206F) return true;                  // 通用标点
+    if (cp >= 0x3000 && cp <= 0x303F) return true;                  // 中日韩标点
+    if (cp >= 0x3040 && cp <= 0x30FF) return true;                  // 假名
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;                  // CJK 扩展 A
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;                  // CJK 基本区
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;                  // CJK 兼容
+    if (cp >= 0xFF00 && cp <= 0xFFEF) return true;                  // 全角字符
+    return false;
 }
 
 std::expected<std::string, int32_t> extract_json_string(std::string_view obj, std::string_view key) {
@@ -267,6 +335,29 @@ std::vector<uint8_t> enhance(std::span<const uint8_t> pcm) {
     return std::vector<uint8_t>(pcm.begin(), pcm.end());   // AEC/AGC/降噪桩位：一期恒等
 }
 
+std::string sanitize_tts_text(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    bool pending_space = false;
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t start = i;
+        uint32_t cp = 0;
+        if (!decode_utf8(text, i, cp)) continue;   // 非法字节：跳过
+        if (is_tts_space(cp)) {
+            if (!out.empty()) pending_space = true;
+            continue;
+        }
+        if (!is_tts_speakable(cp)) continue;
+        if (pending_space) {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.append(text.substr(start, i - start));
+    }
+    return out;
+}
+
 bool seg_is_voiced(std::span<const uint8_t> pcm16) {
     if (pcm16.size() < 2) return false;
     const size_t samples = pcm16.size() / 2;
@@ -348,21 +439,24 @@ bool accept_sequence(SpeechState& state, uint64_t sequence) {
 
 // ===== 纯函数：LLM 适配 =====
 
-std::expected<std::string, int32_t> encode_llm_request(const LlmRequest& request, uint8_t dialect) {
+std::expected<std::string, int32_t> encode_llm_request(const LlmRequest& request, uint8_t dialect,
+                                                       std::string_view model) {
     const std::string_view messages = trim_view(request.messages);
     const std::string_view options =
         request.options.empty() ? std::string_view("{}") : trim_view(request.options);
     if (!is_json_envelope(messages) || !is_json_envelope(options))
         return std::unexpected(error_code(int32_t(AiErr::kBadStream)));
     (void)dialect;   // 一期只有 OpenAI 形；多方言 = 新增一个纯函数分支（契约不变）
-    std::string body;
-    body.reserve(messages.size() + options.size() + 64);
-    body += "{\"messages\":";
-    body += messages;
-    body += ",\"stream\":true,\"options\":";
-    body += options;
-    body += "}";
-    return body;
+    const auto parsed_messages = nlohmann::json::parse(messages, nullptr, false);
+    const auto parsed_options = nlohmann::json::parse(options, nullptr, false);
+    if (parsed_messages.is_discarded() || parsed_options.is_discarded())
+        return std::unexpected(error_code(int32_t(AiErr::kBadStream)));
+    nlohmann::json body;
+    if (!model.empty()) body["model"] = model;
+    body["messages"] = parsed_messages;
+    body["stream"] = true;
+    body["options"] = parsed_options;
+    return body.dump();
 }
 
 std::string decode_llm_usage(std::string_view payload) {
@@ -428,6 +522,32 @@ std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState& st
         ++state.deltas;
     }
     return deltas;
+}
+
+bool feed_done_scan(std::string& tail, std::string_view text) {
+    tail.append(text);
+    size_t pos = 0;
+    for (;;) {
+        const size_t nl = tail.find('\n', pos);
+        if (nl == std::string::npos) break;
+        std::string_view line = trim_view(std::string_view(tail).substr(pos, nl - pos));
+        if (line.starts_with("data:")) {
+            line.remove_prefix(5);
+            if (trim_view(line) == "[DONE]") {
+                tail.clear();
+                return true;
+            }
+        }
+        pos = nl + 1;
+    }
+    tail.erase(0, pos);   // 只留未换行的半行
+    return false;
+}
+
+bool is_net_peer_down(std::string_view body) {
+    const auto parsed = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
+    return parsed.is_object() && parsed.value("op", "") == "peer_down" &&
+           parsed.value("role", "") == "net";
 }
 
 // ===== 纯函数：TTS 出块 / 事件构造 =====
@@ -597,7 +717,7 @@ public:
     Ai(Dispatcher& dispatcher, Timer& timer_, Ipc& ipc_, AiDeps deps_)
         : inbox(disp::open_pipe(dispatcher, [this](const Event& ev) { on_ai_event(*this, ev); })),
           d(dispatcher), timer(timer_), ipc(ipc_), deps(std::move(deps_)) {
-        if (deps.llm) llm_conn = deps.llm->open(inbox);
+        if (deps.net && net::is_client(*deps.net)) net::set_client_events(*deps.net, inbox);
     }
 
     Ai(Dispatcher& dispatcher, Timer& timer_, Ipc& ipc_, std::unique_ptr<ClientState> state)
@@ -637,7 +757,7 @@ public:
                         make_ai_error_event(entry.id, int32_t(AiErr::kBroken), "stopped",
                                             entry.events, now));
         }
-        if (deps.llm && llm_conn) deps.llm->close(llm_conn);
+        if (deps.net && llm_conn) net::close_conn(*deps.net, llm_conn);
         llm_conn = 0;
         {
             std::lock_guard lk(streams_mu);
@@ -697,7 +817,8 @@ public:
     std::mutex tts_mu;
     EngineGate asr_gate;
     EngineGate tts_gate;
-    uint64_t   llm_conn = 0;
+    ConnId     llm_conn = 0;
+    std::string llm_last_body;   // 白盒观测：最近一次组装出的请求体
     std::atomic<uint64_t> write_drops{0};
     std::atomic<uint64_t> notify_encode_drops{0};
     std::atomic<uint64_t> data_drops{0};
@@ -803,7 +924,7 @@ void run_tts(Ai& ai, TaskId task, uint64_t ticket, std::string text, TtsSpec spe
             write_tts_chunks(ai, spec, native_format, block, next_sequence, error);
             return error == 0 && ai.tasks.has(task);
         };
-        auto result = ai.deps.tts->synthesize(text, spec, emit);
+        auto result = ai.deps.tts->synthesize(sanitize_tts_text(text), spec, emit);
         if (error == 0 && !result) error = result.error();
     }
     disp::post(ai.d, make_internal(kTypeTtsRunDone, kTypeTtsRunDone, ai.inbox,
@@ -986,13 +1107,14 @@ LlmChunk parse_llm_chunk(Ai& ai, TaskId task, std::string_view text) {
     LlmChunk chunk;
     std::lock_guard lk(ai.llm_mu);
     LlmParseState& state = ai.llm_parses[task];
+    const bool scanned_done = feed_done_scan(state.done_tail, text);
     auto parsed = decode_llm_chunk(state, text);
     if (!parsed) {
         chunk.err = parsed.error();
         return chunk;
     }
     chunk.deltas = std::move(*parsed);
-    chunk.done = state.done;
+    chunk.done = state.done || scanned_done;
     chunk.usage = state.usage;
     return chunk;
 }
@@ -1008,6 +1130,23 @@ void emit_llm_deltas(Ai& ai, const TaskEntry& entry, const std::vector<LlmDelta>
     }
 }
 
+void close_llm_conn(Ai& ai) {
+    if (ai.deps.net && ai.llm_conn) (void)net::close_conn(*ai.deps.net, ai.llm_conn);
+    ai.llm_conn = 0;
+}
+
+int32_t ai_err_of_net(int32_t why) {
+    switch (static_cast<NetErr>(why)) {
+    case NetErr::kOk:        return int32_t(AiErr::kOk);
+    case NetErr::kTimeout:   return int32_t(AiErr::kTimeout);
+    case NetErr::kBadStream: return int32_t(AiErr::kBadStream);
+    case NetErr::kTooLarge:  return int32_t(AiErr::kBadStream);
+    case NetErr::kBroken:
+    case NetErr::kClosed:
+    default:                 return int32_t(AiErr::kBroken);
+    }
+}
+
 void finish_llm_task(Ai& ai, TaskId task, int32_t status, std::string usage) {
     const auto taken = ai.tasks.take(task);
     ai.erase_parse(task);
@@ -1018,17 +1157,34 @@ void finish_llm_task(Ai& ai, TaskId task, int32_t status, std::string usage) {
     if (taken->th) tmr::cancel(ai.timer, taken->th);
     deliver(ai, taken->peer, taken->events,
             make_llm_done_event(task, status, std::move(usage), taken->events, clock_ns()));
+    close_llm_conn(ai);
 }
 
-void on_llm_text(Ai& ai, const Event& ev) {
-    const auto& text = std::any_cast<const LlmText&>(ev.payload);
+void on_net_http_head(Ai& ai, const Event& ev) {
+    const auto& head = std::any_cast<const HttpHead&>(ev.payload);
+    if (head.conn != ai.llm_conn) return;
+    if (head.status >= 200 && head.status < 300) return;   // 2xx：等正文/收尾
+    const auto entry = find_active_llm_task(ai);
+    if (!entry) {
+        ai.tasks.note_late();
+        return;
+    }
+    finish_llm_task(ai, entry->id, int32_t(AiErr::kRejected), "");
+}
+
+void on_net_text(Ai& ai, const Event& ev) {
+    const auto& text = std::any_cast<const NetText&>(ev.payload);
+    if (text.conn != ai.llm_conn) {
+        ai.tasks.note_late();
+        return;
+    }
     const auto entry = find_active_llm_task(ai);
     if (!entry) {
         ai.tasks.note_late();
         return;
     }
 
-    const LlmChunk chunk = parse_llm_chunk(ai, entry->id, text.text);
+    const LlmChunk chunk = parse_llm_chunk(ai, entry->id, text.chunk);
     if (chunk.err != 0) {
         finish_llm_task(ai, entry->id, chunk.err, "");
         return;
@@ -1043,14 +1199,25 @@ void on_llm_text(Ai& ai, const Event& ev) {
         finish_llm_task(ai, entry->id, int32_t(AiErr::kOk), chunk.usage);
 }
 
-void on_llm_down(Ai& ai) {
-    for (TaskEntry& entry : ai.tasks.take_kind(kTaskLlm)) {
-        if (entry.th) tmr::cancel(ai.timer, entry.th);
-        ai.erase_parse(entry.id);
-        deliver(ai, entry.peer, entry.events,
-                make_llm_done_event(entry.id, int32_t(AiErr::kBroken), "", entry.events,
-                                    clock_ns()));
+void on_net_text_end(Ai& ai, const Event& ev) {
+    const auto& end = std::any_cast<const NetTextEnd&>(ev.payload);
+    if (end.conn != ai.llm_conn) return;
+    const auto entry = find_active_llm_task(ai);
+    if (!entry) {
+        ai.tasks.note_late();
+        return;
     }
+    const int32_t status =
+        end.why == 0 ? int32_t(AiErr::kBadStream) : ai_err_of_net(end.why);
+    finish_llm_task(ai, entry->id, status, "");
+}
+
+void on_net_down(Ai& ai, const Event& ev) {
+    const auto& info = std::any_cast<const NetConnInfo&>(ev.payload);
+    if (info.conn != ai.llm_conn) return;
+    const auto entry = find_active_llm_task(ai);
+    if (!entry) return;   // 空闲断连：忽略
+    finish_llm_task(ai, entry->id, ai_err_of_net(info.why), "");
 }
 
 void on_llm_fst_timer(Ai& ai, TaskId task) {
@@ -1062,6 +1229,7 @@ void on_llm_fst_timer(Ai& ai, TaskId task) {
     ai.erase_parse(task);
     deliver(ai, entry->peer, entry->events,
             make_llm_done_event(task, int32_t(AiErr::kTimeout), "", entry->events, clock_ns()));
+    close_llm_conn(ai);
 }
 
 void start_failure(Ai& ai, PeerId peer, PipeId pipe, TaskId task, int32_t err,
@@ -1107,10 +1275,51 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
     });
 }
 
+HttpRequestSpec make_llm_spec(const Ai& ai, std::string body) {
+    HttpRequestSpec spec;
+    spec.method = "POST";
+    spec.path = ai.deps.llm_endpoint.path.empty() ? "/v1/chat/completions"
+                                                  : ai.deps.llm_endpoint.path;
+    spec.headers = {HttpHeader{"Content-Type", "application/json"},
+                    HttpHeader{"Accept", "text/event-stream"}};
+    if (!ai.deps.llm_endpoint.api_key.empty())
+        spec.headers.push_back(HttpHeader{"Authorization",
+                                          "Bearer " + ai.deps.llm_endpoint.api_key});
+    spec.body = std::move(body);
+    return spec;
+}
+
+void rollback_llm_task(Ai& ai, TaskId task) {
+    if (const auto entry = ai.tasks.take(task); entry && entry->th)
+        tmr::cancel(ai.timer, entry->th);
+    ai.erase_parse(task);
+}
+
+bool begin_llm_send(Ai& ai, TaskId task, std::string body, PeerId remote_peer,
+                    PipeId event_pipe) {
+    if (!ai.deps.net) {          // 测试事件注入模式
+        ai.llm_conn = 1;
+        return true;
+    }
+    const uint64_t idle_ns = uint64_t(ai.deps.llm_endpoint.timeout_ms) * 1'000'000ull;
+    ai.llm_conn = net::connect(*ai.deps.net, ai.deps.llm_endpoint.addr, kHttpStream,
+                               ai.inbox, idle_ns);
+    if (ai.llm_conn == 0 ||
+        !net::send_http(*ai.deps.net, ai.llm_conn, make_llm_spec(ai, std::move(body)))) {
+        if (ai.llm_conn) (void)net::close_conn(*ai.deps.net, ai.llm_conn);
+        ai.llm_conn = 0;
+        rollback_llm_task(ai, task);
+        start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kBroken),
+                      "send failed");
+        return false;
+    }
+    return true;
+}
+
 TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId remote_peer,
                  uint64_t timeout_ns, TaskId hint = 0) {
     return with(live(ai), [&]() -> TaskId {
-        if (!ai.deps.llm || ai.llm_conn == 0) {
+        if (ai.deps.llm_endpoint.addr.empty()) {
             start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kEngine),
                           "llm unavailable");
             return 0;
@@ -1121,7 +1330,7 @@ TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId re
                           "llm busy");
             return 0;
         }
-        auto encoded = encode_llm_request(request, ai.deps.dialect);
+        auto encoded = encode_llm_request(request, ai.deps.dialect, ai.deps.llm_endpoint.model);
         if (!encoded) {
             start_failure(ai, remote_peer, event_pipe, hint, encoded.error(), "encode failed");
             return 0;
@@ -1132,25 +1341,20 @@ TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId re
                           "task hint busy");
             return 0;
         }
+        ai.llm_last_body = *encoded;
         {
             std::lock_guard lk(ai.llm_mu);
             ai.llm_parses[task] = LlmParseState{};
         }
-        // 先挂超时再发：mock/快速对端可能在 send_text 内就回流首增量。
+        // 先挂超时再发：测试注入/快速对端可能在 send 内就回流首增量。
         if (timeout_ns != 0) {
             const TimerHandle handle = tmr::after(
                 ai.timer, timeout_ns,
                 Event{kTypeLlmFstTimer, 0, ai.inbox, clock_ns(), task, &kTypeLlmFstTimer});
             ai.tasks.set_timer(task, handle);
         }
-        if (!ai.deps.llm->send_text(ai.llm_conn, *encoded)) {
-            if (const auto entry = ai.tasks.take(task); entry && entry->th)
-                tmr::cancel(ai.timer, entry->th);
-            ai.erase_parse(task);
-            start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kBroken),
-                          "send failed");
+        if (!begin_llm_send(ai, task, std::move(*encoded), remote_peer, event_pipe))
             return 0;
-        }
         return task;
     });
 }
@@ -1242,8 +1446,22 @@ void on_ai_event(Ai& ai, const Event& ev) {
         {kTypeAiAudioFeed,  [&](const Event& e) { on_audio_feed(ai, e); }},
         {kTypeAsrRunDone,   [&](const Event& e) { on_asr_run_done(ai, e); }},
         {kTypeTtsRunDone,   [&](const Event& e) { on_tts_run_done(ai, e); }},
-        {kTypeAiLlmText,    [&](const Event& e) { on_llm_text(ai, e); }},
-        {kTypeAiLlmDown,    [&](const Event&) { on_llm_down(ai); }},
+        {kTypeNetHttpHead,  [&](const Event& e) { on_net_http_head(ai, e); }},
+        {kTypeNetText,      [&](const Event& e) { on_net_text(ai, e); }},
+        {kTypeNetTextEnd,   [&](const Event& e) { on_net_text_end(ai, e); }},
+        {kTypeNetDown,      [&](const Event& e) { on_net_down(ai, e); }},
+        {kTypeIpcNotify,    [&](const Event& e) {
+             if (!ai.deps.net || !net::is_client(*ai.deps.net)) return;
+             const auto view = std::any_cast<IpcMessageView>(e.payload);
+             if (is_net_peer_down(view.body))
+                 net::fail_all(*ai.deps.net, int32_t(NetErr::kBroken));
+             else
+                 net::on_client_event(*ai.deps.net, e);
+         }},
+        {kTypeIpcBroken,    [&](const Event& e) {
+             if (ai.deps.net && net::is_client(*ai.deps.net))
+                 net::on_client_event(*ai.deps.net, e);
+         }},
         {kTypeLlmFstTimer,  [&](const Event& e) {
              on_llm_fst_timer(ai, std::any_cast<TaskId>(e.payload));
          }},
@@ -1322,7 +1540,10 @@ bool cancel(Ai& ai, TaskId task) {
         if (!entry) return false;
         if (entry->th) tmr::cancel(ai.timer, entry->th);
         if (entry->kind == kTaskAsr) ai.erase_stream_by_task(task);
-        if (entry->kind == kTaskLlm) ai.erase_parse(task);
+        if (entry->kind == kTaskLlm) {
+            ai.erase_parse(task);
+            close_llm_conn(ai);
+        }
         deliver(ai, entry->peer, entry->events,
                 make_cancel_event(task, entry->events, clock_ns()));
         return true;
@@ -1346,6 +1567,10 @@ size_t stream_count(Ai& ai) {
 }
 
 size_t task_count(Ai& ai) { return ai.tasks.size(); }
+
+bool has_llm_task(Ai& ai) { return ai.tasks.has_kind(kTaskLlm); }
+
+std::string last_llm_body(Ai& ai) { return ai.llm_last_body; }
 
 uint64_t late_drops(Ai& ai) { return ai.tasks.late_drops(); }
 

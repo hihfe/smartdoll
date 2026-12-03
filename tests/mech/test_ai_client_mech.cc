@@ -20,6 +20,7 @@
 #include "ai_internal.h"
 #include "ai_mock.h"
 #include "common/fixture.h"
+#include "common/llm_injector.h"
 #include "ipc_internal.h"
 
 using namespace doll::test;
@@ -88,13 +89,15 @@ struct ClientHarness {
     EventBox    app;
     std::shared_ptr<AsrEngine>    asr;
     std::shared_ptr<TtsEngine>    tts;
-    std::shared_ptr<LlmTransport> llm;
+    LlmInjector llm;
     ai::AiPtr   server;
     ai::AiPtr   client;
     std::string path;
     PeerId      hub = 0;
     PeerId      server_peer = 0;
     bool        up = false;
+    std::atomic<bool> pump_stop{false};
+    std::thread       llm_pump;
 
     explicit ClientHarness(uint32_t llm_delay_ms = 0,
                            std::vector<std::string> chunks = {"你好，", "我是小希。"})
@@ -103,12 +106,13 @@ struct ClientHarness {
                std::to_string(g_client_sock.fetch_add(1)) + ".sock";
         asr = ai::mock::make_asr("你好，我是小希");
         tts = ai::mock::make_tts();
-        llm = ai::mock::make_scripted_llm(*f.d, std::move(chunks), llm_delay_ms);
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm = llm.get();
+        deps.llm_endpoint.addr = "test";   // 事件注入模式
         server = ai::create(*f.d, *t, *ip, deps);
+        llm.d = f.d.get();
+        llm.events = ai::inbox(*server);
         ipc::listen(*ip, path, ai::inbox(*server));
         client = ai::open_client(*f.d, *t, *ip, app.pipe());
         hub = ipc::connect(*ip, path, ai::inbox(*client));
@@ -117,9 +121,29 @@ struct ClientHarness {
         for (PeerId id : ipc::peer_ids(*ip))
             if (id != hub) server_peer = id;
         ai::serve(*server, hub);
+        llm_pump = std::thread([this, chunks = std::move(chunks), llm_delay_ms] {
+            while (!pump_stop.load(std::memory_order_acquire)) {
+                if (!ai::has_llm_task(*server)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                for (const std::string& chunk : chunks) {
+                    if (pump_stop.load() || !ai::has_llm_task(*server)) break;
+                    if (llm_delay_ms)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(llm_delay_ms));
+                    llm.push("data: {\"choices\":[{\"delta\":{\"content\":\"" + chunk +
+                             "\"}}]}\n\n");
+                }
+                if (ai::has_llm_task(*server)) llm.push("data: [DONE]\n\n");
+                while (!pump_stop.load() && ai::has_llm_task(*server))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
     }
 
     ~ClientHarness() {
+        pump_stop.store(true, std::memory_order_release);
+        if (llm_pump.joinable()) llm_pump.join();
         ai::stop(*server);
         ai::stop(*client);
         client.reset();

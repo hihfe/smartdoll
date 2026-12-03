@@ -116,6 +116,33 @@ TEST_CASE("06：AiErr 码值与文档一致且互不相同", "[06][contract]") {
     expect_documented_codes(*fx);
 }
 
+TEST_CASE("06：AiDeps net/llm_endpoint 字段默认值（03 切换后）", "[06][contract]") {
+    struct Fx {
+        Net*      net = reinterpret_cast<Net*>(1);   // 初值非空哨兵：Act 没采样就过不了断言
+        uint32_t  timeout_ms = 0;                    // 初值 0 与期望 20000 相反
+        size_t    model_size = 1;                    // 初值非 0 与期望 0 相反
+    };
+
+    auto build_aiddeps_default_case = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_read_new_field_defaults = [](Fx& fx) {
+        AiDeps deps{};
+        fx.net = deps.net;
+        fx.timeout_ms = deps.llm_endpoint.timeout_ms;
+        fx.model_size = deps.llm_endpoint.model.size();
+    };
+    auto expect_documented_defaults = [](const Fx& fx) {
+        REQUIRE(fx.net == nullptr);
+        REQUIRE(fx.timeout_ms == 20000);
+        REQUIRE(fx.model_size == 0u);
+    };
+
+    auto fx = build_aiddeps_default_case();
+    run_read_new_field_defaults(*fx);
+    expect_documented_defaults(*fx);
+}
+
 TEST_CASE("06：TaskId/任务类别/切句模式常量值固定", "[06][contract]") {
     struct Fx {
         uint8_t asr_kind = 0;
