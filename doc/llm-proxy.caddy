@@ -1,4 +1,4 @@
-# LLM 本地反代样例（计划 doc/plan-llm-interface.md 附录 A；修正一处：flush_interval 移入 reverse_proxy 块内）：
+# LLM 本地反代样例（计划 doc/plans/plan-llm-interface.md 附录 A；修正一处：flush_interval 移入 reverse_proxy 块内）：
 # TLS 终结在反代，玩偶侧只对 http://127.0.0.1:PORT 说明文 HTTP（D2）。
 # 启动：DOLL_LLM_API_KEY=sk-... caddy run --adapter caddyfile --config doc/llm-proxy.caddy
 # 兼容端点（DeepSeek/通义/本地 vLLM）只改 reverse_proxy 目标与 header_up，代码零改动。

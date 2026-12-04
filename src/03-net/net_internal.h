@@ -4,7 +4,7 @@
 // 纯函数 + 连接状态机 + 02 RPC 编排的声明；应用层只 include net.h。
 // 归属：连接与 HTTP 传输帧（DNS/socket/connect/读写/状态行/头/chunked/体边界/
 // keep-alive/读空闲超时）归 03；请求体 JSON、SSE、[DONE] 归 06。
-// 连接状态机与 02 RPC 的落地见 doc/plan-llm-http-boundary.md P2。
+// 连接状态机与 02 RPC 的落地见 doc/plans/plan-llm-http-boundary.md P2。
 
 #include <array>
 #include <atomic>

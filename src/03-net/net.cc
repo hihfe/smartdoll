@@ -2,7 +2,7 @@
 // 契约与白盒声明：include/net.h、src/03-net/net_internal.h。
 // 归属：连接与传输帧（DNS/socket/connect/读写/HTTP 状态行/头/chunked/体边界/
 // keep-alive/读空闲超时/退避重连）归本文件；报文语义（请求体 JSON、SSE、[DONE]）归 06。
-// 决策见 doc/plan-llm-http-boundary.md：不重放在飞请求；Up 前允许挂一个 pending；
+// 决策见 doc/plans/plan-llm-http-boundary.md：不重放在飞请求；Up 前允许挂一个 pending；
 // 401/4xx 只报事实不判错；203 所有断连照发。
 
 #include <fcntl.h>

@@ -3,7 +3,7 @@
 // ===== net.h：03 网络域契约类型 + 门面（应用层唯一可见面） =====
 // 落地偏移（相对 doc/modules/03-network.md，用法一致、形微调）：
 //   · HTTP/1.1 客户端半边随本头一并立约（kHttpStream + send_http + 206/207 + NetErr，
-//     见 doc/plan-llm-http-boundary.md）：连接与传输帧归 03，报文语义（SSE/JSON）归 06；
+//     见 doc/plans/plan-llm-http-boundary.md）：连接与传输帧归 03，报文语义（SSE/JSON）归 06；
 //     TLS 归本地反代，本层只说明文、不引 OpenSSL。
 //   · VoiceMeta 引自 media.h（共享语音契约唯一定义处），本模块只搬运不解释，不重复定义。
 //   · 纯函数与 HTTP 连接状态机住 src/03-net/（P1 纯函数 + P2 状态机/RPC），

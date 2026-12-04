@@ -2,7 +2,7 @@
 
 // ===== http_internal.h：03 HTTP/1.1 明文客户端纯函数（白盒头，tests 可见） =====
 // 连接与传输帧归 03，报文语义（请求体 JSON / model 注入 / SSE）归 06——见
-// doc/plan-llm-http-boundary.md P1 与 doc/modules/03-network.md「HTTP 客户端流水线」。
+// doc/plans/plan-llm-http-boundary.md P1 与 doc/modules/03-network.md「HTTP 客户端流水线」。
 // 本头只放无副作用的查询/变换（可直接单测）；连接/状态机编排住 net.cc（P2 落地）。
 // 错误码统一 NetErr（03 的事实码，不依赖 AiErr）；限长与错误处置见各函数注。
 // 应用层只 include net.h——本头的类型与函数不跨模块直调。
