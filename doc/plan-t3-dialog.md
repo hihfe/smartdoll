@@ -171,7 +171,7 @@ flowchart LR
 - hub 只读 2 字节决定去向，转发后由目标剥头；不解析 `VoiceBlockHeader`/PCM。
 - 非法角色/无目标：丢弃并计数，不阻塞 hub。
 
-**环容量**：`kRingBytes = 64 KiB`（`src/02-ipc/ipc.cc:81`）。TTS 出块建议 `period_frames = 8000`（0.5 s/块，16 KB @16k/mono/16bit），并观察 `tts_write_drops`。
+**环容量**：`kRingBytes = 1 MiB`（`src/02-ipc/ipc_internal.h`）。TTS 出块建议 `period_frames = 8000`（0.5 s/块，16 KB @16k/mono/16bit）；环满由 06 按背压重试，`tts_write_drops` 应恒为 0。
 
 ### 4.3 控制面
 
@@ -466,7 +466,7 @@ P0/P2 并行插入
 | R2 | hub 转发 + 背压 | 音频断续/丢块 | 2 字节角色头；`write_data` false 计数；period 0.5 s；短回复 |
 | R3 | dialog barge-in 时序 | 误打断/状态卡死 | 机制测注入 510；状态迁移单线程裁决；超时兜底 |
 | R4 | 中文 VITS 不兼容/音质差 | P6 返工 | P0 先 `text→wav`；备选 aishell3/英文 amy |
-| R5 | 64 KiB 环满 | TTS 丢块 | 大 period、消费端及时 release、观测计数 |
+| R5 | 1 MiB 环满 | TTS 丢块 | 06 背压重试 + 观测计数；消费端及时 release |
 | R6 | WAV EOF 无信号 | 最后一句不出 | 采集壳 EOF 补 1 s 静音 + VAD；后续再加 `kTypeStreamEnd` |
 | R7 | 真模型下载失败 | P6 阻塞 | mock e2e 先验收；模型到位只换 `AiDeps` |
 | R8 | 文档漂移误导排期 | 决策错误 | 收尾统一回写 README/Architecture/02 文档 |

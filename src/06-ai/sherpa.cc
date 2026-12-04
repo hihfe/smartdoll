@@ -73,6 +73,8 @@ void fill_asr_model(const SherpaAsrConfig& cfg, SherpaOnnxOfflineRecognizerConfi
         recognizer_config.model_config.sense_voice.use_itn = 1;
     } else if (cfg.model_type == "nemo_ctc") {
         recognizer_config.model_config.nemo_ctc.model = cfg.model.c_str();
+    } else if (cfg.model_type == "zipformer_ctc") {
+        recognizer_config.model_config.zipformer_ctc.model = cfg.model.c_str();
     } else {   // paraformer 缺省
         recognizer_config.model_config.paraformer.model = cfg.model.c_str();
     }

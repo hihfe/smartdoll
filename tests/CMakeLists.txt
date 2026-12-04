@@ -11,7 +11,8 @@ set(DOLL_WHITEBOX_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/03-net)
 
 add_executable(test_with unit/test_with.cc)
-target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS})
+target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS} disp)
+target_include_directories(test_with PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 catch_discover_tests(test_with)
 
 add_executable(test_contracts unit/test_contracts.cc)
@@ -114,6 +115,20 @@ target_include_directories(test_stio_mech PRIVATE
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_stio_mech)
 
+add_executable(test_txio_pure unit/test_txio_pure.cc)
+target_link_libraries(test_txio_pure PRIVATE ${DOLL_TEST_LIBS} txio)
+target_include_directories(test_txio_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fake_device.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_txio_pure)
+
+add_executable(test_txio_mech mech/test_txio_mech.cc)
+target_link_libraries(test_txio_mech PRIVATE ${DOLL_TEST_LIBS} txio ipc tmr disp)
+target_include_directories(test_txio_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h / common/fake_device.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_txio_mech)
+
 add_executable(test_ai_contracts unit/test_ai_contracts.cc)
 target_link_libraries(test_ai_contracts PRIVATE ${DOLL_TEST_LIBS} ai06)
 target_include_directories(test_ai_contracts PRIVATE ${DOLL_WHITEBOX_INCLUDES})
@@ -159,7 +174,17 @@ add_test(NAME test_ai_sherpa COMMAND test_ai_sherpa)
 # 真机模型常以仓库根相对路径传入（vendor/sherpa/models/...）；工作目录固定到源码根。
 set_tests_properties(test_ai_sherpa PROPERTIES
     SKIP_RETURN_CODE 4
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "integration;sherpa"
+    RESOURCE_LOCK sherpa)
+
+add_executable(test_sherpa_pick unit/test_sherpa_pick.cc)
+target_link_libraries(test_sherpa_pick PRIVATE ${DOLL_TEST_LIBS} doll_apps)
+catch_discover_tests(test_sherpa_pick)
+
+add_executable(test_ai_options unit/test_ai_options.cc)
+target_link_libraries(test_ai_options PRIVATE ${DOLL_TEST_LIBS} doll_apps)
+catch_discover_tests(test_ai_options)
 
 add_executable(test_ai_client_pure unit/test_ai_client_pure.cc)
 target_link_libraries(test_ai_client_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
@@ -225,7 +250,26 @@ add_test(NAME e2e_dialog_real
 set_tests_properties(e2e_dialog_real PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     TIMEOUT 180
-    SKIP_RETURN_CODE 77)
+    SKIP_RETURN_CODE 77
+    LABELS "integration;sherpa"
+    RESOURCE_LOCK sherpa)
+
+add_test(NAME e2e_dialog_llm_wire
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_llm_wire.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-llm-wire-out)
+set_tests_properties(e2e_dialog_llm_wire PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 90)
+
+add_test(NAME e2e_dialog_llm_real
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_llm_real.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-llm-real-out)
+set_tests_properties(e2e_dialog_llm_real PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 300
+    SKIP_RETURN_CODE 77
+    LABELS "integration;llm"
+    RESOURCE_LOCK llm)
 
 add_executable(test_stio_events unit/test_stio_events.cc)
 target_link_libraries(test_stio_events PRIVATE ${DOLL_TEST_LIBS} doll_apps)

@@ -5,7 +5,7 @@
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
 ![Build](https://img.shields.io/badge/build-CMake-064F8C)
-![Tests](https://img.shields.io/badge/tests-320%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-348%20total-brightgreen)
 
 ## 项目简介
 
@@ -67,7 +67,7 @@ flowchart LR
 | M0 基础层 | 02 进程间通信（IPC） | [doc/modules/02-ipc.md](doc/modules/02-ipc.md) | ✅ 已落地 |
 | M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
 | M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 HTTP 客户端 + 终端线格式/分帧已落地；hub 终端事件接线待接 |
-| M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | 🚧 流式侧已落地，事务侧待落地 |
+| M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | ✅ 流式 + 事务 + 事件型 watch；watch_edge / 真机壳待二期 |
 | M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选） |
 | M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
 | M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
@@ -130,10 +130,14 @@ cmake --build build -j"$(nproc)"
 ### 测试
 
 ```bash
-ctest --test-dir build --output-on-failure
+# 默认/CI：集成用例自动 SKIP
+ctest --test-dir build -LE integration --output-on-failure
+
+# 全部真机（sherpa ASR/TTS + 真 LLM，环境齐全时才有实际用例）
+ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **320 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾，全部通过。
+当前共 **348 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -146,6 +150,15 @@ ctest --test-dir build --output-on-failure
 DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
 DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
 ctest --test-dir build -R e2e_dialog_real --output-on-failure
+
+# 确定性 LLM 线格式：本地假上游，真实 HTTP/SSE，不需要外网
+ctest --test-dir build -R e2e_dialog_llm_wire --output-on-failure
+
+# 真 LLM 冒烟（默认同时跑真 sherpa；DOLL_E2E_ENGINE=mock 可只验证 LLM）
+DOLL_LLM_URL=http://127.0.0.1:8080/v1/chat/completions \
+DOLL_LLM_MODEL=deepseek-chat \
+DOLL_LLM_API_KEY=sk-... \
+ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
 ```
 
 `doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-net`（03 HTTP 客户端）、
@@ -161,7 +174,7 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 消费（语音并入 ASR、消息路由）仍待接线。
 
 加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
-句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下两个脚本
+句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下四个脚本
 默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
 
 ### 真 LLM（本地反代 + 03 HTTP 客户端）
@@ -188,6 +201,17 @@ DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
 模型名以其响应中的 `model` 为准。已有 OpenAI 反代配置见 `doc/llm-proxy.caddy`，只需换
 `reverse_proxy` 上游与 `--llm-model`。
 
+真 LLM 冒烟可走 CTest；不给 `DOLL_LLM_URL` 而给 `DOLL_LLM_UPSTREAM` 时，脚本会自己
+拉起上面的最小反代并在结束时清理：
+
+```bash
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-hf-fanchen-C \
+DOLL_LLM_UPSTREAM=https://api.deepseek.com \
+DOLL_LLM_API_KEY=sk-... \
+ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
+```
+
 `doll-hub` 拉起 `doll-net`（03 HTTP 客户端）；06 只组请求体 JSON / 解析 SSE，
 `connect`/`send_http` 经 02 到 03，03 负责 DNS/TCP/状态行/头/chunked/keep-alive/
 读空闲超时与断连重连。e2e 脚本可用 `DOLL_LLM_URL` / `DOLL_LLM_MODEL` 打开真 LLM；
@@ -213,6 +237,18 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 默认用 `data/hello.wav`，也可用 `DOLL_SHERPA_ASR_WAV` 指定。中文 TTS 回退候选
 `vits-zh-aishell3`（原生 8 kHz）与英文回退 `vits-piper-en_US-amy-low` 用
 `tools/fetch_sherpa.sh --models --tts-model aishell3|amy` 获取。
+
+ASR 换模型族不需要改代码：`doll-ai` 按目录内容自动识别（三件套 → transducer，
+`model*.onnx` → paraformer），也可用 `--asr-type` 或 `DOLL_SHERPA_ASR_TYPE` 强制。
+各模型落独立目录，原 paraformer 目录保留，切回只需指回旧目录：
+
+```bash
+tools/fetch_sherpa.sh --models --preset lite                   # 轻量档：zipformer-multi-zh + aishell3
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
+DOLL_SHERPA_TTS_OUT=/tmp/doll-reply.wav \
+ctest --test-dir build -R test_ai_sherpa --output-on-failure
+```
 
 未放动态库时 CMake 自动编译桩工厂（返回 `kEngine`），既有测试不受影响；真机用例在未设置
 上述环境变量时 SKIP。版本锁定、模型目录布局与手工冒烟命令见 [vendor/sherpa/README.md](vendor/sherpa/README.md)。
@@ -264,7 +300,7 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 - [x] 01 事件分发核心 + 04 定时器 + 02 IPC
 - [x] 05 流式设备 IO（采集 / 播放 / 共享内存环）
 - [x] 06 AI 域契约、任务编排、mock 引擎与 02 RPC 服务端
-- [ ] 05 事务 IO（libperiphery、看门狗、事件型设备）
+- [x] 05 事务 IO（DeviceShell 注入缝、看门狗、事件型 watch；libperiphery 真壳待 BOM）
 - [x] 03 网络 HTTP 客户端（LLM 文本流、重连退避、02 RPC/客户端桩）
 - [x] 03 终端线格式/accept/消息/语音帧（12B 头 + JSON + PCM）
 - [ ] 03 hub 终端事件接线（201/语音块到 M2）

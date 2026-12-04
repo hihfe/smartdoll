@@ -110,6 +110,8 @@ constexpr size_t   kFeedBlockBytes = 8000;    // < kSegMaxPcmBytes，避免整�
 constexpr auto     kRealTimeout = std::chrono::milliseconds(15000);
 constexpr uint64_t kTakeSpinNs = 1'000'000;   // 拉取轮询：1 ms
 constexpr double   kMinTtsSeconds = 1.0;      // P0 验收：回复 WAV 时长 > 1 s
+constexpr auto     kLongTtsTimeout = std::chrono::milliseconds(30000);
+constexpr double   kLongTtsSeconds = 5.0;     // 真实长句约 14s；只卡“没有截断”
 constexpr double   kSilenceRms = 100.0;       // 16bit PCM 静音/量化噪声远低于此；fanchen 实测约 1400
 constexpr size_t   kPcm16BytesPerSample = sizeof(int16_t);
 
@@ -336,8 +338,13 @@ std::optional<TtsModel> tts_model_config(const std::string& dir) {
 }
 
 std::string tts_smoke_text(const TtsModel& model) {
-    // P0 smoke 控在 64 KiB 环容量内（短句），环满丢块属 P1 背压范围。
+    // 长句不再受环容量限制；P0 smoke 仍用短句，长句回归由专门的背压用例覆盖。
     return model.chinese ? "你好，玩偶。" : "Hello from the doll.";
+}
+
+std::string tts_long_text() {
+    return "你好呀，小玩偶！我是小希，很高兴认识你~ 你是什么样的玩偶呀？"
+           "是毛茸茸的小熊，还是软乎乎的兔子呢？";
 }
 
 std::string asr_wav_path(const std::string& dir) {
@@ -690,4 +697,62 @@ TEST_CASE("06：真机端到端——文本进 06 TTS 出 PCM 块",
     auto fx = build_harness_and_config();
     run_synthesize_and_drain(*fx);
     expect_pcm_blocks(*fx);
+}
+
+TEST_CASE("06：真机 TTS 长句完整出块，1 MiB 环内无丢块",
+          "[06][sherpa][real][integration]") {
+    const auto dir = env_dir("DOLL_SHERPA_TTS_DIR");
+    if (!dir) SKIP("未设置 DOLL_SHERPA_TTS_DIR，跳过 sherpa TTS 长句用例");
+
+    struct Fx {
+        std::unique_ptr<RealHarness> harness;
+        std::optional<TtsModel> model;
+        std::string text;
+        ai::AiPtr ai;
+        TaskId task = 0;
+        bool done = false;
+        TtsConsumed consumed;
+        TtsSummary summary;
+        uint64_t drops = 0;
+    };
+
+    auto build_long_text = [&dir] {
+        auto fx = std::make_unique<Fx>();
+        fx->harness = std::make_unique<RealHarness>();
+        fx->model = tts_model_config(*dir);
+        fx->text = tts_long_text();
+        return fx;
+    };
+    auto run_synthesize = [](Fx& fx) {
+        if (!fx.model) return;
+        auto engine = ai::make_sherpa_tts(fx.model->cfg);
+        if (!engine) return;
+        fx.ai = attach_ai(*fx.harness, nullptr, *engine);
+        (void)ipc::take_data(*fx.harness->ip, fx.harness->peer, 0);
+        const TtsSpec spec{kTtsRoute,
+                           AudioFormat{kTargetSampleRate, 1, 16, kTtsPeriodFrames}, ""};
+        fx.task = ai::synthesize(*fx.ai, spec, fx.text, fx.harness->box.pipe());
+        if (fx.task != 0) fx.done = fx.harness->box.wait_type(kTypeTtsDone, kLongTtsTimeout);
+        if (fx.done) fx.consumed = consume_tts_blocks(*fx.harness, kLongTtsTimeout);
+        fx.summary = summarize_tts_blocks(std::move(fx.consumed.blocks));
+        fx.drops = ai::tts_write_drops(*fx.ai);
+    };
+    auto expect_long_audio_complete = [](const Fx& fx) {
+        REQUIRE(fx.model.has_value());
+        REQUIRE(fx.ai);
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done);
+        REQUIRE(fx.drops == 0);
+        REQUIRE_FALSE(fx.summary.malformed_seen);
+        REQUIRE(fx.summary.final_seen);
+
+        const double seconds = double(fx.summary.pcm_bytes) /
+                               (double(kTargetSampleRate) * double(kPcm16BytesPerSample));
+        CAPTURE(seconds);
+        REQUIRE(seconds > kLongTtsSeconds);
+    };
+
+    auto fx = build_long_text();
+    run_synthesize(*fx);
+    expect_long_audio_complete(*fx);
 }

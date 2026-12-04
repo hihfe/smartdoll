@@ -194,6 +194,44 @@ TtsSpec make_tts_spec(uint32_t route) {
     return TtsSpec{route, AudioFormat{16000, 1, 16, 4}, "default"};
 }
 
+// 长块回归：40s 单声道 16bit ≈ 1.28MB，超过 1MiB 环容量，必须靠背压写满。
+constexpr uint32_t kLongTtsSeconds = 40;
+constexpr uint32_t kLongTtsRate = 16000;
+constexpr uint32_t kLongTtsPeriodFrames = 1600;
+constexpr uint64_t kLongTtsPcmBytes = uint64_t(kLongTtsRate) * 2 * kLongTtsSeconds;
+
+TtsSpec make_long_tts_spec(uint32_t route) {
+    return TtsSpec{route, AudioFormat{kLongTtsRate, 1, 16, kLongTtsPeriodFrames}, "default"};
+}
+
+// 拉取态读者：TTS 写环期间持续取块并归还，模拟 05 播放线程，验证环满时不会丢块。
+struct TtsDrainer {
+    AiHarness& h;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint32_t> blocks{0};
+    std::thread thread;
+
+    explicit TtsDrainer(AiHarness& harness) : h(harness) {
+        (void)ipc::take_data(*h.ip, h.peer, 0);   // 先转拉取态，块只经 take_data 交付
+        thread = std::thread([this] { drain(); });
+    }
+    ~TtsDrainer() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thread.joinable()) thread.join();
+    }
+
+    void drain() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (auto view = ipc::take_data(*h.ip, h.peer, 1'000'000)) {
+                bytes.fetch_add(view->len, std::memory_order_relaxed);
+                blocks.fetch_add(1, std::memory_order_relaxed);
+                ipc::release(*h.ip, *view);
+            }
+        }
+    }
+};
+
 LlmRequest make_llm_request() {
     return LlmRequest{R"({"role":"user","content":"hi"})", R"({"temperature":0.2})"};
 }
@@ -1341,6 +1379,45 @@ TEST_CASE("06：TTS 数据面无对端时丢弃计数但任务仍完成", "[06][
     auto fx = build_no_data_peer();
     run_wait_done(*fx);
     expect_drops_counted(*fx);
+}
+
+TEST_CASE("06：TTS 单块超过环容量时持续取块写满，丢块为 0", "[06][mech][backpressure]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        std::unique_ptr<TtsDrainer> drainer;
+        TaskId task = 0;
+        bool done = false;
+        uint64_t drops = 0;
+        uint64_t drained = 0;
+        uint32_t blocks = 0;
+    };
+
+    auto build_long_tts = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>();
+        fx->h->tts->block_count.store(1);
+        fx->h->tts->block_bytes.store(int(kLongTtsPcmBytes));
+        return fx;
+    };
+    auto run_synthesize_and_drain = [](Fx& fx) {
+        fx.drainer = std::make_unique<TtsDrainer>(*fx.h);
+        fx.task = ai::synthesize(*fx.h->ai, make_long_tts_spec(7), "long", fx.h->box.pipe());
+        fx.done = wait_until([&] { return fx.h->box.count(kTypeTtsDone) >= 1; }, kStressWait);
+        fx.drops = ai::tts_write_drops(*fx.h->ai);
+        fx.drained = fx.drainer->bytes.load();
+        fx.blocks = fx.drainer->blocks.load();
+    };
+    auto expect_all_pcm_written = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.done);
+        REQUIRE(fx.drops == 0);
+        REQUIRE(fx.blocks > 0);
+        REQUIRE(fx.drained >= kLongTtsPcmBytes);
+    };
+
+    auto fx = build_long_tts();
+    run_synthesize_and_drain(*fx);
+    expect_all_pcm_written(*fx);
 }
 
 TEST_CASE("06：64 单并发 TTS 由同一引擎串行合成（seed=20261130）",

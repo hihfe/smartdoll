@@ -6,6 +6,7 @@
 #include <alsa/asoundlib.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -106,6 +107,7 @@ struct StreamRec {
     PcmShellPtr  pcm;
     std::vector<std::byte> capture_buf;       // 采集落点（一拍大小）
     std::atomic<bool>      running{false};
+    std::atomic<bool>      dead{false};       // 不可恢复错误：置死后拒 start，等 detach/attach
     std::atomic<uint64_t>  xruns{0};
     std::atomic<uint64_t>  dropped{0};        // 环满丢新累计（背压观测）
     std::thread            worker;
@@ -154,15 +156,30 @@ void StreamIoDeleter::operator()(StreamIo* p) const { delete p; }
 namespace stio {
 namespace {
 
-// 采集循环：wait 就绪 → readi → 写环（环满丢新并计数）；失败 xrun 自愈 + 412
+// 不可恢复错误：置死 + 403；线程退出，等 detach/attach 重开
+void report_fatal(StreamIo& io, const std::shared_ptr<StreamRec>& rec, int rc) {
+    rec->dead.store(true, std::memory_order_release);
+    rec->running.store(false, std::memory_order_release);
+    disp::post(io.d, devio::make_device_dead(rec->id, rc, 0, clock_ns(), rec->events));
+}
+
+// 采集循环：wait 就绪 → readi → 写环（环满丢新并计数）；失败按 xrun/fatal 分流
 void capture_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
     while (rec->running.load(std::memory_order_acquire)) {
         if (!rec->pcm->wait(kWaitMs)) continue;
         const int bytes_read = rec->pcm->readi(rec->capture_buf);
         if (bytes_read < 0) {
-            const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
-            rec->pcm->recover(bytes_read);
-            disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(), rec->events));
+            const PcmErrorAction action = pcm_error_action(bytes_read);
+            if (action == PcmErrorAction::kFatal) {
+                report_fatal(io, rec, bytes_read);
+                return;
+            }
+            if (action == PcmErrorAction::kXrun) {
+                const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+                rec->pcm->recover(bytes_read);
+                disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(),
+                                                    rec->events));
+            }
             continue;
         }
         if (bytes_read == 0) continue;
@@ -174,7 +191,7 @@ void capture_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
     }
 }
 
-// 播放循环：take_data 拉块 → writei → 成功 411 / 失败 recover + 412 → release
+// 播放循环：take_data 拉块 → writei → 成功 411 / 失败按 xrun/fatal 分流 → release
 void playback_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
     while (rec->running.load(std::memory_order_acquire)) {
         auto block_view = ipc::take_data(io.ip, rec->target, kTakeNs);
@@ -183,9 +200,18 @@ void playback_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
                                                block_view->len);
         const int bytes_written = rec->pcm->writei(block);
         if (bytes_written < 0) {
-            const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
-            rec->pcm->recover(bytes_written);
-            disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(), rec->events));
+            const PcmErrorAction action = pcm_error_action(bytes_written);
+            if (action == PcmErrorAction::kFatal) {
+                ipc::release(io.ip, *block_view);
+                report_fatal(io, rec, bytes_written);
+                return;
+            }
+            if (action == PcmErrorAction::kXrun) {
+                const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+                rec->pcm->recover(bytes_written);
+                disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(),
+                                                    rec->events));
+            }
         } else {
             disp::post(io.d, make_audio_played(rec->id, block_view->seq, clock_ns(),
                                                rec->events));
@@ -202,6 +228,24 @@ void pre_drain(StreamIo& io, const StreamRec& rec) {
 }
 
 }  // namespace
+
+// ===== 纯函数：错误分类 =====
+
+PcmErrorAction pcm_error_action(int rc) {
+    const int err = rc < 0 ? -rc : rc;
+    switch (err) {
+    case EAGAIN:
+    case EINTR:
+        return PcmErrorAction::kRetry;
+    case ENODEV:
+    case ENXIO:
+    case EBADFD:
+    case ENOTTY:
+        return PcmErrorAction::kFatal;
+    default:
+        return PcmErrorAction::kXrun;
+    }
+}
 
 StreamIoPtr create(Dispatcher& d, Ipc& ip) {
     return StreamIoPtr(new StreamIo(d, ip));
@@ -246,6 +290,7 @@ bool start(StreamIo& io, DeviceId id) {
             rec = it->second;
         }
         bool expected = false;
+        if (rec->dead.load(std::memory_order_acquire)) return false;
         if (!rec->running.compare_exchange_strong(expected, true)) return true;   // 已在跑：幂等
         if (rec->spec.dir == kPlayback) pre_drain(io, *rec);   // 起播前的积压块不播
         rec->worker = std::thread([&io, rec] {
@@ -257,16 +302,18 @@ bool start(StreamIo& io, DeviceId id) {
 }
 
 void detach(StreamIo& io, DeviceId id) {
-    std::shared_ptr<StreamRec> rec;
-    {
-        std::lock_guard lk(io.mu);
-        auto it = io.streams.find(id);
-        if (it == io.streams.end()) return;   // 重复 detach / 已 stop：无害
-        rec = std::move(it->second);
-        io.streams.erase(it);
-    }
-    rec->running.store(false, std::memory_order_release);
-    if (rec->worker.joinable()) rec->worker.join();
+    with(live(io), [&] {
+        std::shared_ptr<StreamRec> rec;
+        {
+            std::lock_guard lk(io.mu);
+            auto it = io.streams.find(id);
+            if (it == io.streams.end()) return;   // 重复 detach / 已 stop：无害
+            rec = std::move(it->second);
+            io.streams.erase(it);
+        }
+        rec->running.store(false, std::memory_order_release);
+        if (rec->worker.joinable()) rec->worker.join();
+    });
 }
 
 void stop(StreamIo& io) { io.shutdown(); }
@@ -302,7 +349,8 @@ std::optional<StreamInfo> stream_info(StreamIo& io, DeviceId id) {
     auto it = io.streams.find(id);
     if (it == io.streams.end()) return std::nullopt;
     const StreamRec& r = *it->second;
-    return StreamInfo{r.spec.dir, r.target, r.events, r.xruns.load(), r.dropped.load()};
+    return StreamInfo{r.spec.dir, r.target, r.events, r.xruns.load(), r.dropped.load(),
+                      r.dead.load()};
 }
 
 size_t stream_count(StreamIo& io) {

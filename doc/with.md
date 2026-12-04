@@ -49,7 +49,7 @@ template <Ledger Tab>            with_detail::Ticket<Tab> ticket(Tab& tab, typen
 template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_t<Key>>
                                  settle(Tab& tab, Key&& key, const OpPolicy& row, Timer* t = nullptr);   // Key = 单号，01 票根形 = 条目引用；撤超时要 t
                                  with_detail::Rearm rearm(Dispatcher& d, const OpCtx& op);   // 读完成必重挂（exit 交副本重新上环）
-                                 Aspect defer(Dispatcher& d);                  // 待落地（01 代跑，03/05/06 用）
+                                 Aspect defer(Dispatcher& d);                  // 已落地（01 代跑，03/05/06 用；必须最内层）
                                  Aspect intercept(const ErrPolicy& row);        // 待落地（错误拦截）
                                  with_detail::Backpressure backpressure(Dispatcher& d, const Event& ev);   // 行指针随事件（ev.def 的 qos 行）
                                  Aspect block(Ipc&, DataBlockView&);          // 住 02（ipc.h 声明，定义待数据面接线）
@@ -70,7 +70,7 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
 | `ticket(tab, e, row, t, ns, tpl)` | 表 / 条目 / `OpPolicy` 行 / 超时句柄 | 登记 + 发号 + 在飞 + 按行挂超时（`t` 空不挂） | 仅失败收口：本体抛异常才销账撤超时；正常路在飞，收口归 `settle` | —（enter 恒放行） | 01 票根、02 请求表、05 IoTicket、06 任务表、07 服务对账 |
 | `settle(tab, id, row, t)` | 表 / 单号 / `OpPolicy` 行 / 超时句柄（撤超时要 `t`） | 查条目 | 汇到 `ticket` 的同一 exit | 落空/作废 = 迟到：丢弃并计数 | 01 收割结案、02 销账、05 完成回流、06 摘单 |
 | `rearm(d, op)` | `Dispatcher` + 常驻读单 | — | 读完成即重挂（每对端/连接/设备一张在飞） | — | 02 UDS、03 socket、04 timerfd、05 边沿 |
-| `defer(d)`（待落地） | `Dispatcher` 指针 | 阻塞本体提交线程池 | 完成 `post()` 回流 | — | 03 connect、05 ioctl、06 ASR/TTS 代跑 |
+| `defer(d)` | `Dispatcher` 指针 | 本体提交线程池，`with` 立即返回默认值 | —（收尾归本体/后续 settle） | — | 03 connect、05 ioctl、06 ASR/TTS 代跑 |
 | `intercept（err 行）`（待落地） | `ErrPolicy` 行指针 | — | `expected` 落空 → 查行处置，不抛上层 | — | 01 translate、02/03 decode、05/06 推理 |
 | `backpressure(d, ev)` | `Dispatcher` + `Event`（qos 行随 `ev.def`） | 查 `qos` 行（阻塞/丢弃计数/留最新） | 丢弃即计数 | — | 01 投队列、02/03/05 环写 |
 | `block(ip, view)`（定义待接线） | `Ipc` + 块视图 | — | 语义住 [02](modules/02-ipc.md)（见定义行） | — | 03/05/06 的"用完必须 release" |
@@ -78,6 +78,8 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
 | `rpc(ip, peer, "op", args, ev_pipe, row, timeout)`（待落地） | 对端 + 报文参数 / `OpPolicy` 行 | 组报文 + 经 02 发请求 | 销账 + 错误码翻译 + 事件翻号段投递 | 发送失败/超时：错误码回填 | 03/06/07 客户端桩壳 |
 
 > `block` 住 [modules/02-ipc.md](modules/02-ipc.md)、`heap` 住 [modules/04-timer.md](modules/04-timer.md)，其余住 with.h；工厂只依赖参数类型与策略行指针，不反向依赖模块。
+
+`defer(d)` 的落地约束：只能作为**最内层切面**（紧邻本体）；外层 `live`/`ticket` 的 enter 在提交前同步完成，`with` 返回后由线程池执行本体。本体须值捕获或只引用长生命周期对象，subject 指向的账本条目须在任务执行期间存活；本体抛出的异常由切面就地吞掉，不越线程边界（失败用错误码回填）。
 
 ## 规则
 

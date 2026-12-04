@@ -18,7 +18,7 @@
 | 定时唤醒 | timerfd | — | 原生 | 04 按堆顶 `timerfd_settime` 设时，01 常驻读申请单，到期读完成进统一收货口 |
 | 设备 IO（I2C/SPI/GPIO） | **libperiphery** | MIT | 动态库 | 专为 Linux 外设设计的干净 C 库 |
 | 音频采集 / 播放 | **ALSA**（备选 miniaudio） | LGPL / MIT-0 | 动态库 / header-only | Ubuntu24 默认 PipeWire，底层兼容 ALSA |
-| ASR / TTS | **sherpa-onnx** | Apache-2.0 | 动态库 | 本地推理，一站式语音识别 + 合成，C++ API；锁定 v1.12.14（v2 起 VITS 文本音素化需外置，见 vendor/sherpa/README.md） |
+| ASR / TTS | **sherpa-onnx** | Apache-2.0 | 动态库 | 本地推理，一站式语音识别 + 合成，C++ API；锁定 v1.12.14（v2 起 VITS 文本音素化需外置，见 vendor/sherpa/README.md）；模型族（paraformer/transducer/ctc）与 TTS 档位按目录装配、旧模型保留可切回 |
 | LLM 对接 | 原生 socket + **nlohmann/json** | MIT | header-only | 协议简单，不引重库 |
 | Lua 绑定 | **sol2** | MIT | header-only | C++24 与 Lua 互调 |
 | 测试 | **Catch2** | BSL-1.0 | 静态库 | 单元测试 |

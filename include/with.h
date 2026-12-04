@@ -15,9 +15,9 @@
 //     形参类型须明写（泛型 lambda 的 auto 收不到实参）。
 //   · HandlerRow.fn 用 std::function：分流表以花括号列捕获 lambda（各模块 inbox 用法），
 //     裸函数指针收不了捕获。
-// 已落地的工厂（P1，签名微调已注在定义处）：live / ticket / settle / backpressure / rearm。
+// 已落地的工厂（P1，签名微调已注在定义处）：live / ticket / settle / backpressure / rearm / defer。
 // heap 已落地住 04（tmr_internal.h）；block 声明已出住 02（ipc.h，定义待数据面接线）。
-// 待随模块落地：defer（01 代跑，03/05/06 用）、intercept（错误拦截）、rpc（03/06 桩壳）
+// 待随模块落地：intercept（错误拦截）、rpc（03/06 桩壳）
 // ——签名见 doc/with.md，状态/enter/exit 语义住各模块文档。
 
 #include <cassert>
@@ -40,6 +40,7 @@ struct Aspect {
     void       (*exit)(void*);   // 后置机械，逆序（内 → 外），恒执行且恰好一次；无收尾 = nullptr
     const char*  name;           // 观测/审查用
     void*        subject = nullptr;  // 本体实参对象（可空）：本体写明形参类型即按址收它（取最内层非空）
+    bool         deferred = false;   // true = 本体提交 01 线程池（仅 defer 工厂置位）
 };
 
 struct HandlerRow {             // 分流表行（with 第二形）：按 type 查表分派，查无 → 丢弃并计数
@@ -123,6 +124,27 @@ R chain(F& f, void** psubject, A& a, As&... as) {
     if (a.enter && a.enter(a.state) == Outcome::kReject)   // 无 enter = 放行
         return reject_result<R>();                         // 拒绝：本体与后续切面不进
     if (a.subject) *psubject = a.subject;
+    if (a.deferred) {                                      // defer：本体交线程池，外层 enter 已同步完成
+        if constexpr (sizeof...(As) != 0) {
+            assert(false && "with: defer 必须是最内层切面（紧邻本体）");
+            return reject_result<R>();
+        } else {
+            using Body = std::remove_reference_t<F>;
+            static_assert(std::is_copy_constructible_v<Body>,
+                          "with: defer 本体必须可拷贝（任务持有）");
+            auto* dispatcher = static_cast<Dispatcher*>(a.state);
+            Body body = f;
+            void* subject = *psubject;
+            disp::submit(*dispatcher, Task{[body = std::move(body), subject]() mutable {
+                try {
+                    invoke_body<R>(body, subject);             // deferred 本体以错误码表达失败
+                } catch (...) {
+                    // 异常不越线程边界：池线程抛异常会终止进程；失败由本体回填
+                }
+            }});
+            return reject_result<R>();
+        }
+    }
     Guard g{a.state, a.exit};
     return chain<R, F, As...>(f, psubject, as...);
 }
@@ -193,6 +215,13 @@ Aspect live(R& target) {
     };
 }
 
+// defer(d)：本体提交 01 线程池，with 立即返回（返回值为 R 的默认值）。
+// 约束：必须是最内层切面（紧邻本体）；外层 ticket/live 的 enter 已同步完成；
+// 本体值捕获或只引用长生命周期对象，subject 指向的账本条目须在任务执行期间存活。
+inline Aspect defer(Dispatcher& d) {
+    return Aspect{&d, nullptr, nullptr, "defer", nullptr, true};
+}
+
 namespace with_detail {
 
 // 切面工厂的上下文随形体携带：工厂按值返回（保证省略构造于最终位置），state 指向自身
@@ -237,7 +266,7 @@ struct Ticket : Aspect {
     static Outcome enter_fn(void* state) {
         auto& ctx = *static_cast<Ctx*>(state);
         ctx.ue = std::uncaught_exceptions();
-        ctx.entry.id = ctx.tab->alloc_id();                    // ticket：登记本单（发号）
+        if (ctx.entry.id == 0) ctx.entry.id = ctx.tab->alloc_id();   // 预置单号（defer 返回用）则沿用
         ctx.entry.inflight = 1;
         ctx.reg = &ctx.tab->insert(std::move(ctx.entry));
         ctx.asp->subject = ctx.reg;                            // 本体收登记后条目

@@ -4,13 +4,18 @@
 // 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "common/fixture.h"
 #include "disp.h"
 #include "with.h"
+
+using namespace doll::test;
 
 namespace {
 
@@ -587,4 +592,62 @@ TEST_CASE("ticket/settle：inflight 归零才销毁", "[with]") {
     auto fx = build_empty_ledger();
     run_two_settles_on_one_ticket(*fx);
     expect_destroyed_only_at_zero(*fx);
+}
+
+TEST_CASE("with + defer：本体提交线程池，with 立即返回默认值", "[with]") {
+    struct Fx {
+        LoopFixture f;
+        std::atomic<int> runs{0};
+        int returned = 1;     // 初值取 1：act 没跑到就过不了断言
+    };
+
+    auto build_deferred_body = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_with_defer = [](Fx& fx) {
+        fx.returned = with(defer(*fx.f.d), [&fx] {
+            fx.runs.fetch_add(1, std::memory_order_relaxed);
+            return 42;
+        });
+    };
+    auto expect_body_runs_async_and_default_returned = [](const Fx& fx) {
+        REQUIRE(wait_until([&] { return fx.runs.load() == 1; }, std::chrono::milliseconds(2000)));
+        REQUIRE(fx.returned == 0);
+    };
+
+    auto fx = build_deferred_body();
+    run_with_defer(*fx);
+    expect_body_runs_async_and_default_returned(*fx);
+}
+
+TEST_CASE("with + defer：ticket 预置单号保留，本体异步收账本条目", "[with]") {
+    struct Fx {
+        LoopFixture f;
+        MockTable tab;
+        std::atomic<uint64_t> seen_id{0};
+        std::atomic<bool> ran{false};
+        size_t tickets_after_dispatch = 0;
+    };
+
+    auto build_preset_ticket = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_ticket_then_defer = [](Fx& fx) {
+        with(ticket(fx.tab, MockEntry{.id = 99, .value = 7}, kMockRow, nullptr, 0, Event{}),
+             defer(*fx.f.d),
+             [&fx](MockEntry& e) {
+                 fx.seen_id.store(e.id);
+                 fx.ran.store(true);
+             });
+        fx.tickets_after_dispatch = fx.tab.size();
+    };
+    auto expect_preset_id_and_inflight_entry = [](const Fx& fx) {
+        REQUIRE(wait_until([&] { return fx.ran.load(); }, std::chrono::milliseconds(2000)));
+        REQUIRE(fx.seen_id.load() == 99);
+        REQUIRE(fx.tickets_after_dispatch == 1);   // 异步完成前仍在飞
+    };
+
+    auto fx = build_preset_ticket();
+    run_ticket_then_defer(*fx);
+    expect_preset_id_and_inflight_entry(*fx);
 }

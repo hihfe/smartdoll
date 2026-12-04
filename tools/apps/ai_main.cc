@@ -3,78 +3,22 @@
 // LLM 经 03 客户端桩（net::open_client）走 kHttpStream；--llm-mock 时由 03 --mock 回脚本 SSE。
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "ai.h"
 #include "ai_mock.h"
+#include "ai_options.h"
 #include "child_link.h"
 #include "disp.h"
 #include "ipc.h"
 #include "net.h"
+#include "sherpa_pick.h"
 #include "tmr.h"
 #include "trace.h"
 
 namespace {
-
-void print_usage() {
-    std::fprintf(stderr,
-                 "usage: doll-ai --sock <uds> [--engine mock|real]\n"
-                 "               [--asr-dir <dir>] [--tts-dir <dir>]\n"
-                 "               [--llm-url <url>] [--llm-model <name>] [--llm-mock] [--help]\n"
-                 "env:  DOLL_LLM_API_KEY（LLM Bearer key；缺省不发 Authorization）\n");
-}
-
-struct Options {
-    std::string sock;
-    std::string engine = "mock";
-    std::string asr_dir;
-    std::string tts_dir;
-    std::string llm_url;
-    std::string llm_model;
-    std::string llm_api_key;
-    bool        llm_mock = false;
-};
-
-bool parse_args(int argc, char** argv, Options& opt) {
-    for (int i = 1; i < argc; ++i) {
-        const char* arg = argv[i];
-        if (std::strcmp(arg, "--sock") == 0 && i + 1 < argc) {
-            opt.sock = argv[++i];
-        } else if (std::strcmp(arg, "--engine") == 0 && i + 1 < argc) {
-            opt.engine = argv[++i];
-        } else if (std::strcmp(arg, "--asr-dir") == 0 && i + 1 < argc) {
-            opt.asr_dir = argv[++i];
-        } else if (std::strcmp(arg, "--tts-dir") == 0 && i + 1 < argc) {
-            opt.tts_dir = argv[++i];
-        } else if (std::strcmp(arg, "--llm-url") == 0 && i + 1 < argc) {
-            opt.llm_url = argv[++i];
-        } else if (std::strcmp(arg, "--llm-model") == 0 && i + 1 < argc) {
-            opt.llm_model = argv[++i];
-        } else if (std::strcmp(arg, "--llm-mock") == 0) {
-            opt.llm_mock = true;
-        } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
-            print_usage();
-            std::exit(0);
-        } else {
-            std::fprintf(stderr, "doll-ai: unknown argument %s\n", arg);
-            return false;
-        }
-    }
-    if (const char* key = std::getenv("DOLL_LLM_API_KEY")) opt.llm_api_key = key;
-    return !opt.sock.empty();
-}
-
-std::string pick_file(const std::filesystem::path& dir, const std::vector<std::string>& names) {
-    for (const std::string& name : names) {
-        const auto path = dir / name;
-        if (std::filesystem::exists(path)) return path.string();
-    }
-    return {};
-}
 
 // "http://host[:port]/path" → addr "host:port" + path；TLS 归反代，仅认 http://。
 bool split_llm_url(const std::string& url, std::string& addr, std::string& path) {
@@ -93,8 +37,21 @@ bool split_llm_url(const std::string& url, std::string& addr, std::string& path)
 }  // namespace
 
 int main(int argc, char** argv) {
-    Options opt;
-    if (!parse_args(argc, argv, opt)) return 2;
+    std::vector<std::string_view> args;
+    args.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0);
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+
+    doll::app::AiOptions opt;
+    const doll::app::AiParseResult parsed = doll::app::parse_ai_options(
+        args, std::getenv("DOLL_SHERPA_ASR_TYPE"), std::getenv("DOLL_LLM_API_KEY"), opt);
+    if (parsed.help) {
+        doll::app::print_ai_usage();
+        return 0;
+    }
+    if (!parsed.ok) {
+        std::fprintf(stderr, "doll-ai: %s\n", parsed.error.c_str());
+        return 2;
+    }
     const uint64_t t_boot = doll::trace::now_ns();
 
     auto dispatcher = disp::create();
@@ -105,15 +62,12 @@ int main(int argc, char** argv) {
     std::shared_ptr<TtsEngine> tts;
 
     if (opt.engine == "real") {
-        SherpaAsrConfig asr_cfg;
-        asr_cfg.model_type = "paraformer";
-        asr_cfg.model = pick_file(opt.asr_dir, {"model.int8.onnx", "model.onnx"});
-        asr_cfg.tokens = pick_file(opt.asr_dir, {"tokens.txt"});
-        if (asr_cfg.model.empty() || asr_cfg.tokens.empty()) {
-            std::fprintf(stderr, "doll-ai: ASR model not found in %s\n", opt.asr_dir.c_str());
+        const doll::app::AsrPick asr_pick = doll::app::pick_asr(opt.asr_dir, opt.asr_type);
+        if (!asr_pick.error.empty()) {
+            std::fprintf(stderr, "doll-ai: %s\n", asr_pick.error.c_str());
             return 1;
         }
-        auto built_asr = ai::make_sherpa_asr(asr_cfg);
+        auto built_asr = ai::make_sherpa_asr(asr_pick.cfg);
         if (!built_asr) {
             std::fprintf(stderr, "doll-ai: sherpa ASR unavailable\n");
             return 1;
@@ -121,18 +75,12 @@ int main(int argc, char** argv) {
         asr = *built_asr;
         doll::trace::markf("ai", "asr_ready", doll::trace::now_ns(), t_boot, "engine=real");
 
-        SherpaTtsConfig tts_cfg;
-        tts_cfg.model = pick_file(opt.tts_dir, {"model.onnx", "vits-zh-hf-fanchen-C.onnx",
-                                                "vits-aishell3.onnx", "vits-aishell3.int8.onnx"});
-        tts_cfg.tokens = pick_file(opt.tts_dir, {"tokens.txt"});
-        tts_cfg.lexicon = pick_file(opt.tts_dir, {"lexicon.txt"});
-        if (std::filesystem::exists(std::filesystem::path(opt.tts_dir) / "dict"))
-            tts_cfg.dict_dir = (std::filesystem::path(opt.tts_dir) / "dict").string();
-        if (tts_cfg.model.empty() || tts_cfg.tokens.empty()) {
-            std::fprintf(stderr, "doll-ai: TTS model not found in %s\n", opt.tts_dir.c_str());
+        const doll::app::TtsPick tts_pick = doll::app::pick_tts(opt.tts_dir);
+        if (!tts_pick.error.empty()) {
+            std::fprintf(stderr, "doll-ai: %s\n", tts_pick.error.c_str());
             return 1;
         }
-        auto built_tts = ai::make_sherpa_tts(tts_cfg);
+        auto built_tts = ai::make_sherpa_tts(tts_pick.cfg);
         if (!built_tts) {
             std::fprintf(stderr, "doll-ai: sherpa TTS unavailable\n");
             return 1;

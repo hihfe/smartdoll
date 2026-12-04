@@ -1,6 +1,8 @@
 # 05 设备 IO（Device IO）
 
 > 自底向上第三层（M1 子进程层）：设备 IO 域，一份文档、两个进程——**流式 IO 进程**（流式设备）与**事务 IO 进程**（事务型与事件型设备）。边界按**时延预算 + 内核阻塞特性**划，不按频率（判据见「设备分类判据」）。设备契约与号段 400–499 在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)；库选型（libperiphery、ALSA）见 [../tech-stack.md](../tech-stack.md)。
+>
+> **落地状态（2026-12-04）**：流式侧 + 事务侧已到库级（`stio`/`txio`）；事件型先走 `watch` 轮询，`watch_edge` 与两个独立进程的装配留到 07/后续。
 
 ## 职责
 
@@ -43,6 +45,7 @@ inline constexpr EventDef kTypeStreamXrun  {412, kDev, Qos::kDropCount}; // 欠�
 inline constexpr EventDef kTypeSensorSample{450, kDev, Qos::kDropCount}; // 传感器读数（负载 = SensorSample）：高频读数丢弃并计数
 inline constexpr EventDef kTypeActuatorDone{451, kDev, Qos::kBlock};     // 动作完成回执（负载 = ActuatorResult）
 inline constexpr EventDef kTypeDeviceEvent {452, kDev, Qos::kBlock};     // 事件型设备事件（负载 = DeviceEventInfo："发生了什么"，区别于 450 "读数"）
+inline constexpr EventDef kTypeTxTimer    {453, kDev, Qos::kBlock};      // 内部：05 事务看门狗/订阅到点，只回 05 inbox
 
 using DeviceId = uint32_t;   // 设备编号：attach() 分配，兼任 SourceId（域看 source），0 = 无效
 using IoId     = uint64_t;   // 事务/订阅申请单号：read/command/watch 返回，cancel 用；ticket 发号，0 = 无效
@@ -63,7 +66,8 @@ struct StreamSpec {          // 流式设备挂接参数（ALSA PCM 打开参数
     AudioFormat fmt;
 };
 
-struct DeviceSpec {          // 事务型设备挂接参数（libperiphery 打开参数的抽象）
+struct DeviceSpec {          // 事务型/事件型设备挂接参数（libperiphery 打开参数的抽象）
+    uint8_t     kind;        // kTransaction / kEvent：决定 watch 产物（450 / 452）
     uint8_t     bus;         // BusKind：kI2c = 1 / kSpi = 2 / kGpio = 3
     std::string path;        // /dev/i2c-1、/dev/spidev0.0、/dev/gpiochip0
     uint32_t    addr;        // I2C 从地址 / GPIO 线号
@@ -173,15 +177,17 @@ struct StreamRecord {        // 每条流一份，StreamHub：DeviceId → Strea
 ```cpp
 // ===== txio.cc：内部类型（实现文件） =====
 
-class DevHandle {            // 库薄壳：libperiphery RAII + 不可再拆的库封装（i2c/spi/gpio 句柄封在壳内）
+class DeviceShell {          // 库薄壳接口（注入缝）：真机 = libperiphery 壳，测试 = fake
 public:
-    int read(...);  int write(...);   // 阻塞 ioctl，只许在代跑线程调
+    virtual int sample(uint32_t channel, double& value) = 0;   // 阻塞读：>=0 成功，<0 = -errno
+    virtual int command(uint32_t action, double arg) = 0;      // 阻塞写：>=0 成功，<0 = -errno
+    virtual int poll_event(uint32_t& code) = 0;                // 1 = 有事件，0 = 无，<0 = -errno
 };
 
 struct DeviceRecord {        // 每设备一份，DeviceHub：DeviceId → DeviceRecord
     DeviceId   id;
     DeviceSpec spec;
-    DevHandle  dev;
+    DeviceShellPtr shell;
     PipeId     events;
     bool       dead = false; // 置死后拒新单，只上报不恢复（重开 = detach/attach 或进程重启）
 };
@@ -189,7 +195,7 @@ struct DeviceRecord {        // 每设备一份，DeviceHub：DeviceId → Devic
 struct IoTicket {            // 事务/订阅档案：一张在飞 ioctl、一条轮询订阅或一条边沿订阅
     IoId        id;  DeviceId dev;  uint32_t channel;  uint32_t action;
     PipeId      reply;       // 回执管道：kTypeSensorSample / kTypeActuatorDone 投这里
-    TimerHandle watchdog;    // 04 看门狗句柄：完成即撤，超时合成 kTypeDeviceDead；边沿订阅留空（等待是常态）
+    TimerHandle th;          // 04 看门狗/订阅句柄：完成即撤，超时合成 kTypeDeviceDead；边沿订阅留空（等待是常态）
     uint64_t    period_ns;   // 0 = 一次性；非 0 = 周期订阅（04 every 续期）
     std::atomic<int> inflight;
     bool        cancelled = false;
@@ -259,8 +265,8 @@ void on_edge_done(TxnIo&, IoId);          // 边沿读完成（rearm）：翻 kT
 | `txio::attach(DeviceSpec, events)` | 事务 | 启动/业务 | 打开 libperiphery 句柄挂接设备，返回 `DeviceId` |
 | `txio::read(dev, channel, reply)` | 事务 | 任意线程 | 组单代跑，读数以 `kTypeSensorSample` 投 `reply` |
 | `txio::command(cmd, reply)` | 事务 | 任意线程 | 组单代跑，完成以 `kTypeActuatorDone` 投 `reply` |
-| `txio::watch(dev, channel, period, reply)` | 事务 | 任意线程 | 周期订阅：04 `every` 到期触发代跑读，读数投 `reply` |
-| `txio::watch_edge(dev, reply)` | 事务 | 任意线程 | 事件型订阅（可 poll）：常驻读申请单，边沿以 `kTypeDeviceEvent` 投 `reply` |
+| `txio::watch(dev, channel, period, reply)` | 事务 | 任意线程 | 周期订阅：04 `every` 到期触发代跑读，事务型投 450，事件型投 452 |
+| `txio::watch_edge(dev, reply)` | 事务 | 任意线程 | 事件型订阅（可 poll）：常驻读申请单，边沿以 `kTypeDeviceEvent` 投 `reply`（二期，本期未落地） |
 | `txio::cancel(id)` | 事务 | 任意线程 | 撤订阅或在飞事务：模板作废（迟到走 `settle`） |
 | `stio::stop / txio::stop` | 各自 | 停机时 | 资源死（见规则"stop()"）；之后门面调用一律拒绝（`live`） |
 
@@ -297,17 +303,20 @@ flowchart LR
 
 ```cpp
 IoId txio::read(TxnIo& io, DeviceId dev, uint32_t ch, PipeId reply) {
-    return with(live(io),                                          // live
-                ticket(io.tickets, {.dev = dev, .reply = reply}, kOpTxIo,   // ticket：登记本单
-                       io.timer, 看门狗时长(dev), 超时模板),
-                defer(io.d),                                       // defer
-                [&](IoTicket& tk) {
-        return do_sample(io.devices[dev], ch);                     // 业务：阻塞读
+    IoTicket entry{.id = io.tickets.alloc_id(), .dev = dev, .reply = reply};
+    with(live(io),                                          // live
+         ticket(io.tickets, entry, kOpTxIo,                 // ticket：登记本单
+                &io.timer, 看门狗时长(dev), 超时模板),
+         defer(io.d),                                       // defer：本体提交线程池，with 立即返回
+         [&](IoTicket& tk) {
+        const auto sample = do_sample(io.devices[dev], ch); // 业务：阻塞读
+        finish_sample(io, tk.id, sample);                  // settle + 投 450
     });
+    return entry.id;                                        // 预置单号：defer 返回后仍可 cancel
 }
 ```
 
-事件型（`watch_edge`）不经代跑：常驻读申请单由 01 直接收割，边沿完成即 `kTypeDeviceEvent`，随即 `rearm` 重挂；不挂看门狗——等待是常态，不返回不是事故。
+`defer` 必须是最内层切面（紧邻本体），外层 `ticket` 的 enter 在提交前已同步完成；本体值捕获或只引用长生命周期对象。事件型（`watch_edge`）不经代跑：常驻读申请单由 01 直接收割，边沿完成即 `kTypeDeviceEvent`，随即 `rearm` 重挂；不挂看门狗——等待是常态，不返回不是事故。本期事件型先走 `watch` 轮询，`watch_edge` 留二期。
 
 ### 与 01/02/04 的对接
 
@@ -377,6 +386,6 @@ IoId id = txio::read（*io, 体温计，/*channel=*/0, 温度管道）;
 
 - **线程安全**：`stio`/`txio` 门面任意线程可调；采集/播放线程只碰自己的 `PcmStream` 与 02 数据面；事务侧账本一把锁多写单读（调用线程登记、inbox 消费线程销账）；libperiphery 句柄只在代跑线程用。
 - **生命周期**：数据面块视图走 `block`（02 语义照旧）；`IoTicket` 生死走 `ticket`，禁裸 `new/delete`；流线程 `jthread` RAII，`stop()` 时 join。
-- **错误拦截**：不写分支——错误源的归属与处置是 `ErrPolicy` 行（ALSA xrun 就地 `recover` + 计数 / ALSA 不可恢复置死 / libperiphery 负码翻 `ActuatorResult.status` 或置死，见 [../policy.md](../policy.md)）；`intercept` 切面查行，库错误不抛上层。
+- **错误拦截**：不写分支——错误源的归属与处置是 `ErrPolicy` 行（ALSA xrun 就地 `recover` + 计数 / ALSA 不可恢复置死 / libperiphery 负码翻 `ActuatorResult.status` 或置死，见 [../policy.md](../policy.md)）；`intercept` 切面查行，库错误不抛上层。事务读的瞬时失败当前丢弃并计数（`SensorSample` 无 status）；命令失败翻 `status`，不可恢复才置死。
 - **stop()**：停流停线程 → 撤订阅/看门狗 → 在飞事务标记取消、等结清 → 摘设备关句柄 → 注销 02 挂接；之后门面调用一律拒绝（`live`）。
 - **优化预留**：子进程直连（02）；播放侧环深度自适应；事件型设备绑核直入流式侧（反射预算收紧到 ms 级时启用）。

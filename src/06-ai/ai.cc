@@ -10,10 +10,12 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <thread>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 
+#include "trace.h"
 #include "with.h"
 
 namespace ai {
@@ -889,7 +891,22 @@ void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
     disp::post(ai.d, make_internal(kTypeAsrRunDone, kTypeAsrRunDone, ai.inbox, done));
 }
 
-void write_tts_chunks(Ai& ai, const TtsSpec& spec, const AudioFormat& native_format,
+constexpr auto     kTtsWriteRetry  = std::chrono::milliseconds(1);
+constexpr uint64_t kTtsWriteWaitNs = 5'000'000'000ull;   // 单帧等空位上限；到期计一次丢块并停本块
+
+// 环满时按背压重试：消费者（hub→dialog→05）继续取块后自动继续；
+// stop/取消/超时立即收口，避免 TTS 代跑线程无限阻塞。
+bool write_tts_frame(Ai& ai, TaskId task, std::span<const std::byte> frame) {
+    if (ai.deps.data_peer == 0) return false;
+    const uint64_t deadline = clock_ns() + kTtsWriteWaitNs;
+    while (!ipc::write_data(ai.ipc, ai.deps.data_peer, frame)) {
+        if (ai.stopped() || !ai.tasks.has(task) || clock_ns() >= deadline) return false;
+        std::this_thread::sleep_for(kTtsWriteRetry);
+    }
+    return true;
+}
+
+void write_tts_chunks(Ai& ai, TaskId task, const TtsSpec& spec, const AudioFormat& native_format,
                       const TtsBlock& block, uint32_t& next_sequence, int32_t& error) {
     auto converted = convert_pcm(block.pcm, native_format, spec.fmt);
     if (!converted) {
@@ -905,14 +922,17 @@ void write_tts_chunks(Ai& ai, const TtsSpec& spec, const AudioFormat& native_for
         meta.sequence = next_sequence++;
         meta.is_final = (block.is_final && i + 1 == chunks.size()) ? 1 : 0;
         std::vector<std::byte> packed = pack_tts_block(spec.route, meta, chunks[i]);
-        if (ai.deps.data_peer == 0 || !ipc::write_data(ai.ipc, ai.deps.data_peer, packed))
+        if (!write_tts_frame(ai, task, packed)) {
             ai.write_drops.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
 }
 
 void run_tts(Ai& ai, TaskId task, uint64_t ticket, std::string text, TtsSpec spec) {
     GateGuard guard{ai.deps.tts ? &ai.tts_gate : nullptr, ticket};
     if (!ai.tasks.has(task)) return;   // 排队期间被取消：不再白烧一次合成
+    const uint64_t drops_before = ai.write_drops.load(std::memory_order_relaxed);
     int32_t error = 0;
     if (!ai.deps.tts) {
         error = int32_t(AiErr::kEngine);
@@ -921,11 +941,18 @@ void run_tts(Ai& ai, TaskId task, uint64_t ticket, std::string text, TtsSpec spe
         uint32_t next_sequence = 0;
         auto emit = [&](TtsBlock&& block) -> bool {
             if (!ai.tasks.has(task)) return false;
-            write_tts_chunks(ai, spec, native_format, block, next_sequence, error);
+            write_tts_chunks(ai, task, spec, native_format, block, next_sequence, error);
             return error == 0 && ai.tasks.has(task);
         };
         auto result = ai.deps.tts->synthesize(sanitize_tts_text(text), spec, emit);
         if (error == 0 && !result) error = result.error();
+    }
+    if (doll::trace::enabled()) {
+        const uint64_t drops = ai.write_drops.load(std::memory_order_relaxed) - drops_before;
+        if (drops > 0)
+            doll::trace::markf("ai", "tts_drops", doll::trace::now_ns(), 0,
+                               "task=%llu drops=%llu", (unsigned long long)task,
+                               (unsigned long long)drops);
     }
     disp::post(ai.d, make_internal(kTypeTtsRunDone, kTypeTtsRunDone, ai.inbox,
                                    TtsRunDone{task, error}));

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # 下载 sherpa-onnx 动态库（可选测试模型）到 vendor/sherpa。
 # 用法：
-#   tools/fetch_sherpa.sh [--models] [--tts-model fanchen|aishell3|amy|all]
+#   tools/fetch_sherpa.sh [--models]
+#                         [--preset default|lite|all]
+#                         [--asr-model paraformer-small|zipformer-zh-en|zipformer-multi-zh|all]
+#                         [--tts-model fanchen|aishell3|amy|all]
 #
-# --models 默认取中文 fanchen-C；aishell3 为回退候选（原生 8 kHz），
-# amy 为英文回退。模型目录已被 .gitignore 忽略，不入库。
+# --models 默认取中文 paraformer-small + fanchen-C；--preset lite = zipformer-multi-zh + aishell3。
+# 显式 --asr-model / --tts-model（或对应 env）优先于 preset；各模型落独立目录，旧目录保留可切回。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,17 +17,27 @@ TAG="v${VERSION}"
 PROXY="${GH_PROXY-https://gh-proxy.com/}"
 
 DOWNLOAD_MODELS=0
-TTS_MODEL="${DOLL_SHERPA_TTS_MODEL:-fanchen}"
+PRESET="default"
+ASR_MODEL_NAME="${DOLL_SHERPA_ASR_MODEL:-}"
+TTS_MODEL="${DOLL_SHERPA_TTS_MODEL:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --models) DOWNLOAD_MODELS=1; shift ;;
+        --preset)
+            PRESET="${2:?--preset 需要参数：default|lite|all}"
+            shift 2
+            ;;
+        --asr-model)
+            ASR_MODEL_NAME="${2:?--asr-model 需要参数：paraformer-small|zipformer-zh-en|zipformer-multi-zh|all}"
+            shift 2
+            ;;
         --tts-model)
             TTS_MODEL="${2:?--tts-model 需要参数：fanchen|aishell3|amy|all}"
             shift 2
             ;;
         -h|--help)
-            sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -33,6 +46,24 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$PRESET" in
+    default) ;;
+    lite)
+        ASR_MODEL_NAME="${ASR_MODEL_NAME:-zipformer-multi-zh}"
+        TTS_MODEL="${TTS_MODEL:-aishell3}"
+        ;;
+    all)
+        ASR_MODEL_NAME="${ASR_MODEL_NAME:-all}"
+        TTS_MODEL="${TTS_MODEL:-all}"
+        ;;
+    *)
+        echo "未知 --preset：$PRESET（可选 default|lite|all）" >&2
+        exit 1
+        ;;
+esac
+ASR_MODEL_NAME="${ASR_MODEL_NAME:-paraformer-small}"
+TTS_MODEL="${TTS_MODEL:-fanchen}"
 
 fetch() {
     local url="$1"
@@ -63,7 +94,24 @@ if [[ "$DOWNLOAD_MODELS" == "1" ]]; then
     MODELS="$DEST/models"
     mkdir -p "$MODELS"
 
-    ASR_MODEL="sherpa-onnx-paraformer-zh-small-2024-03-09"
+    case "$ASR_MODEL_NAME" in
+        paraformer-small|sherpa-onnx-paraformer-zh-small-2024-03-09)
+            ASR_MODELS=("sherpa-onnx-paraformer-zh-small-2024-03-09") ;;
+        zipformer-zh-en|sherpa-onnx-zipformer-zh-en-2023-11-22)
+            ASR_MODELS=("sherpa-onnx-zipformer-zh-en-2023-11-22") ;;
+        zipformer-multi-zh|sherpa-onnx-zipformer-multi-zh-hans-2023-9-2)
+            ASR_MODELS=("sherpa-onnx-zipformer-multi-zh-hans-2023-9-2") ;;
+        all)
+            ASR_MODELS=("sherpa-onnx-paraformer-zh-small-2024-03-09"
+                        "sherpa-onnx-zipformer-zh-en-2023-11-22"
+                        "sherpa-onnx-zipformer-multi-zh-hans-2023-9-2")
+            ;;
+        *)
+            echo "未知 --asr-model：$ASR_MODEL_NAME（可选 paraformer-small|zipformer-zh-en|zipformer-multi-zh|all）" >&2
+            exit 1
+            ;;
+    esac
+
     case "$TTS_MODEL" in
         fanchen|vits-zh-hf-fanchen-C) TTS_MODELS=("vits-zh-hf-fanchen-C") ;;
         aishell3|vits-zh-aishell3)    TTS_MODELS=("vits-zh-aishell3") ;;
@@ -89,7 +137,9 @@ if [[ "$DOWNLOAD_MODELS" == "1" ]]; then
         tar xjf "$TMP/${name}.tar.bz2" -C "$MODELS"
     }
 
-    download_model asr-models "$ASR_MODEL"
+    for name in "${ASR_MODELS[@]}"; do
+        download_model asr-models "$name"
+    done
     for name in "${TTS_MODELS[@]}"; do
         download_model tts-models "$name"
     done

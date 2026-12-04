@@ -55,6 +55,30 @@ add_library(stio STATIC src/05-device-io/stio.cc)
 target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${ASOUND_LIB})
 target_include_directories(stio PRIVATE src/05-device-io)
 
+# 事务/事件设备（DeviceShell 注入缝；阻塞 ioctl 经 01 线程池代跑，看门狗挂 04）
+add_library(txio STATIC src/05-device-io/txio.cc)
+target_link_libraries(txio PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
+target_include_directories(txio PRIVATE src/05-device-io)
+
+# 05 可选真壳：c-periphery（无库时 default_device_factory 返回空，测试用 fake 注入）
+option(DOLL_WITH_PERIPHERY "Build txio libperiphery shell when c-periphery is found" ON)
+find_path(PERIPHERY_INCLUDE_DIR NAMES periphery/i2c.h i2c.h)
+find_library(PERIPHERY_LIB NAMES periphery)
+foreach(periphery_var PERIPHERY_INCLUDE_DIR PERIPHERY_LIB)
+    if(NOT ${periphery_var})
+        unset(${periphery_var} CACHE)
+    endif()
+endforeach()
+if(DOLL_WITH_PERIPHERY AND PERIPHERY_INCLUDE_DIR AND PERIPHERY_LIB)
+    target_sources(txio PRIVATE src/05-device-io/periphery_shell.cc)
+    target_compile_definitions(txio PRIVATE DOLL_WITH_PERIPHERY=1)
+    target_include_directories(txio PRIVATE ${PERIPHERY_INCLUDE_DIR})
+    target_link_libraries(txio PRIVATE ${PERIPHERY_LIB})
+    message(STATUS "05 devio: c-periphery shell enabled (${PERIPHERY_LIB})")
+else()
+    message(STATUS "05 devio: c-periphery shell disabled (fake/injected shells only)")
+endif()
+
 # 网络域（03：HTTP/1.1 明文客户端纯函数 + P2 连接状态机 / 02 RPC 对端半边）
 add_library(net03 STATIC src/03-net/http.cc src/03-net/net.cc src/03-net/rpc.cc
                         src/03-net/terminal.cc)
@@ -116,7 +140,8 @@ target_link_libraries(doll_wav PUBLIC doll_contracts stio)
 target_include_directories(doll_wav PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 
 add_library(doll_apps STATIC tools/apps/child_link.cc tools/apps/hub_relay.cc
-                             tools/apps/stio_events.cc)
+                             tools/apps/stio_events.cc tools/apps/sherpa_pick.cc
+                             tools/apps/ai_options.cc)
 target_link_libraries(doll_apps PUBLIC doll_contracts disp tmr ipc)
 target_include_directories(doll_apps PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/apps)
 

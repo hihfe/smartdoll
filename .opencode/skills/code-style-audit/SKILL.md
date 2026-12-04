@@ -2,12 +2,12 @@
 name: Code Style Audit
 description: 按四条规则审查代码风格并输出分级报告。当用户要求代码风格审查、提交前自查、PR 前检查或生成代码后自检时使用。触发词：代码风格审查、风格审计、提交前自查、PR 前检查、命名规范检查。
 metadata:
-  version: "2.1"
+  version: "2.2"
 ---
 
 # Skill: code-style-audit
 
-<class name="code-style-audit" version="2.1" level="standard">
+<class name="code-style-audit" version="2.2" level="standard">
 
 <knowledge>
 ## 知识库
@@ -40,7 +40,7 @@ metadata:
 <param name="rules" type="string[]" required="false" default="1,2,3,4" rule="规则编号子集；每项为 1–4"/>
 <param name="apply" type="boolean" required="false" default="false" rule="true 时仅在用户确认后修改已列问题"/>
 
-缺参：生成前必须提问到信息充足为止，不设问题数量上限；信息不足不得开始产出。只有用户明确说“直接生成/按推荐”时，才可写成显式假设并附待确认清单继续。`mode` 可从调用场景推断，推断结果在报告中注明。
+缺参策略：生成前必须完成参数获取与补充——先用已有信息推导，能推导的标注推导依据；不可推导且影响行为的必须提问到明确，否则标注假设并附待确认清单继续。提问不设上限，每轮 1–3 问；`mode` 可从调用场景推断，推断结果在报告中注明。
 </inputs>
 
 <context>
@@ -103,6 +103,9 @@ metadata:
 ## 逻辑链条
 
 <func name="audit" inputs="target,mode?,rules?,apply?" returns="StyleAuditReport">
+
+每步收口必须输出仪表盘：加粗关键行置顶（当前步骤、回退计数、fail/阻塞项），明细行用代码围栏框成方框（步骤链、下一步、约束）；过闸门、发生回退、交付前刷完整版，完整版含闸门与回退计数。
+
 <step n="0" name="intake">
 核对 target、mode、规则子集、apply 与验收标准；缺失或含糊就提问，直到能确定审什么、按哪些规则审，或用户明确授权假设。
 产物：信息清单（已确认 / 待确认）。
@@ -143,6 +146,8 @@ apply=true 时，等用户确认后只改已列问题，改完汇总；apply=fal
 - 必须改在前，建议改在后；同一文件的问题按行号升序。
 - 末尾统计：`必须改 X 项，建议改 Y 项`；无问题写“审查通过”。
 - 例外项（项目统一风格、第三方匈牙利接口）单独注明“按项目约定跳过规则 N”。
+
+每步收口输出仪表盘：当前步骤、已走步骤、下一步、活动约束；过闸门、发生回退、交付前输出完整版。
 </output>
 
 <checklist>
@@ -154,6 +159,7 @@ apply=true 时，等用户确认后只改已列问题，改完汇总；apply=fal
 - [ ] 报告先于修改；未经确认未改代码。
 - [ ] 无问题时明确写“审查通过”。
 - [ ] 例外项已注明规则号与依据。
+- [ ] 每步收口为「加粗关键行 + 围栏方框」仪表盘，gate/回退/交付前刷完整版。
 </checklist>
 
 <guards>

@@ -37,12 +37,12 @@ constexpr uint32_t kCapturePeriodFrames = 16;      // 16 帧 × 1ch × 16bit = 3
 constexpr size_t   kCaptureBlockBytes   = 32;
 constexpr size_t   kPlayBlockBytes      = 8;
 
-// 背压用例：一拍 4096B，64KiB 环约容 15 拍；喂 40 拍必溢出
+// 背压用例：一拍 4096B，1MiB 环约容 250 拍；喂 400 拍必溢出
 constexpr uint32_t kBackpressurePeriodFrames = 2048;
 constexpr size_t   kBackpressureBlockBytes   = 4096;
-constexpr int      kBackpressureFeedCount    = 40;
+constexpr int      kBackpressureFeedCount    = 400;
 
-// 并发对账：2000 拍 × 32B 帧 = 64000B < 64KiB 环容（丢块必为缺陷，不是背压）
+// 并发对账：2000 拍 × 32B 帧 = 64000B < 1MiB 环容（丢块必为缺陷，不是背压）
 constexpr int      kStressBlocks       = 2000;
 constexpr uint32_t kStressSeed         = 20261129;
 constexpr uint32_t kStressPeriodFrames = 4;        // 4 帧 × 1ch × 16bit = 8B
@@ -219,7 +219,7 @@ TEST_CASE("05：满环背压 dropped>0，release 后恢复投递", "[05]") {
     };
     auto expect_drop_then_resume = [](const Fx& fx) {
         REQUIRE(fx.h->peers_up);
-        INFO("背压观测：喂 " << kBackpressureFeedCount << " 拍，环约容 15 拍，dropped 应 >0");
+        INFO("背压观测：喂 " << kBackpressureFeedCount << " 拍，环约容 250 拍，dropped 应 >0");
         REQUIRE(fx.dropped > 0);
         REQUIRE(fx.drained > 0);
         const auto diff = first_diff(fx.resumed, fx.marker);
@@ -644,11 +644,54 @@ TEST_CASE("05：采集→环→拉取 2000 拍并发对账（seed=20261129，无
         INFO("首个错序/错内容下标=" << fx.first_bad
              << "（哨兵=" << std::numeric_limits<size_t>::max() << "）");
         REQUIRE(fx.first_bad == std::numeric_limits<size_t>::max());
-        INFO("容量核对：" << kStressBlocks << " 拍 × 32B 帧 = 64000B < 64KiB 环容，丢块应为 0");
+        INFO("容量核对：" << kStressBlocks << " 拍 × 32B 帧 = 64000B < 1MiB 环容，丢块应为 0");
         REQUIRE(fx.dropped == 0);
     };
 
     auto fx = build_pull_consumer_stream();
     run_feed_and_drain_concurrently(*fx);
     expect_all_blocks_in_order(*fx);
+}
+
+TEST_CASE("05：采集不可恢复错误置死 + 403，之后 start 拒绝", "[05]") {
+    struct Fx {
+        std::unique_ptr<StioHarness> h;
+        std::shared_ptr<FakePcmShell> shell;
+        DeviceId id = 0;
+        bool got_dead = false;
+        bool got_xrun = false;
+        bool started_after = true;
+        bool dead_info = false;
+    };
+
+    auto build_capture_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<StioHarness>();
+        const StreamSpec spec = make_spec(kCapture, kCapturePeriodFrames);
+        fx->shell = std::make_shared<FakePcmShell>(spec);
+        auto shell = fx->shell;
+        fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
+                              [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
+        return fx;
+    };
+    auto run_fatal_read = [](Fx& fx) {
+        stio::start(*fx.h->io, fx.id);
+        fx.shell->fail_next_read(-ENODEV);
+        fx.got_dead = fx.h->box.wait_type(kTypeDeviceDead, kDeliveryWait);
+        fx.got_xrun = fx.h->box.count(kTypeStreamXrun) != 0;
+        fx.started_after = stio::start(*fx.h->io, fx.id);
+        if (auto info = stio::stream_info(*fx.h->io, fx.id)) fx.dead_info = info->dead;
+    };
+    auto expect_device_dead = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.id != 0);
+        REQUIRE(fx.got_dead);
+        REQUIRE_FALSE(fx.got_xrun);
+        REQUIRE_FALSE(fx.started_after);
+        REQUIRE(fx.dead_info);
+    };
+
+    auto fx = build_capture_stream();
+    run_fatal_read(*fx);
+    expect_device_dead(*fx);
 }

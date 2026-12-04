@@ -112,6 +112,21 @@ struct Backoff {
     uint64_t interval_ns;   // 该档等待间隔；末行 = 封顶行，此后恒取本行、不再翻倍
 };
 
+// ===== 05 设备 IO 的单据与错误行 =====
+
+// 事务单：看门狗默认 500ms（DeviceSpec.watchdog_ns 可按设备覆写），超时置死设备 + 403
+inline constexpr OpPolicy kOpTxIo{OpKind::kTxIo, TimeoutSrc::kSpec, 500'000'000,
+                                  OpTimeoutAct::kKillDevice, OpLateAct::kDropCount};
+// 事件型订阅：等待是常态，不挂超时；取消/迟到丢弃计数
+inline constexpr OpPolicy kOpEventIo{OpKind::kEventIo, TimeoutSrc::kNone, 0,
+                                     OpTimeoutAct::kNone, OpLateAct::kDropCount};
+
+// 05 设备错误行：xrun 就地恢复，不可恢复/设备死亡置死，事务失败翻进 ActuatorResult.status
+inline constexpr ErrPolicy kErrAlsaXrun{ErrSource::kAlsaXrun, ErrLayer::kDevice, ErrAction::kRecover};
+inline constexpr ErrPolicy kErrAlsaFatal{ErrSource::kAlsaFatal, ErrLayer::kDevice, ErrAction::kKill};
+inline constexpr ErrPolicy kErrPeriphOpFail{ErrSource::kPeriphOpFail, ErrLayer::kDevice, ErrAction::kFillStatus};
+inline constexpr ErrPolicy kErrPeriphDead{ErrSource::kPeriphDead, ErrLayer::kDevice, ErrAction::kKill};
+
 // ===== 机制三：编译期审查套件 =====
 
 // 号段注册表：[lo, hi)；模块号 × 100，kBiz ≥ 1000

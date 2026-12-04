@@ -2,12 +2,12 @@
 name: Architecture Analysis
 description: 分析架构与模块划分，或评审新设计方案，按十条规则输出分级报告与决策点。当用户要求架构审查、依赖分析、模块划分评审，或新系统设计前要方案取舍时使用。触发词：架构分析、架构审查、模块划分、依赖方向、设计评审、技术选型。
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Skill: architecture-analysis
 
-<class name="architecture-analysis" version="1.0" level="standard">
+<class name="architecture-analysis" version="1.1" level="standard">
 
 <knowledge>
 ## 知识库
@@ -40,7 +40,7 @@ metadata:
 <param name="depth" type="string" required="false" default="module" rule="module、system、dependency 三选一"/>
 <param name="constraints" type="string[]" required="false" default="[]" rule="语言、平台、性能、兼容性等边界"/>
 
-缺参：生成前必须提问到信息充足为止，不设问题数量上限；信息不足不得开始产出。只有用户明确说“直接生成/按推荐”时，才可写成显式假设并附待确认清单继续。
+缺参策略：生成前必须完成参数获取与补充——先用已有信息推导，能推导的标注推导依据；不可推导且影响行为的必须提问到明确，否则标注假设并附待确认清单继续。提问不设上限，每轮 1–3 问。
 </inputs>
 
 <context>
@@ -58,6 +58,9 @@ metadata:
 ## 逻辑链条
 
 <func name="run" inputs="target,mode?,depth?,constraints?" returns="ArchitectureReport">
+
+每步收口必须输出仪表盘：加粗关键行置顶（当前步骤、回退计数、fail/阻塞项），明细行用代码围栏框成方框（步骤链、下一步、约束）；过闸门、发生回退、交付前刷完整版，完整版含闸门与回退计数。
+
 <step n="0" name="intake">
 核对 target、mode、评审范围、约束与验收标准；入口不确定或信息不足就提问，直到能确定审计还是设计评审，或用户明确授权假设。
 产物：信息清单（已确认 / 待确认）。
@@ -99,6 +102,8 @@ metadata:
 3. 问题清单：`【必须改】 file:line — 违反规则 N：问题` + 建议；建议改同格式。
 4. 决策点：备选项、依据、代价、推荐项与确认状态。
 5. 统计：`必须改 X 项，建议改 Y 项，待确认决策 Z 个；无问题写“架构审查通过”。`
+
+每步收口输出仪表盘：当前步骤、已走步骤、下一步、活动约束；过闸门、发生回退、交付前输出完整版。
 </output>
 
 <checklist>
@@ -111,6 +116,7 @@ metadata:
 - [ ] 所有决策点都提问并经用户确认，未自行拍板。
 - [ ] 报告先于修改，未经确认未改代码。
 - [ ] 无问题时明确写“架构审查通过”。
+- [ ] 每步收口为「加粗关键行 + 围栏方框」仪表盘，gate/回退/交付前刷完整版。
 </checklist>
 
 <guards>

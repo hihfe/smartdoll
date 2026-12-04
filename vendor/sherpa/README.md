@@ -20,6 +20,14 @@ v1.12.14 仍支持 `data_dir` + 文本直入，适配层零额外依赖；升级
 tools/fetch_sherpa.sh              # 只取动态库（约 27MB 压缩包）
 tools/fetch_sherpa.sh --models     # 另取 ASR + 默认中文 TTS（fanchen-C）
 
+# 轻量档一次取齐：ASR zipformer-multi-zh + TTS aishell3（显式 --asr-model/--tts-model 可覆盖）
+tools/fetch_sherpa.sh --models --preset lite
+
+# ASR 换模型族（各落独立目录，原 paraformer 目录保留）
+tools/fetch_sherpa.sh --models --asr-model zipformer-multi-zh   # 中文 transducer
+tools/fetch_sherpa.sh --models --asr-model zipformer-zh-en      # 中英 transducer
+tools/fetch_sherpa.sh --models --asr-model all                  # 三种 ASR 全取
+
 # 需要回退候选时再显式指定
 tools/fetch_sherpa.sh --models --tts-model aishell3   # 中文回退，原生 8 kHz
 tools/fetch_sherpa.sh --models --tts-model amy        # 英文回退
@@ -41,6 +49,20 @@ tools/fetch_sherpa.sh --models --tts-model all        # 三个 TTS 全取
 > fanchen-C 的模型元数据带 `jieba=1`，**必须同时给 `dict_dir`**（压缩包内的 `dict/`），
 > 否则 sherpa 报 `Please provide --vits-dict-dir for Chinese TTS models using jieba`。
 > `SherpaTtsConfig` 已支持 `lexicon` / `dict_dir`，P0 冒烟已验证。
+
+## 模型族与档位（装配侧）
+
+`doll-ai` 按 `--asr-dir` 目录内容自动探测模型族（`--asr-type` / `DOLL_SHERPA_ASR_TYPE`
+可强制覆盖）；TTS 按目录内 `vits-*.onnx` 自动装配。**旧目录行为不变，全部保留可切回**：
+
+| 档位 | ASR 目录内文件 | 装配结果 |
+|---|---|---|
+| paraformer（默认） | `model.int8.onnx` + `tokens.txt` | `model_type=paraformer` |
+| transducer（zipformer） | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | `model_type=transducer`，同族 int8 优先 |
+| zipformer-ctc | `model*.onnx` + `tokens.txt` | `--asr-type zipformer_ctc` 显式指定 |
+
+TTS 侧同一模型族内 **int8 优先**（板端内存），`lexicon.txt` / `dict/` / `espeak-ng-data/`
+按存在与否自动带上。换档只需把 `--asr-dir` / `--tts-dir` 指向新目录；切回旧档指回原目录即可。
 
 不设置环境变量时真机用例 SKIP；设置了但模型或 WAV 缺失会失败。
 

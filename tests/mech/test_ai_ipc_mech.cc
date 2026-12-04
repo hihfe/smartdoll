@@ -47,7 +47,7 @@ constexpr size_t kBlockSamples = 8;            // 8 × 2B = 16B/拍
 constexpr size_t kStressStreams = 4;
 constexpr size_t kStressBlocksPerStream = 1000;
 constexpr uint32_t kStressSeed = 20261130;
-constexpr size_t kBadBlockCount = 3000;        // 40B/块 > 64KiB 环，必须 release 才能写完
+constexpr size_t kBadBlockCount = 30000;       // 40B/块 > 1MiB 环，必须 release 才能写完
 constexpr size_t kRpcThreads = 64;
 constexpr size_t kRpcPerThread = 4;
 

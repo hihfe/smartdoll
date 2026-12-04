@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <any>
+#include <cerrno>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -322,4 +323,33 @@ TEST_CASE("05：attach 开壳失败返回 0 且不登记流", "[05]") {
     auto fx = build_facade_resources();
     run_attach_with_failing_factory(*fx);
     expect_attach_rejected(*fx);
+}
+
+TEST_CASE("05：流式错误分类——xrun 自愈、设备消失置死、EINTR 重试", "[05]") {
+    struct Fx {
+        stio::PcmErrorAction eintr{};
+        stio::PcmErrorAction epipe{};
+        stio::PcmErrorAction enodev{};
+        stio::PcmErrorAction eio{};
+    };
+
+    auto build_error_codes = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_classify = [](Fx& fx) {
+        fx.eintr = stio::pcm_error_action(-EINTR);
+        fx.epipe = stio::pcm_error_action(-EPIPE);
+        fx.enodev = stio::pcm_error_action(-ENODEV);
+        fx.eio = stio::pcm_error_action(-EIO);
+    };
+    auto expect_actions = [](const Fx& fx) {
+        REQUIRE(fx.eintr == stio::PcmErrorAction::kRetry);
+        REQUIRE(fx.epipe == stio::PcmErrorAction::kXrun);
+        REQUIRE(fx.enodev == stio::PcmErrorAction::kFatal);
+        REQUIRE(fx.eio == stio::PcmErrorAction::kXrun);
+    };
+
+    auto fx = build_error_codes();
+    run_classify(*fx);
+    expect_actions(*fx);
 }

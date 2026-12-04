@@ -2,12 +2,12 @@
 name: Code Testing
 description: 为代码编写测试或审查测试质量，按十条规则逐项执行。当用户要求写测试、评审既有测试、修 bug 后补回归测试，或为并发代码设计压力用例时使用。触发词：写测试、测试审查、回归测试、并发测试、测试用例设计。
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Skill: code-testing
 
-<class name="code-testing" version="1.0" level="standard">
+<class name="code-testing" version="1.1" level="standard">
 
 <knowledge>
 ## 知识库
@@ -39,7 +39,7 @@ metadata:
 <param name="language" type="string" required="false" default="从代码推断" rule="测试语言或框架"/>
 <param name="constraints" type="string[]" required="false" default="[]" rule="构建命令、超时上限、并发规模等限制"/>
 
-缺参：生成前必须提问到信息充足为止，不设问题数量上限；信息不足不得开始产出。只有用户明确说“直接生成/按推荐”时，才可写成显式假设并附待确认清单继续。
+缺参策略：生成前必须完成参数获取与补充——先用已有信息推导，能推导的标注推导依据；不可推导且影响行为的必须提问到明确，否则标注假设并附待确认清单继续。提问不设上限，每轮 1–3 问。
 </inputs>
 
 <context>
@@ -56,6 +56,9 @@ metadata:
 ## 逻辑链条
 
 <func name="run" inputs="target,mode?,language?,constraints?" returns="TestReport">
+
+每步收口必须输出仪表盘：加粗关键行置顶（当前步骤、回退计数、fail/阻塞项），明细行用代码围栏框成方框（步骤链、下一步、约束）；过闸门、发生回退、交付前刷完整版，完整版含闸门与回退计数。
+
 <step n="0" name="intake">
 核对 target、mode、测试结构规范与验收标准；缺失或含糊就提问，直到能确定测什么、按什么结构写，或用户明确授权假设。
 产物：信息清单（已确认 / 待确认）。
@@ -94,6 +97,8 @@ write/regression：按 `references/rules.md` 规则 1–10 写测试并登记到
 4. 假绿检查：关键用例的变红/恢复记录。
 5. 审查表（audit 模式）：`[标签] file:line — 违反规则 N：问题` + 建议；标签取值：`[一测一事] [易读] [并发] [确定性] [隔离] [边界] [失败信息] [回归] [数据] [命名]`。
 6. 统计：`新增测试 X 条，审查出需改 Y 项；无问题写“测试审查通过”。`
+
+每步收口输出仪表盘：当前步骤、已走步骤、下一步、活动约束；过闸门、发生回退、交付前输出完整版。
 </output>
 
 <checklist>
@@ -106,6 +111,7 @@ write/regression：按 `references/rules.md` 规则 1–10 写测试并登记到
 - [ ] 并发用例有大数量、固定种子、完整性对账与期限等待。
 - [ ] 关键用例做过假绿检查，回归用例能复现原 bug。
 - [ ] 测试结构遵循项目约定，已登记到构建系统。
+- [ ] 每步收口为「加粗关键行 + 围栏方框」仪表盘，gate/回退/交付前刷完整版。
 </checklist>
 
 <guards>

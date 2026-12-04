@@ -15,7 +15,8 @@
 namespace ipc {
 
 // 数据面环默认容量：每对进程、每方向一条（跨进程由建环方按此尺寸 memfd 落盘）
-inline constexpr size_t kRingBytes = 1u << 16;   // 64 KiB
+// 1 MiB ≈ 32 s 的 16k/mono/16bit PCM：覆盖 TTS 单句最长音频，避免瞬时爆发写满即丢块。
+inline constexpr size_t kRingBytes = 1u << 20;
 
 // 环方向：tx = 本端写、对端读；rx = 对端写、本端读（跨进程后写者不是读者）
 enum class RingDir : uint8_t { kTx, kRx };

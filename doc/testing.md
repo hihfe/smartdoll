@@ -43,6 +43,37 @@ TEST_CASE("用例名", "[tag]") {
 11. **注释只留语义**：解释 why 与原理的留（哨兵初值为何反置、断言值的来历、时序/白盒步骤、原测试的业务注释、编译器规则的取舍依据）；与函数名、代码重复的说明删——名字和结构说得清的不写。
 12. **外部依赖用例**：真机引擎、模型文件、网络等外部依赖用例打 `[integration]` 标签，未配置环境时 `SKIP`；无外部依赖的机器上整套测试必须全绿，集成用例不得成为默认构建的硬门槛。
 
+## 集成测试（真机 / 真 LLM）
+
+真机与真 LLM 用例在 CTest 里打 `integration` 标签，未配置环境时以 77 退出（CTest SKIP）；环境给齐但运行失败按失败处理，不得静默回落到 mock。
+
+| 环境变量 | 用途 | 说明 |
+|---|---|---|
+| `DOLL_SHERPA_ASR_DIR` | 真机 ASR | paraformer 模型目录 |
+| `DOLL_SHERPA_TTS_DIR` | 真机 TTS | VITS 模型目录 |
+| `DOLL_LLM_URL` | 真 LLM | 已可访问的 OpenAI 兼容地址 |
+| `DOLL_LLM_MODEL` | 真 LLM | 默认 `deepseek-chat` |
+| `DOLL_LLM_API_KEY` | 真 LLM | 由 06 填入 `Authorization`；反代注入时可缺省 |
+| `DOLL_LLM_UPSTREAM` | 真 LLM | 不给 `DOLL_LLM_URL` 时，脚本自动拉起 `tools/llm_proxy.py` |
+| `DOLL_E2E_ENGINE` | 真 LLM 冒烟 | 默认 `real`；`mock` 只隔离验证 LLM |
+| `DOLL_E2E_TIMEOUT` | 真 LLM 冒烟 | hub 超时秒数，默认 240 |
+
+```bash
+# 默认/CI：无外部依赖，集成用例自动 SKIP
+ctest --test-dir build -LE integration --output-on-failure
+
+# 只真 ASR/TTS
+ctest --test-dir build -L sherpa --output-on-failure
+
+# 确定性 LLM 线格式：本地假上游，真实 HTTP/SSE，不需要外网
+ctest --test-dir build -R e2e_dialog_llm_wire --output-on-failure
+
+# 真 LLM（默认同时跑真 sherpa）
+ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
+```
+
+`e2e_dialog_llm_wire` 用 `tests/e2e/fake_llm_server.py` 校验 Authorization、model 与最后一条 user 消息，并断言脚本回复的字节数确实进入 `turn_archived`，从而证明 06→02→03 走的是真实 HTTP/SSE，而不是 03 进程内 mock。
+
 ## 改写示例（改前 → 改后）
 
 ```cpp

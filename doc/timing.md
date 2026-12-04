@@ -46,6 +46,7 @@ DOLL_TRACE=1 ./build/tools/doll-hub \
 | `ai` | `asr_ready` | AI 进程启动后 ASR 模型加载完成 |
 | `ai` | `tts_ready` | TTS 模型加载完成（相对 AI 启动累计） |
 | `ai` | `engines_ready` | mock 引擎装配完成（真机用上面两条） |
+| `ai` | `tts_drops` | TTS 写环丢块计数；正常为 0，非 0 说明背压重试后仍失败 |
 | `dlg` | `speech_begin` | 收到 510，用户开始说话 |
 | `dlg` | `speech_end` | 收到 511，一句结束；`+` 为这句话时长 |
 | `dlg` | `asr_final` | 收到 512；`+` 为句尾→识别终稿（ASR 延迟） |
@@ -65,6 +66,7 @@ DOLL_TRACE=1 ./build/tools/doll-hub \
 - **ASR 慢不慢**看 `asr_final` 的 `+`；真机 paraformer-small 通常几十毫秒。
 - **TTS 慢不慢**看 `tts_first_pcm` 的 `+`；VITS 非流式，首块时间≈整句合成时间。
 - **模型加载**看 `asr_ready` / `tts_ready`；常驻运行时只发生一次。
+- **TTS 截断**先看 `tts_drops`：非 0 表示写环背压重试后仍丢块，检查消费端（hub/dialog/05）是否停摆。
 - **总时长**看 `hub done`；`e2e` 脚本还会额外打印 `e2e ... total`。
 
 ## 实现位置

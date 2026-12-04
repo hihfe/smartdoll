@@ -58,6 +58,33 @@ for step in asr_ready tts_ready speech_begin asr_final llm_first tts_request tts
         exit 1
     fi
 done
+
+# 只有显式给了 DOLL_LLM_URL 才是真 LLM；否则 hub 让 03 回脚本 SSE，避免把 mock 当成真链路。
+if [[ -n "${DOLL_LLM_URL:-}" ]]; then
+    if ! grep -qE "dlg llm_done" "$TRACE"; then
+        echo "e2e_dialog_real: missing trace step llm_done for real LLM" >&2
+        exit 1
+    fi
+    python3 - "$TRACE" <<'PY'
+import re
+import sys
+
+trace_path = sys.argv[1]
+with open(trace_path, encoding="utf-8", errors="replace") as source:
+    trace = source.read()
+
+matches = re.findall(r"dlg turn_archived[^\n]*status=(-?\d+) heard=(\d+) reply=(\d+)", trace)
+assert matches, "no turn_archived trace line"
+status, heard, reply = map(int, matches[-1])
+assert status == 0, f"turn status={status}, expected 0 (LLM fallback or error)"
+assert heard > 0, "ASR heard text is empty"
+assert reply > 0, "LLM reply is empty"
+print(f"e2e real llm ok: heard={heard} reply={reply}")
+PY
+else
+    echo "e2e_dialog_real: LLM=mock (DOLL_LLM_URL not set)"
+fi
+
 echo "e2e real total $(( (END_NS - START_NS) / 1000000 )) ms"
 
 python3 - "$OUT_DIR/reply-real.wav" <<'PY'
