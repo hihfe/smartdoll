@@ -1,7 +1,7 @@
 # 01 事件后端：io_uring → epoll 回退设计
 
 > 状态：设计 v0.1 · 2026-12-04
-> 关联：[plan-epoll-backend.md](./plan-epoll-backend.md)、[modules/01-dispatcher.md](./modules/01-dispatcher.md)、[with.md](./with.md)
+> 关联：[plan-epoll-backend.md](./plans/plan-epoll-backend.md)、[modules/01-dispatcher.md](./modules/01-dispatcher.md)、[with.md](./with.md)
 > 目标板：i.MX6ULL（Linux 4.19，io_uring 不可用）
 
 ---
@@ -49,7 +49,7 @@ submit_and_wait(1)                     阻塞等至少一个完成
 - 不改 01 以上契约与业务模块。
 - 不做 poll/select 等第三个后端。
 - 不做 io_uring 高级特性（multishot、fixed files、registered buffers）。
-- 不解决 C++23 工具链（交叉编译见 [plan-epoll-backend.md](./plan-epoll-backend.md) P5）。
+- 不解决 C++23 工具链（交叉编译见 [plan-epoll-backend.md](./plans/plan-epoll-backend.md) P5）。
 - 不重构管道、线程池、背压。
 
 ---
@@ -364,7 +364,7 @@ DOLL_DISP_BACKEND=epoll ctest --test-dir build -j
 | 阶段 | 状态 |
 |---|---|
 | 设计文档 | ✅ 本文 |
-| 计划表 | ✅ [plan-epoll-backend.md](./plan-epoll-backend.md) |
+| 计划表 | ✅ [plan-epoll-backend.md](./plans/plan-epoll-backend.md) |
 | P1 后端抽象 | ⬜ 待实现 |
 | P2 epoll 后端 | ⬜ 待实现 |
 | P3 fd 生命周期 | ⬜ 待实现（`cancel_fd` 调用点） |
@@ -372,4 +372,4 @@ DOLL_DISP_BACKEND=epoll ctest --test-dir build -j
 | P5 交叉编译 | ⬜ |
 | P6 上板冒烟 | ⬜ |
 
-> 本轮只保留文档：代码草稿未提交、已按约定回退，工作区仅 `doc/` 改动。实现从计划表 P1 开始，验收口径见 §12 与 [plan-epoll-backend.md](./plan-epoll-backend.md)。
+> 本轮只保留文档：代码草稿未提交、已按约定回退，工作区仅 `doc/` 改动。实现从计划表 P1 开始，验收口径见 §12 与 [plan-epoll-backend.md](./plans/plan-epoll-backend.md)。

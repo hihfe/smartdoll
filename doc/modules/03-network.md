@@ -13,7 +13,7 @@
 5. **编解码与投递**：终端 `MessageHeader`/`MessageBody` ↔ `Frame`（nlohmann/json）；语音不进 JSON——元数据 + PCM 打包 `NetVoiceBlock` 走 02 数据面；入站翻语义事件（200–299）投登记管道，出站按 `target` 投对应终端。
 6. **错误与背压**：两层错误语义（01 拦传输层 → 03 归纳连接状态）；发送失败即销账；语音块丢旧留新 + 计数，文本块/消息/状态关键阻塞。
 
-**不负责**：LLM/ASR/TTS 协议语义（归 06——ASR/TTS 是本地推理（sherpa-onnx）不经本层，LLM 只经本层收发字节）；路由/转发决策（归 M2，不上线格式、不进本层）；本地声卡 IO（05）；01/02/04/05 机制本体；TLS（归本地反代终结，本层只说明文，见规则"优化预留"）。HTTP/1.1 **明文客户端**不再是二期：连接与传输帧（状态行/头、chunked、体边界、keep-alive、读空闲超时）随一期落地，报文语义（请求体 JSON、SSE 断句、`[DONE]`、错误映射）仍归 06——归属与迁移见 [../plan-llm-http-boundary.md](../plan-llm-http-boundary.md)。
+**不负责**：LLM/ASR/TTS 协议语义（归 06——ASR/TTS 是本地推理（sherpa-onnx）不经本层，LLM 只经本层收发字节）；路由/转发决策（归 M2，不上线格式、不进本层）；本地声卡 IO（05）；01/02/04/05 机制本体；TLS（归本地反代终结，本层只说明文，见规则"优化预留"）。HTTP/1.1 **明文客户端**不再是二期：连接与传输帧（状态行/头、chunked、体边界、keep-alive、读空闲超时）随一期落地，报文语义（请求体 JSON、SSE 断句、`[DONE]`、错误映射）仍归 06——归属与迁移见 [../plans/plan-llm-http-boundary.md](../plans/plan-llm-http-boundary.md)。
 
 ## 线格式（终端协议）
 
@@ -319,7 +319,7 @@ sequenceDiagram
 
 ### HTTP 客户端流水线（kHttpStream，一期明文）
 
-归属：**连接与传输帧**（DNS、socket、connect、读写、状态行/头、chunked、体边界、keep-alive、重连、读空闲超时）归 03；**报文语义**（请求体 JSON、SSE 断句、`[DONE]`、增量解析、错误映射）归 06。TLS 归本地反代，本层不引 OpenSSL。决策见 [../plan-llm-http-boundary.md](../plan-llm-http-boundary.md)。
+归属：**连接与传输帧**（DNS、socket、connect、读写、状态行/头、chunked、体边界、keep-alive、重连、读空闲超时）归 03；**报文语义**（请求体 JSON、SSE 断句、`[DONE]`、增量解析、错误映射）归 06。TLS 归本地反代，本层不引 OpenSSL。决策见 [../plans/plan-llm-http-boundary.md](../plans/plan-llm-http-boundary.md)。
 
 ```text
 事件顺序（每连接串行）：

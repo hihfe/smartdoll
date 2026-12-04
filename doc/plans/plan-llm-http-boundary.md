@@ -3,14 +3,14 @@
 > 状态：已完成 · 2026-12-03（P0–P4；真 LLM 已用 DeepSeek + 本地 TLS 反代实测通过）
 > 范围：**边界迁移**——把 `src/06-ai/llm_http.cc` 的 socket/连接/HTTP 传输半边收进 03 网络模块，06 只保留请求体语义、SSE 断句与增量解析
 > 非范围：TLS（仍归本地反代）、连接池/多路复用、LLM 方言扩展、长期记忆、M2 重试策略、HTTP/2、重定向/1xx
-> 关联：`doc/modules/03-network.md`、`doc/modules/06-ai.md`、`doc/plan-llm-interface.md`（前序接口层计划）
+> 关联：`doc/modules/03-network.md`、`doc/modules/06-ai.md`、`doc/plans/plan-llm-interface.md`（前序接口层计划）
 
 ---
 
 ## 0. 摘要
 
 1. **归属结论**：HTTP 的**连接与传输帧**（DNS、socket、connect、读写、状态行/头、chunked、keep-alive、重连、读超时）归 **03 网络**；**报文语义**（请求体 JSON、SSE 断句、`[DONE]`、增量解析、错误映射）归 **06 AI**。
-2. **现状问题**：`src/06-ai/llm_http.cc` 两半都做了。这不是“架构认为该归 AI”，而是 03 未落地时为了让真 LLM 先跑通而做的临时全栈件（`include/ai.h:5-7`、`doc/plan-llm-interface.md:6,140`）。
+2. **现状问题**：`src/06-ai/llm_http.cc` 两半都做了。这不是“架构认为该归 AI”，而是 03 未落地时为了让真 LLM 先跑通而做的临时全栈件（`include/ai.h:5-7`、`doc/plans/plan-llm-interface.md:6,140`）。
 3. **迁移路径**：先落 03 的 HTTP 客户端能力，再把 06 切到 03 的 net 门面，最后删除 06 的 socket/线程代码与 `LlmTransport` 端口。
 4. **关键新契约**：03 新增 `kHttpStream` 连接形、`send_http` 门面原语、`206 HttpHead` 与 `207 TextEnd` 事件、`NetErr` 错误码。
 5. **估算**：约 8–12 人日（03 落地 5–7，06 切换与测试改造 2–3，文档与回归 1–2）。
@@ -198,7 +198,7 @@ bool   close_conn(Net&, ConnId);
 | P0.1 | 03 契约 | `include/net.h` | `kHttpStream`、`HttpRequestSpec`/`HttpHead`/`NetTextEnd`、206/207、`NetErr`、`send_http` | 编译通过；策略行新增 |
 | P0.2 | 06 契约 | `include/ai.h` | ~~删 `LlmTransport`/`make_http_llm`/`LlmHttpConfig`~~ **改为只增不删**（2026-12-02 用户确认）：增 `Net*`/`LlmEndpoint`；三件套退役推迟到 P3（删除会连带 P3 全部改造并打破测试，与 P0「编译通过」验收冲突） | 编译通过；既有测试零破坏 |
 | P0.3 | 文档同步 | `doc/modules/03-network.md` | “HTTP 二期”改为“一期明文 HTTP 客户端”；补事件 206/207、`NetErr`、不重放规则 | 文档无矛盾 |
-| P0.4 | 文档同步 | `doc/modules/06-ai.md`、`doc/plan-llm-interface.md` | “经 03 文本流”改为“经 03 HTTP 文本流”；`LlmTransport` 退役；决策表补传输归属 | 文档无矛盾 |
+| P0.4 | 文档同步 | `doc/modules/06-ai.md`、`doc/plans/plan-llm-interface.md` | “经 03 文本流”改为“经 03 HTTP 文本流”；`LlmTransport` 退役；决策表补传输归属 | 文档无矛盾 |
 
 ### P1 · 03 纯函数与 HTTP 状态机（2–3 人日）
 
@@ -233,7 +233,7 @@ bool   close_conn(Net&, ConnId);
 | P4.1 | 真反代 e2e | caddy 反代 + 真 key + `--engine real --llm-url` | 回复随提问变化；首增量 20s 内不误杀 |
 | P4.2 | 断连/取消 | 反代中途 kill；说话期 barge-in | 在飞任务 `LlmDone(kBroken)`；取消后不再投事件 |
 | P4.3 | 回归 | `ctest --test-dir build` 全量 | 既有测试零破坏；新增全绿 |
-| P4.4 | 文档收尾 | README 进度、测试数、`doc/plan-llm-interface.md` 决策记录 | 文档与代码一致 |
+| P4.4 | 文档收尾 | README 进度、测试数、`doc/plans/plan-llm-interface.md` 决策记录 | 文档与代码一致 |
 
 ---
 
