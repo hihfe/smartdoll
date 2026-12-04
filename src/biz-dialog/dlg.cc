@@ -4,6 +4,7 @@
 // 数据面换封：入站带 hub 角色标签（relay.h），出站由对话进程打目标角色标签；
 // 无标签的入站块按负载形状兜底识别（进程内测试用）。
 #include "dlg_internal.h"
+#include "log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -286,6 +287,8 @@ void archive_turn(Dialog& g, DialogSession& s, int32_t status) {
     turn.reply = s.reply;
     turn.status = status;
     turn.t_ns = clock_ns();
+    doll::log::markf("dlg", "turn_archived", "turn=%u status=%d heard=%zu reply=%zu",
+                     turn.turn_seq, int(status), turn.heard.size(), turn.reply.size());
     if (doll::trace::enabled()) {
         const uint64_t now = doll::trace::now_ns();
         const uint64_t since = s.timing.asr_final ? s.timing.asr_final : s.timing.speech_begin;

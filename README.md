@@ -177,6 +177,10 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下四个脚本
 默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
 
+加 `DOLL_LOG_FILE=/tmp/doll.log` 可把关键信息（错误收口、断连、重连、定时到期、轮次归档、
+进程退出）写入日志文件，四进程共用一个文件、行不撕裂；不设则零输出，详见
+[doc/log.md](doc/log.md)。
+
 ### 真 LLM（本地反代 + 03 HTTP 客户端）
 
 TLS 由本地反代终结，03/06 只对 `http://127.0.0.1:8080` 说明文 HTTP。DeepSeek 示例：

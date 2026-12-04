@@ -15,6 +15,10 @@ target_link_libraries(test_with PRIVATE ${DOLL_TEST_LIBS} disp)
 target_include_directories(test_with PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 catch_discover_tests(test_with)
 
+add_executable(test_log unit/test_log.cc)
+target_link_libraries(test_log PRIVATE ${DOLL_TEST_LIBS})
+catch_discover_tests(test_log)
+
 add_executable(test_contracts unit/test_contracts.cc)
 target_link_libraries(test_contracts PRIVATE ${DOLL_TEST_LIBS})
 catch_discover_tests(test_contracts)

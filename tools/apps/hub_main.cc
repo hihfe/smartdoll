@@ -24,6 +24,7 @@
 #include "hub_relay.h"
 #include "ipc.h"
 #include "ipc_internal.h"
+#include "log.h"
 #include "relay.h"
 #include "tmr.h"
 #include "trace.h"
@@ -211,6 +212,7 @@ bool spawn_child(ChildSlot& child) {
     if (rc != 0) {
         std::fprintf(stderr, "doll-hub: posix_spawn %s failed: %s\n", child.bin.c_str(),
                      std::strerror(rc));
+        doll::log::markf("hub", "spawn_fail", "bin=%s rc=%d", child.bin.c_str(), rc);
         return false;
     }
     child.pid = pid;
@@ -348,6 +350,7 @@ int main(int argc, char** argv) {
     }
     if (!spawned) {
         std::fprintf(stderr, "doll-hub: failed to spawn child processes\n");
+        doll::log::mark("hub", "spawn_fail");
         terminate_children(children);
         return 1;
     }
@@ -370,10 +373,12 @@ int main(int argc, char** argv) {
 
     if (timed_out.load()) {
         std::fprintf(stderr, "doll-hub: timed out after %u s\n", opt.timeout_s);
+        doll::log::markf("hub", "exit", "code=3 timeout_s=%u", opt.timeout_s);
         doll::trace::markf("hub", "done", doll::trace::now_ns(), t_hub, "exit=3");
         return 3;
     }
     const int exit_code = router.exit_code();
+    doll::log::markf("hub", "exit", "code=%d", exit_code);
     doll::trace::markf("hub", "done", doll::trace::now_ns(), t_hub, "exit=%d", exit_code);
     return exit_code;
 }

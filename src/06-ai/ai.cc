@@ -2,6 +2,7 @@
 // 引擎全部经 ai.h 注入缝（一期 mock，真机 sherpa-onnx / 03 文本流后补）。
 // 机械动作走 with（live / 分流表），业务住自由函数；类只做资源聚合体。
 #include "ai_internal.h"
+#include "log.h"
 
 #include <algorithm>
 #include <any>
@@ -838,6 +839,12 @@ AiPtr make_client_ai(Dispatcher& d, Timer& t, Ipc& ipc, std::unique_ptr<ClientSt
 }
 
 void deliver(Ai& ai, PeerId target_peer, PipeId event_pipe, const Event& ev) {
+    if (ev.type == uint32_t(EventType(kTypeAiError))) {
+        if (const auto* error = std::any_cast<AiErrorInfo>(&ev.payload))
+            doll::log::markf("ai", "error", "task=%llu err=%d what=%s",
+                             (unsigned long long)error->task, int(error->err),
+                             error->what.c_str());
+    }
     if (target_peer == 0) {
         disp::post(ai.d, ev);
         return;

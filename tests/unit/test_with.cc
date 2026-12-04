@@ -4,8 +4,12 @@
 // 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -650,4 +654,133 @@ TEST_CASE("with + defer：ticket 预置单号保留，本体异步收账本条�
     auto fx = build_preset_ticket();
     run_ticket_then_defer(*fx);
     expect_preset_id_and_inflight_entry(*fx);
+}
+
+// ===== 拒绝/收口日志（DOLL_LOG_FILE 打开时，切面旁路记一行；语义见 doc/log.md） =====
+
+namespace {
+
+std::string temp_log_path(const char* tag) {
+    static std::atomic<int> counter{0};
+    return "/tmp/doll-with-log-" + std::to_string(::getpid()) + "-" + tag + "-" +
+           std::to_string(counter.fetch_add(1)) + ".log";
+}
+
+bool log_contains(const std::string& path, const std::string& needle) {
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line))
+        if (line.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+// 用例自备开关，析构还原并清掉临时文件（避免用例间串味）
+struct LogEnv {
+    bool restore = false;
+    std::string previous;
+    std::string opened;
+    void set(const std::string& path) {
+        if (const char* old = std::getenv("DOLL_LOG_FILE")) {
+            previous = old;
+            restore = true;
+        }
+        ::setenv("DOLL_LOG_FILE", path.c_str(), 1);
+        opened = path;
+    }
+    ~LogEnv() {
+        if (!opened.empty()) ::unlink(opened.c_str());
+        if (!restore) return;
+        if (previous.empty()) ::unsetenv("DOLL_LOG_FILE");
+        else ::setenv("DOLL_LOG_FILE", previous.c_str(), 1);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("settle：迟到拒绝时 DOLL_LOG_FILE 出现 settle_late 行", "[with]") {
+    struct Fx {
+        LogEnv env;
+        std::string path;
+        MockTable tab;
+    };
+
+    auto build_with_log_switch = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->path = temp_log_path("settle");
+        fx->env.set(fx->path);
+        return fx;
+    };
+    auto run_miss_settle = [](Fx& fx) {
+        with(settle(fx.tab, uint64_t(42), kMockRow), [](MockEntry&) {});
+    };
+    auto expect_settle_late_logged = [](const Fx& fx) {
+        REQUIRE(fx.tab.late_drops == 1);
+        REQUIRE(log_contains(fx.path, "settle_late"));
+    };
+
+    auto fx = build_with_log_switch();
+    run_miss_settle(*fx);
+    expect_settle_late_logged(*fx);
+}
+
+TEST_CASE("backpressure：超水位拒绝时 DOLL_LOG_FILE 出现 backpressure_drop 行", "[with]") {
+    struct Fx {
+        LogEnv env;
+        std::string path;
+        EventDef row{1002, kBiz, Qos::kDropCount};   // 行形本地造，只验拒绝路日志
+        DispatcherPtr d = disp::create();
+        ~Fx() { disp::stop(*d); }                    // 不跑 run()：停掉即收口
+    };
+
+    auto build_dispatcher_with_log_switch = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->path = temp_log_path("bp");
+        fx->env.set(fx->path);
+        return fx;
+    };
+    auto run_post_events_past_high_water = [](Fx& fx) {
+        for (size_t i = 0; i < disp::kQueueHighWater + 1; ++i)
+            disp::post(*fx.d, mk_event(1002, 0, kNoPipe, &fx.row));
+    };
+    auto expect_backpressure_drop_logged = [](const Fx& fx) {
+        REQUIRE(disp::queue_len(*fx.d) <= disp::kQueueHighWater);
+        REQUIRE(log_contains(fx.path, "backpressure_drop type=1002"));
+    };
+
+    auto fx = build_dispatcher_with_log_switch();
+    run_post_events_past_high_water(*fx);
+    expect_backpressure_drop_logged(*fx);
+}
+
+TEST_CASE("ticket：失败收口时 DOLL_LOG_FILE 出现 ticket_fail 行", "[with]") {
+    struct Fx {
+        LogEnv env;
+        std::string path;
+        MockTable tab;
+        bool threw = false;
+    };
+
+    auto build_with_log_switch = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->path = temp_log_path("ticket");
+        fx->env.set(fx->path);
+        return fx;
+    };
+    auto run_ticket_with_throwing_body = [](Fx& fx) {
+        try {
+            with(ticket(fx.tab, MockEntry{}, kMockRow, nullptr, 0, Event{}),
+                 [&](MockEntry&) -> void { throw std::runtime_error("x"); });
+        } catch (...) {
+            fx.threw = true;
+        }
+    };
+    auto expect_ticket_fail_logged_and_entry_closed = [](const Fx& fx) {
+        REQUIRE(fx.threw);
+        REQUIRE(fx.tab.size() == 0);
+        REQUIRE(log_contains(fx.path, "ticket_fail"));
+    };
+
+    auto fx = build_with_log_switch();
+    run_ticket_with_throwing_body(*fx);
+    expect_ticket_fail_logged_and_entry_closed(*fx);
 }

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "ipc_internal.h"
+#include "log.h"
 #include "pollany.h"
 
 namespace {
@@ -551,6 +552,7 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
         rec->dead = true;
         ip.rx_ring.erase(pid);              // 读环随连接作废；写环留到 stop（环回测试语义不变）
     }
+    doll::log::markf("ipc", "peer_close", "peer=%llu why=%d", (unsigned long long)pid, int(why));
     {
         std::lock_guard lk(rec->wmu);       // 写队列一并作废
         rec->wq.clear();

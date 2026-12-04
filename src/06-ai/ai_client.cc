@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "log.h"
 
 namespace ai {
 namespace {
@@ -35,6 +36,8 @@ void post_app(ClientState& c, PipeId pipe, const EventDef& def, std::any payload
 }
 
 void post_failure(ClientState& c, PipeId pipe, TaskId task, int32_t err, std::string what) {
+    doll::log::markf("ai", "error", "task=%llu err=%d what=%s", (unsigned long long)task,
+                     int(err), what.c_str());
     post_app(c, pipe, kTypeAiError, AiErrorInfo{task, err, std::move(what), clock_ns()});
 }
 

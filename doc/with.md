@@ -67,12 +67,12 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
 | 工厂 | state | enter | exit（恒一次） | 拒绝 | 收编自 |
 |---|---|---|---|---|---|
 | `live(x)` | 资源指针 | 查 `stopped` | — | 返回 `false`/断言 | 各门面"stop 后一律拒绝" |
-| `ticket(tab, e, row, t, ns, tpl)` | 表 / 条目 / `OpPolicy` 行 / 超时句柄 | 登记 + 发号 + 在飞 + 按行挂超时（`t` 空不挂） | 仅失败收口：本体抛异常才销账撤超时；正常路在飞，收口归 `settle` | —（enter 恒放行） | 01 票根、02 请求表、05 IoTicket、06 任务表、07 服务对账 |
-| `settle(tab, id, row, t)` | 表 / 单号 / `OpPolicy` 行 / 超时句柄（撤超时要 `t`） | 查条目 | 汇到 `ticket` 的同一 exit | 落空/作废 = 迟到：丢弃并计数 | 01 收割结案、02 销账、05 完成回流、06 摘单 |
+| `ticket(tab, e, row, t, ns, tpl)` | 表 / 条目 / `OpPolicy` 行 / 超时句柄 | 登记 + 发号 + 在飞 + 按行挂超时（`t` 空不挂） | 仅失败收口：本体抛异常才销账撤超时（记 `ticket_fail` 日志）；正常路在飞，收口归 `settle` | —（enter 恒放行） | 01 票根、02 请求表、05 IoTicket、06 任务表、07 服务对账 |
+| `settle(tab, id, row, t)` | 表 / 单号 / `OpPolicy` 行 / 超时句柄（撤超时要 `t`） | 查条目 | 汇到 `ticket` 的同一 exit | 落空/作废 = 迟到：丢弃并计数（记 `settle_late` 日志） | 01 收割结案、02 销账、05 完成回流、06 摘单 |
 | `rearm(d, op)` | `Dispatcher` + 常驻读单 | — | 读完成即重挂（每对端/连接/设备一张在飞） | — | 02 UDS、03 socket、04 timerfd、05 边沿 |
 | `defer(d)` | `Dispatcher` 指针 | 本体提交线程池，`with` 立即返回默认值 | —（收尾归本体/后续 settle） | — | 03 connect、05 ioctl、06 ASR/TTS 代跑 |
 | `intercept（err 行）`（待落地） | `ErrPolicy` 行指针 | — | `expected` 落空 → 查行处置，不抛上层 | — | 01 translate、02/03 decode、05/06 推理 |
-| `backpressure(d, ev)` | `Dispatcher` + `Event`（qos 行随 `ev.def`） | 查 `qos` 行（阻塞/丢弃计数/留最新） | 丢弃即计数 | — | 01 投队列、02/03/05 环写 |
+| `backpressure(d, ev)` | `Dispatcher` + `Event`（qos 行随 `ev.def`） | 查 `qos` 行（阻塞/丢弃计数/留最新） | 丢弃即计数（记 `backpressure_drop` 日志） | — | 01 投队列、02/03/05 环写 |
 | `block(ip, view)`（定义待接线） | `Ipc` + 块视图 | — | 语义住 [02](modules/02-ipc.md)（见定义行） | — | 03/05/06 的"用完必须 release" |
 | `heap(t)` | `Timer` 指针 | 语义住 [04](modules/04-timer.md)（见定义行） | 语义住 [04](modules/04-timer.md)（见定义行） | — | 04 的"动堆必重设" |
 | `rpc(ip, peer, "op", args, ev_pipe, row, timeout)`（待落地） | 对端 + 报文参数 / `OpPolicy` 行 | 组报文 + 经 02 发请求 | 销账 + 错误码翻译 + 事件翻号段投递 | 发送失败/超时：错误码回填 | 03/06/07 客户端桩壳 |

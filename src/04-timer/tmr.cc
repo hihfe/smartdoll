@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "disp.h"
+#include "log.h"
 #include "tmr.h"
 #include "tmr_internal.h"
 #include "with.h"
@@ -201,6 +202,9 @@ static void fire_one(Timer& t, const TimerFire& f, uint64_t now_ns) {
     TimerEntry& e = it->second;
     disp::post(t.d, deliver_template(e.tpl, now_ns));    // 用户事件模板原样投出
     if (e.spec.kind == TimerSpec::kAt) {
+        doll::log::markf("tmr", "fire", "handle=%llu type=%u due_ns=%llu",
+                         (unsigned long long)f.handle, unsigned(e.tpl.type),
+                         (unsigned long long)f.due_ns);
         group_remove_locked(t, e.spec.group, f.handle);
         t.entries.erase(it);                             // 一次性到期即销档
     } else {

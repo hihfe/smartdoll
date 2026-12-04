@@ -20,6 +20,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "log.h"
 #include "net_internal.h"
 #include "pollany.h"
 #include "with.h"
@@ -216,6 +217,8 @@ void schedule_reconnect_locked(Net& net, ConnRecord& conn) {
     conn.backoff_step = uint32_t(std::min<size_t>(conn.backoff_step + 1, net.backoff.size() - 1));
     conn.state = ConnState::kConnecting;
     conn.up = false;
+    doll::log::markf("net", "reconnect", "conn=%llu step=%zu delay_ms=%.1f",
+                     (unsigned long long)conn.id, index, double(delay) / 1e6);
     Event tpl = make_event(kTypeNetReconnect, 0, net.inbox,
                            NetReconnectPayload{conn.id, NetTimerKind::kReconnect},
                            &kTypeNetReconnect);

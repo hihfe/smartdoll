@@ -30,6 +30,7 @@
 #include <utility>
 
 #include "disp.h"   // 分流形 with(ev, …) 需要 Event 完整形（01 契约）；backpressure/rearm 用 01 门面
+#include "log.h"   // 切面拒绝/收口时记关键信息日志（DOLL_LOG_FILE 开关）
 #include "tmr.h"   // ticket/settle 的超时挂撤（04 契约）
 
 enum class Outcome { kEnter, kReject };      // enter 的裁决：进本体 / 拒绝
@@ -285,7 +286,10 @@ struct Ticket : Aspect {
 
     static void exit_fn(void* state) {
         auto& ctx = *static_cast<Ctx*>(state);
-        if (std::uncaught_exceptions() > ctx.ue) close(ctx);   // 失败收口：正常路归 settle
+        if (std::uncaught_exceptions() > ctx.ue) {          // 失败收口：正常路归 settle
+            doll::log::markf("with", "ticket_fail", "kind=%d", int(ctx.row->kind));
+            close(ctx);
+        }
     }
 
     static void close(Ctx& ctx) { close_entry(*ctx.tab, *ctx.reg, ctx.timer); }
@@ -321,6 +325,7 @@ struct Settle : Aspect {
         }
         if (!e) {                                          // 落空 = 迅到：丢弃并计数
             ctx.tab->late_drops++;
+            doll::log::markf("with", "settle_late", "kind=%d", int(ctx.row->kind));
             return Outcome::kReject;
         }
         ctx.found = e;
@@ -350,8 +355,13 @@ public:
     }
     static Outcome enter_fn(void* state) {                     // 丢弃即计数的计数落点在入队口
         auto& ctx = *static_cast<Ctx*>(state);
-        return disp::should_drop(*ctx.ev, disp::queue_len(*ctx.d)) ? Outcome::kReject
-                                                               : Outcome::kEnter;
+        if (disp::should_drop(*ctx.ev, disp::queue_len(*ctx.d))) {
+            doll::log::markf("with", "backpressure_drop", "type=%u qos=%d",
+                             unsigned(ctx.ev->type),
+                             int(ctx.ev->def ? ctx.ev->def->qos : Qos::kBlock));
+            return Outcome::kReject;
+        }
+        return Outcome::kEnter;
     }
 };
 
