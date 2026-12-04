@@ -1,6 +1,7 @@
 # 01 事件后端 epoll 回退落地计划（i.MX6ULL · 内核 4.19 · 业务零改动）
 
 > 状态：草案 v0.1 · 2026-12-04
+> 设计：[../epoll-backend.md](../epoll-backend.md)（结构 / 契约 / 不变量）；操作细则见本文 §9
 > 基线：`main@0b055bd`，`ctest --test-dir build` **370/370** 通过
 > 目标板：EmbedFire i.MX6ULL（Debian 10，Linux `4.19.35-imx6`，armv7l，glibc 2.28，486MB DDR3）
 > 约束：**不升级内核**；不改 01 以上契约与业务模块；x64 开发机继续走 io_uring
@@ -86,19 +87,19 @@
 
 | ID | 任务 | 具体改动 | 验收 |
 |---|---|---|---|
-| T2.1 | 收发表 | `epoll_fd` + `fd→{read_pending, write_pending}` | 基础收发通 |
-| T2.2 | `arm` | 登记 pending；按方向 `EPOLL_CTL_ADD/MOD` | interest 精确 |
-| T2.3 | `wait` | `epoll_wait`；对就绪 fd 执行一次 `read/write`；生成 `Completion`（`res<0 = -errno`） | 与 uring 语义一致 |
-| T2.4 | 错误/EOF | `EPOLLERR/EPOLLHUP`；read=0 透传 | EOF 用例过 |
-| T2.5 | 部分写 | 循环写到 `EAGAIN`，保留 pending；写完或出错才报完成 | 大帧用例过 |
-| T2.6 | `cancel_fd` | 为在飞单合成 `-EBADF` 完成项 | 关闭用例过 |
-| T2.7 | 空转防护 | 某方向无 pending 时 `EPOLL_CTL_DEL` | CPU 不空转 |
+| T2.1 | 收发表 | `epoll_fd` + `fd→{rd, wr}`（细则 A.1） | 基础收发通 |
+| T2.2 | `arm` | 登记 pending；按方向 `EPOLL_CTL_ADD/MOD`（A.1/A.2） | interest 精确 |
+| T2.3 | `wait` | `epoll_wait`；对就绪 fd 执行一次 `read/write`；生成 `Completion`（A.3~A.5） | 与 uring 语义一致 |
+| T2.4 | 错误/EOF | `EPOLLERR/EPOLLHUP`；read=0 透传（A.3/A.4） | EOF 用例过 |
+| T2.5 | 部分写 | 循环写到 `EAGAIN`，保留 pending；写完或出错才报完成（A.5） | 大帧用例过 |
+| T2.6 | `cancel_fd` | 为在飞单合成 `-EBADF` 完成项（A.6） | 关闭用例过 |
+| T2.7 | 空转防护 | 某方向无 pending 时 `EPOLL_CTL_DEL`（A.2） | CPU 不空转 |
 
 ### P3 fd 生命周期与语义对齐（1 人日）
 
 | ID | 任务 | 文件 | 具体改动 | 验收 |
 |---|---|---|---|---|
-| T3.1 | 关闭路径收口 | `ipc.cc:561/1000`、`net.cc:104/658`、`tmr.cc` 析构 | 关闭前 `disp::cancel_fd` | 在飞单不泄漏 |
+| T3.1 | 关闭路径收口 | `ipc.cc:561/1000`、`net.cc:104/658`、`tmr.cc` 析构 | 关闭前 `disp::cancel_fd`（A.7） | 在飞单不泄漏 |
 | T3.2 | ipc connect fd | `ipc.cc:884` | 补 `O_NONBLOCK` | 读不卡事件循环 |
 | T3.3 | ShmRing eventfd | `ipc.cc:323` | 统一非阻塞（或在后端 arm 时设置） | 行为不变 |
 | T3.4 | ipc 短写 | `ipc.cc on_write_done` | 按 offset 续写，写完再释放缓冲 | 大帧不丢 |
@@ -212,3 +213,68 @@
 | Q4 | 计划文件位置 | 本文档 `doc/plans/plan-epoll-backend.md` 即归档位置 |
 
 > 范围影响：P5 可用 apt 直装；P6 只验 mock 链路；P3/P6 的恢复测试无需额外协调。
+
+---
+
+## 9. 附录 A：epoll 后端操作细则（实现用）
+
+> 数据结构与契约见 [../epoll-backend.md](../epoll-backend.md)；本附录只写操作顺序。
+
+### A.1 `arm`
+
+1. `op.fd < 0` → 返回 `false`。
+2. `fcntl(fd, F_SETFL, flags | O_NONBLOCK)`。
+3. `slots_[op.fd]` 取 `Slot`。
+4. `op.kind == kSocketWrite` 选 `wr`，否则选 `rd`；该槽已有 `op` → 返回 `false`。
+5. 绑定 `op`，`off = 0`。
+6. `sync_fd(fd, slot)`。
+
+### A.2 `sync_fd`
+
+1. `mask = (rd.op ? EPOLLIN : 0) | (wr.op ? EPOLLOUT : 0)`。
+2. `mask == 0`：`added` 则 `EPOLL_CTL_DEL`；从 `slots_` 删除；返回。
+3. `added ? EPOLL_CTL_MOD : EPOLL_CTL_ADD`，`data.fd = fd`。
+4. 成功置 `added = true`。
+
+### A.3 `wait`
+
+1. `epoll_wait(epfd_, events, 64, -1)`；`EINTR` 重试。
+2. 对每个事件：`slots_.find(fd)`，未命中跳过。
+3. 有 `rd.op` 且事件含 `EPOLLIN|EPOLLHUP|EPOLLERR` → A.4。
+4. 有 `wr.op` 且事件含 `EPOLLOUT|EPOLLHUP|EPOLLERR` → A.5。
+5. `sync_fd`。
+6. 返回本批完成项数量。
+
+### A.4 读
+
+1. `read(fd, op->buf, op->len)`。
+2. `>= 0` → 清 `rd.op`，完成 `{rc, op}`（0 = EOF）。
+3. `EINTR` / `EAGAIN` / `EWOULDBLOCK` → 保留 pending。
+4. 其它 → 清 `rd.op`，完成 `{-errno, op}`。
+
+### A.5 写
+
+1. `while (off < len)`：`write(fd, buf + off, len - off)`。
+2. `> 0` → `off += rc`。
+3. `EINTR` → 继续。
+4. `EAGAIN` / `EWOULDBLOCK` → 保留 `op` 与 `off`，返回。
+5. 其它 → 清 `wr.op` / `off`，完成 `{-errno, op}`。
+6. 写满 → 清 `wr.op` / `off`，完成 `{len, op}`。
+
+### A.6 `cancel_fd`
+
+1. `slots_.find(fd)`，未命中返回 0。
+2. 拷贝 `Slot`，`EPOLL_CTL_DEL`，从 `slots_` 删除。
+3. `rd.op` → `{ -EBADF, op, silent = true }`。
+4. `wr.op` → `{ -EBADF, op, silent = true }`。
+
+### A.7 关闭调用点
+
+| 位置 | 操作 |
+|---|---|
+| `ipc.cc close_peer` | `disp::cancel_fd(d, rec->fd)` 后再 `shutdown/close` |
+| `ipc.cc stop` | 关闭 peer 前同左 |
+| `net.cc client_close` | 关闭连接 fd 前同左 |
+| `tmr.cc` 析构 | 关闭 `fd_` 前同左 |
+
+> io_uring 后端 `cancel_fd` 为空实现，上述调用点在 uring 下不改变现行为。
