@@ -1,0 +1,214 @@
+# 01 事件后端 epoll 回退落地计划（i.MX6ULL · 内核 4.19 · 业务零改动）
+
+> 状态：草案 v0.1 · 2026-12-04
+> 基线：`main@0b055bd`，`ctest --test-dir build` **370/370** 通过
+> 目标板：EmbedFire i.MX6ULL（Debian 10，Linux `4.19.35-imx6`，armv7l，glibc 2.28，486MB DDR3）
+> 约束：**不升级内核**；不改 01 以上契约与业务模块；x64 开发机继续走 io_uring
+> 估算：**约 7.5 人日**（范围 6.5~8.5，不含等待/返工）
+
+---
+
+## 0. 摘要
+
+1. **阻塞点只有一个**：板子内核 4.19 没有 io_uring（实测 `syscall(425)` 返回 `ENOSYS`），而 `src/01-dispatcher/disp.cc` 的 `Ring` 强依赖它；每个子进程都自带 01，所以 **5 个可执行文件一个都起不来**。
+2. **改动面很小**：io_uring 只在 01 用了 4 组 API（建环、取 SQE + prep read/write、收 CQE、submit_and_wait），上层 02/03/04/05/06/biz **只调 `disp` 门面**，不碰 liburing。因此回退**只动 01 + 构建 + 少量 fd 生命周期修正**。
+3. **做法**：把 `Ring` 抽成内部 `Reactor` 后端接口，提供 `io_uring` 与 `epoll` 两个实现；运行时先试 uring、失败退 epoll；x64 默认 uring，板子走 epoll。
+4. **最大风险不在 epoll 本身**，而在两处语义差：**fd 关闭时在飞申请单的收口**、**阻塞 fd + 短写**。本计划把它们单列为 P3。
+5. 本计划**不含**换内核（另立备选轨道，见 §6），也**不含** C++23 工具链本身（见 §3 P5）。
+
+---
+
+## 1. 已定决策
+
+| # | 决策点 | 选择 | 依据 | 代价 | 影响面 |
+|---|---|---|---|---|---|
+| D1 | 后端形态 | 抽 `Reactor` 内部接口，uring / epoll 两实现 | 业务只依赖门面，库里类型不出 01 | 多 2 个 TU | `src/01-dispatcher/` |
+| D2 | 选择时机 | **运行时自动**：先 `io_uring_queue_init`，失败退 epoll；支持 `DOLL_DISP_BACKEND=uring\|epoll` 强制 | 一份二进制两端都能跑，测试可强制 | 两条路径都要测 | `disp::create()` |
+| D3 | 编译策略 | `DOLL_EVENT_BACKEND=auto\|uring\|epoll`；armv7 用 epoll 时**不链 liburing** | 少一个交叉依赖 | 需 CMake 分支 | `CMakeLists.txt` |
+| D4 | fd 关闭收口 | 新增 `disp::cancel_fd()`，关闭路径显式调用 | epoll 下 fd 一关，在飞单永远收不到完成，账本会泄漏 | 02/03/04 各加一处调用 | `ipc.cc`/`net.cc`/`tmr.cc` |
+| D5 | 写语义 | epoll 后端内部**写满或出错才报完成**；同时修 ipc 短写 offset | `on_write_done` 目前忽略 `io.bytes`，大帧会丢 | 少量逻辑 | `disp_epoll.cc`、`ipc.cc` |
+| D6 | 兴趣触发 | **level-triggered** + 按 pending 精确增删 `EPOLLIN/EPOLLOUT` | 实现简单；无 pending 即 `EPOLL_CTL_DEL`，避免空转 | 需维护 interest mask | `disp_epoll.cc` |
+| D7 | 测试口径 | 同一测试二进制跑两遍（ctest `ENVIRONMENT`），不在板上跑全量 | 板上 486MB、编译慢；正确性在 x64 验证 | 板上只做冒烟 | `tests/CMakeLists.txt` |
+
+---
+
+## 2. 现状与证据
+
+### 2.1 板子实测
+
+| 项 | 结果 |
+|---|---|
+| 内核 | `Linux npi 4.19.35-imx6 armv7l` |
+| io_uring | `grep -c io_uring /proc/kallsyms` = 0；`syscall(425)` → `errno=38 (ENOSYS)` |
+| 编译器 | `g++ 8.3.0`（C++23 / `std::expected` 不支持） |
+| CMake | 3.13.4（要求 ≥3.20） |
+| 依赖 | 无 Catch2 v3、无 `liburing-dev`、无 ALSA/Boost 开发包 |
+| 硬件 | WM8960 声卡（录/放）、`/dev/input/event*`、`/dev/i2c-0/1/4`、WiFi 已联网 |
+
+### 2.2 io_uring 用法清单（仅 `disp.cc`）
+
+| io_uring | 位置 | epoll 对应 |
+|---|---|---|
+| `io_uring_queue_init` | `Ring::init` | `epoll_create1` |
+| `get_sqe + prep_read/write + sqe_set_data64` | `submit_now` | 记 pending + `EPOLL_CTL_ADD/MOD` |
+| `io_uring_for_each_cqe + cq_advance` | `harvest_into_queue` | `epoll_wait` 后自行 `read/write` |
+| `io_uring_submit_and_wait(1)` | `run` | `epoll_wait(-1)` |
+
+### 2.3 已确认的调用面
+
+- `submit_op` 站点：`04-timer/tmr.cc:277`、`03-net/net.cc:199/276`、`03-net/terminal.cc:120/139`、`02-ipc/ipc.cc:502/528/633/653/733/740/820`。
+- 全部是 **fd 上的读/写**（eventfd、timerfd、UDS、socket），无 accept/connect/sendmsg 等 opcode。
+- `net.cc:140`、`terminal.cc:381` 的 socket 已是 `O_NONBLOCK`；`ipc.cc:884` 的 connect fd **是阻塞的**；`ipc.cc:323` 的 ShmRing eventfd 是**阻塞形**。
+- `05` 事务 IO 走线程池 `disp::submit`，不占申请单；`05` 流式走 ALSA 阻塞 API + 工作线程，不占申请单。
+
+---
+
+## 3. 任务表
+
+### P0 基线（0.5 人日）
+
+| ID | 任务 | 文件 | 具体改动 | 验收 |
+|---|---|---|---|---|
+| T0.1 | 环境固化 | — | 记录板子 SSH/串口/IP/系统版本/`ctest` 结果 | 清单可复现 |
+| T0.2 | 备份 | 板子 | 备份 `/boot`、`/etc/wpa_supplicant`、`/opt/backup/uboot` 信息 | 可回滚 |
+| T0.3 | 分支 | — | `feat/epoll-backend` | — |
+
+### P1 后端抽象（1 人日）
+
+| ID | 任务 | 文件 | 具体改动 | 验收 |
+|---|---|---|---|---|
+| T1.1 | 内部接口 | `src/01-dispatcher/disp_backend.h`（新增） | `struct Completion{int64_t res; OpCtx* op;}`；`class Reactor{arm / wait / cancel_fd}` | 编译通过 |
+| T1.2 | uring 平移 | `src/01-dispatcher/disp_uring.cc`（新增） | 现有 `Ring` 代码移入，实现 `Reactor`；`DOLL_HAS_URING` 条件编译 | 行为与现状一致 |
+| T1.3 | 编排改造 | `src/01-dispatcher/disp.cc` | 删除 `Ring`；`submit_now`→`reactor.arm`；`harvest`→遍历 `Completion`；`run`→`reactor.wait`；`create` 选后端 | x64 全量绿 |
+| T1.4 | 选择与强制 | `disp.cc` + CMake | `auto/uring/epoll`；`DOLL_DISP_BACKEND` 环境变量 | 强制 epoll 未实现时给清晰错误 |
+
+### P2 epoll 后端（1.5 人日）
+
+| ID | 任务 | 具体改动 | 验收 |
+|---|---|---|---|
+| T2.1 | 收发表 | `epoll_fd` + `fd→{read_pending, write_pending}` | 基础收发通 |
+| T2.2 | `arm` | 登记 pending；按方向 `EPOLL_CTL_ADD/MOD` | interest 精确 |
+| T2.3 | `wait` | `epoll_wait`；对就绪 fd 执行一次 `read/write`；生成 `Completion`（`res<0 = -errno`） | 与 uring 语义一致 |
+| T2.4 | 错误/EOF | `EPOLLERR/EPOLLHUP`；read=0 透传 | EOF 用例过 |
+| T2.5 | 部分写 | 循环写到 `EAGAIN`，保留 pending；写完或出错才报完成 | 大帧用例过 |
+| T2.6 | `cancel_fd` | 为在飞单合成 `-EBADF` 完成项 | 关闭用例过 |
+| T2.7 | 空转防护 | 某方向无 pending 时 `EPOLL_CTL_DEL` | CPU 不空转 |
+
+### P3 fd 生命周期与语义对齐（1 人日）
+
+| ID | 任务 | 文件 | 具体改动 | 验收 |
+|---|---|---|---|---|
+| T3.1 | 关闭路径收口 | `ipc.cc:561/1000`、`net.cc:104/658`、`tmr.cc` 析构 | 关闭前 `disp::cancel_fd` | 在飞单不泄漏 |
+| T3.2 | ipc connect fd | `ipc.cc:884` | 补 `O_NONBLOCK` | 读不卡事件循环 |
+| T3.3 | ShmRing eventfd | `ipc.cc:323` | 统一非阻塞（或在后端 arm 时设置） | 行为不变 |
+| T3.4 | ipc 短写 | `ipc.cc on_write_done` | 按 offset 续写，写完再释放缓冲 | 大帧不丢 |
+| T3.5 | fd 属性审计 | 02/03/04/05 | 所有 `submit_op` 站点确认非阻塞/可 epoll | 清单归档 |
+
+### P4 全量回归（1 人日）
+
+| ID | 任务 | 验收 |
+|---|---|---|
+| T4.1 | ctest 双后端（`ENVIRONMENT DOLL_DISP_BACKEND=...`） | 370×2 全绿 |
+| T4.2 | 新增用例：EOF、短写、fd 关闭带在飞单、取消迟到、多 fd、同 fd 全双工、stop drain | 全绿 |
+| T4.3 | e2e：`tests/e2e/dialog_mock.sh` 双后端 | 通过 |
+| T4.4 | 稳定性：核心用例循环 20 次；ASan 跑一遍 | 无崩溃/泄漏 |
+
+### P5 armv7 交叉编译（1 人日）
+
+| ID | 任务 | 文件 | 具体改动 | 验收 |
+|---|---|---|---|---|
+| T5.1 | 工具链 | — | 装 `g++-13-arm-linux-gnueabihf`（sudo 或 `apt-get download + dpkg -x`） | 能编 hello |
+| T5.2 | sysroot | `sysroot/` | buster armhf（glibc 2.28） | 链接无 `GLIBC_2.3x not found` |
+| T5.3 | toolchain 文件 | `cmake/toolchain-armv7.cmake`（新增） | armv7-a + NEON + hard-float + sysroot | configure 通过 |
+| T5.4 | 构建分支 | `CMakeLists.txt` | armv7 epoll 不链 liburing；修 `vendor/sysroot` 的 x86 写死路径 | arm 构建不找 x86 库 |
+| T5.5 | Catch2 | `tests/CMakeLists.txt` | 目标构建跳过测试（或交叉 Catch2 v3） | 决策并落地 |
+| T5.6 | 产物 | — | `doll-hub/ai/net/stio/dialog` | `file`/`readelf` 为 ARM |
+
+### P6 上板冒烟（1 人日）
+
+| ID | 任务 | 验收 |
+|---|---|---|
+| T6.1 | scp 二进制 + data | 校验和一致 |
+| T6.2 | `doll-hub` + 子进程（mock ASR/TTS） | 星型链路通 |
+| T6.3 | ALSA 采集/播放、touch/i2c 探测 | 设备可用 |
+| T6.4 | 记录 CPU / RSS / 延迟 | 数据归档 |
+| T6.5 | 断线/重启恢复、stop 收口 | 无残留进程 |
+
+### P7 收尾（0.5 人日）
+
+| ID | 任务 | 文件 | 验收 |
+|---|---|---|---|
+| T7.1 | 01 文档 | `doc/modules/01-dispatcher.md` | Uring 改为「可插后端」 |
+| T7.2 | 架构与选型 | `doc/Architecture.md`、`doc/tech-stack.md`、`README.md` | 与代码一致 |
+| T7.3 | 构建/部署脚本 | `tools/` | 一键复现 |
+| T7.4 | 回滚说明 | 本文档 | 可操作 |
+
+---
+
+## 4. 进度排布（按天）
+
+| 天 | 内容 | 出口 |
+|---|---|---|
+| D1 | P0（0.5）+ P1 开始 | 分支就绪、接口定稿 |
+| D2 | P1 完成 | x64 uring 全绿 |
+| D3 | P2.1~P2.5 | epoll 基础收发 + 短写 |
+| D4 | P2.6~P2.7 + P3 | 关闭收口 + 非阻塞审计 |
+| D5 | P4 | 双后端全量绿 |
+| D6 | P5 | armv7 ELF 产出 |
+| D7 | P6 | 板上 mock 链路通 |
+| D8 上午 | P7 | 文档/脚本 |
+
+---
+
+## 5. 验收标准（DoD）
+
+- [ ] x64：`uring` 与 `epoll` 两套后端，370 测试全绿
+- [ ] epoll：无 fd 泄漏、无空转、无短写丢帧、关闭在飞单能收口
+- [ ] armv7：5 个可执行文件产出，glibc 2.28 可运行
+- [ ] 板上：四进程星型 + mock 对话 ≥10 轮
+- [ ] 板上：连续运行 ≥30 分钟无崩溃、RSS 无持续增长
+- [ ] 文档与脚本可复现，旧后端可一键切回
+
+**非范围**：换内核、真 ASR/TTS 模型上板、io_uring 高级特性（multishot / fixed files / registered buffers）、管道与线程池重构。
+
+---
+
+## 6. 风险与应对
+
+| 风险 | 概率 | 影响 | 应对 |
+|---|---|---|---|
+| fd 关闭时在飞单泄漏 | 高 | 高 | `cancel_fd` + 专测（T3.1/T4.2） |
+| 阻塞 fd 卡死事件循环 | 中 | 高 | T3.2/T3.5 审计；后端兜底设非阻塞 |
+| 短写/`EAGAIN` 被当 `kTypeError` | 中 | 高 | T2.5 写满再完成；T3.4 offset |
+| level-trigger 空转 | 中 | 中 | T2.7 interest mask 精确增删 |
+| 完成批顺序假设被打破 | 低 | 中 | 单 fd 单读单写保序；补顺序用例 |
+| 交叉 glibc 不兼容 | 中 | 中 | buster sysroot；必要时 `-static-libstdc++` |
+| Catch2 v3 交叉困难 | 中 | 低 | T5.5 目标构建跳过测试 |
+| 板上内存不足（486MB） | 中 | 中 | mock 先行；sherpa 模型后续单列 |
+
+---
+
+## 7. 备选轨道：升内核（不并入主线）
+
+| 阶段 | 内容 | 人日 | 风险 |
+|---|---|---|---|
+| K1 | mainline 6.1 LTS + 交叉内核编译 | 1.5 | 中 |
+| K2 | EVK 基线 DTS + 板级外设（LCD/触摸/声卡/WiFi）移植 | 2~4 | 高 |
+| K3 | U-Boot 2020.10 手动 `bootz` 验证 + 回滚方案 | 1 | 中 |
+| K4 | io_uring 验证 + 全量回归 | 1 | 中 |
+| **合计** | | **5.5~7.5** | 高 |
+
+> 说明：板子只有 eMMC 无 SD 卡槽、当前内核无 `CONFIG_KEXEC`，新内核只能走 U-Boot 手动 `bootz` 验证；升级内核只解决 io_uring，C++23 交叉编译仍要做。
+
+---
+
+## 8. 已确认决策（2026-12-04）
+
+| # | 问题 | 结论 |
+|---|---|---|
+| Q1 | 本轮验收目标 | **mock 假语音链路优先**（不装真模型）；真 ASR/TTS 留待后续单列 |
+| Q2 | WSL 工具链安装 | **使用 sudo 安装**交叉工具链（凭据不落仓库/文档） |
+| Q3 | 测试期重启板子 | **允许随时重启**（断线/恢复测试直接做） |
+| Q4 | 计划文件位置 | 本文档 `doc/plan-epoll-backend.md` 即归档位置 |
+
+> 范围影响：P5 可用 apt 直装；P6 只验 mock 链路；P3/P6 的恢复测试无需额外协调。

@@ -1,6 +1,8 @@
 # 01 事件分发核心（Dispatcher）
 
 > 自底向上第一层：为逻辑调用提供平台。力学件全部用开源库（见 [../tech-stack.md](../tech-stack.md)），本模块只做编排与契约。
+>
+> 事件后端可替换：io_uring（默认，内核 ≥5.1）/ epoll（老内核回退），设计见 [../epoll-backend.md](../epoll-backend.md)。
 
 ## 职责
 
