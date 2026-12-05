@@ -220,7 +220,8 @@ static void submit_now(Dispatcher& d, OpCtx op) {     // 挂单（仅循环线�
     const OpPolicy& row = op.row ? *op.row : kOpUringIo;
     with(ticket(d.ops, std::move(op), row, nullptr, 0, Event{}), [&](OpCtx& ctx) {
         // 读写按 IO 形分派归后端（uring 上环 / epoll 登记 interest）；票根 = 表内条目指针
-        if (!d.proactor->arm(ctx)) throw std::runtime_error("disp: SQ 满");
+        if (!d.proactor->arm(ctx))
+            throw std::runtime_error(std::string("disp: 挂单失败（") + d.proactor->name() + "）");
     });
 }
 

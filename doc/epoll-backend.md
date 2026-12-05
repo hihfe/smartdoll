@@ -222,4 +222,4 @@ EpollReactor.slots_[fd].rd/wr.op ── cancel_fd ──→ Completion{-EBADF, o
 |---|---|
 | 设计文档 | ✅ 本文（v0.3） |
 | 计划与操作细则 | ✅ [plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md) §9 |
-| 代码 | 🟡 P1 已落地：`Proactor` 接口 + io_uring 平移（373 测试全绿）；P2 落地 epoll 后端（`EpollReactor`） |
+| 代码 | 🟡 P1 已落地：`Proactor` 接口 + io_uring 平移；P2 已落地 epoll 后端（`EpollReactor`，A.1~A.6）与 6 条后端机制用例。epoll 全量双跑 377/379：2 例待 P3 关闭收口 / P4 用例调整（见计划 §6 风险表） |

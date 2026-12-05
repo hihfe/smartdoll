@@ -74,6 +74,13 @@ target_include_directories(test_disp_mech PRIVATE
     ${DOLL_WHITEBOX_INCLUDES})
 catch_discover_tests(test_disp_mech)
 
+add_executable(test_disp_backend_mech mech/test_disp_backend_mech.cc)
+target_link_libraries(test_disp_backend_mech PRIVATE ${DOLL_TEST_LIBS} disp)
+target_include_directories(test_disp_backend_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}                # common/fixture.h
+    ${DOLL_WHITEBOX_INCLUDES})
+catch_discover_tests(test_disp_backend_mech)
+
 add_executable(test_tmr_pure unit/test_tmr_pure.cc)
 target_link_libraries(test_tmr_pure PRIVATE ${DOLL_TEST_LIBS} tmr)
 target_include_directories(test_tmr_pure PRIVATE ${DOLL_WHITEBOX_INCLUDES})

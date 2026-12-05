@@ -477,10 +477,9 @@ TEST_CASE("01：DOLL_DISP_BACKEND=uring 强制默认后端时 create 成功", "[
     expect_uring_reactor_created(*fx);
 }
 
-TEST_CASE("01：P1 占位——强制 epoll 未落地时 create 抛清晰错误", "[01]") {
+TEST_CASE("01：DOLL_DISP_BACKEND=epoll 强制老内核后端时 create 成功", "[01]") {
     struct Fx {
         bool created = false;
-        bool threw = false;
         std::string message;
     };
 
@@ -491,17 +490,15 @@ TEST_CASE("01：P1 占位——强制 epoll 未落地时 create 抛清晰错误"
             auto d = disp::create();
             fx.created = true;
         } catch (const std::exception& e) {
-            fx.threw = true;
             fx.message = e.what();
         }
     };
-    auto expect_clear_epoll_unavailable_error = [](const Fx& fx) {
-        REQUIRE_FALSE(fx.created);
-        REQUIRE(fx.threw);
-        REQUIRE(fx.message.find("epoll") != std::string::npos);
+    auto expect_epoll_reactor_created = [](const Fx& fx) {
+        REQUIRE(fx.created);
+        REQUIRE(fx.message.empty());
     };
 
     auto fx = build_env_forced_to_epoll();
     run_create_with_forced_epoll(*fx);
-    expect_clear_epoll_unavailable_error(*fx);
+    expect_epoll_reactor_created(*fx);
 }
