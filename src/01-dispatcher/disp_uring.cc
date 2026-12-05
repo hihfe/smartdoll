@@ -1,4 +1,4 @@
-// ===== disp_uring.cc：io_uring 后端（Reactor 的默认实现） =====
+// ===== disp_uring.cc：io_uring 后端（Proactor 的默认实现） =====
 // liburing 类型只住本翻译单元；DOLL_HAS_URING 未定义（无 liburing 的构建）时
 // make_uring 返回空，由 disp.cc 的选择器退往后端或给出明确错误。
 #include "disp_backend.h"
@@ -41,7 +41,7 @@ public:
 
 }  // namespace
 
-class UringReactor final : public Reactor {
+class UringProactor final : public Proactor {
     Ring ring_;
 
 public:
@@ -72,10 +72,10 @@ public:
     const char* name() const override { return "io_uring"; }
 };
 
-std::unique_ptr<Reactor> make_uring() {
-    auto reactor = std::make_unique<UringReactor>();
-    if (!reactor->init(256)) return nullptr;
-    return reactor;
+std::unique_ptr<Proactor> make_uring() {
+    auto proactor = std::make_unique<UringProactor>();
+    if (!proactor->init(256)) return nullptr;
+    return proactor;
 }
 
 }  // namespace disp::detail
@@ -83,7 +83,7 @@ std::unique_ptr<Reactor> make_uring() {
 #else   // !DOLL_HAS_URING：无 liburing 的构建（老内核板子走 epoll）
 
 namespace disp::detail {
-std::unique_ptr<Reactor> make_uring() { return nullptr; }
+std::unique_ptr<Proactor> make_uring() { return nullptr; }
 }  // namespace disp::detail
 
 #endif

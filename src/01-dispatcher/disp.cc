@@ -112,7 +112,7 @@ public:
         std::unique_ptr<moodycamel::ProducerToken> token;
     };
 
-    std::unique_ptr<disp::detail::Reactor> reactor;   // 出生时选定（仅循环线程访问）
+    std::unique_ptr<disp::detail::Proactor> proactor;   // 出生时选定（仅循环线程访问）
     MpmcQueue  queue;
     ThreadPool pool;
     OpTable    ops;
@@ -220,7 +220,7 @@ static void submit_now(Dispatcher& d, OpCtx op) {     // 挂单（仅循环线�
     const OpPolicy& row = op.row ? *op.row : kOpUringIo;
     with(ticket(d.ops, std::move(op), row, nullptr, 0, Event{}), [&](OpCtx& ctx) {
         // 读写按 IO 形分派归后端（uring 上环 / epoll 登记 interest）；票根 = 表内条目指针
-        if (!d.reactor->arm(ctx)) throw std::runtime_error("disp: SQ 满");
+        if (!d.proactor->arm(ctx)) throw std::runtime_error("disp: SQ 满");
     });
 }
 
@@ -343,7 +343,7 @@ void run(Dispatcher& d) {
     std::vector<detail::Completion> completions;     // 跨圈复用容量
     while (d.running.load()) {
         completions.clear();
-        d.reactor->wait(completions);                // ①② 提交已挂单，等 ≥1 完成
+        d.proactor->wait(completions);                // ①② 提交已挂单，等 ≥1 完成
         uint64_t now_ns = clock_ns();                // 每圈取一次时钟，整批同刻
         harvest_into_queue(d, completions, now_ns);  // ③ 遍历完成项（结算 + 翻译 + 入队）
         dispatch_to_pipes(d);                        // ④ 队列 → 管道 → 线程池
@@ -351,26 +351,26 @@ void run(Dispatcher& d) {
     dispatch_to_pipes(d);                            // 收尾排空
 }
 
-static std::unique_ptr<detail::Reactor> select_reactor() {   // 出生时选后端（DOLL_DISP_BACKEND 可强制）
+static std::unique_ptr<detail::Proactor> select_proactor() {   // 出生时选后端（DOLL_DISP_BACKEND 可强制）
     const char* forced = std::getenv("DOLL_DISP_BACKEND");
     const std::string mode = forced ? forced : "auto";
     if (mode != "auto" && mode != "uring" && mode != "epoll")
         throw std::runtime_error("disp: DOLL_DISP_BACKEND 取值须为 auto|uring|epoll，得到: " + mode);
     if (mode != "epoll") {                                   // 默认 / 强制 uring：先试 io_uring
-        if (auto reactor = detail::make_uring()) return reactor;
+        if (auto proactor = detail::make_uring()) return proactor;
         if (mode == "uring")
             throw std::runtime_error("disp: DOLL_DISP_BACKEND=uring 但 io_uring 不可用");
     }
-    if (auto reactor = detail::make_epoll()) return reactor; // uring 不可用退 epoll / 强制 epoll
+    if (auto proactor = detail::make_epoll()) return proactor; // uring 不可用退 epoll / 强制 epoll
     if (mode == "epoll")
         throw std::runtime_error("disp: DOLL_DISP_BACKEND=epoll 但 epoll 后端不可用");
     throw std::runtime_error("disp: 无可用事件后端（DOLL_DISP_BACKEND=auto：io_uring 与 epoll 均不可用）");
 }
 
 DispatcherPtr create() {
-    auto reactor = select_reactor();                 // 后端选择先于资源分配：失败即抛，不泄漏
+    auto proactor = select_proactor();                 // 后端选择先于资源分配：失败即抛，不泄漏
     auto d = DispatcherPtr(new Dispatcher());
-    d->reactor = std::move(reactor);
+    d->proactor = std::move(proactor);
     d->wake_fd = ::eventfd(0, EFD_NONBLOCK);
     d->wake_op = OpCtx{.kind = IoKind::kEventFdWake, .fd = d->wake_fd,
                        .source = kInternalWakeSource, .pipe = kNoPipe,

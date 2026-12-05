@@ -1,6 +1,6 @@
-# 01 事件后端（Reactor）
+# 01 事件后端（Proactor）
 
-> 状态：设计 v0.2 · 2026-12-05
+> 状态：设计 v0.3 · 2026-12-05
 > 关联：[plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md)、[modules/01-dispatcher.md](./modules/01-dispatcher.md)、[with.md](./with.md)
 > 背景：目标板内核 4.19 无 io_uring，01 需要在同一门面下提供 epoll 后端。回退的动机、范围、排期与验收见计划文档；本文只写结构、契约与不变量，**具体操作步骤住计划文档 §9**。
 
@@ -10,7 +10,7 @@
 
 1. **定义内部接口**：挂单（`arm`）、等完成（`wait`）、关闭收口（`cancel_fd`）。
 2. **提供两个实现**：`io_uring`（默认，内核 ≥5.1）与 `epoll`（老内核）。
-3. **隔离库类型**：liburing / epoll 的句柄、SQE/CQE、epoll_event 不出各自翻译单元；`disp.cc` 只见 `Reactor`。
+3. **隔离库类型**：liburing / epoll 的句柄、SQE/CQE、epoll_event 不出各自翻译单元；`disp.cc` 只见 `Proactor`。
 4. **完成项归一**：`res ≥ 0` = 字节数，`res < 0` = `-errno`；关闭收口用 `silent` 标记。
 
 **不负责**：账本（ticket / settle）、事件翻译、管道 / 线程池 / 背压（全部留 `disp.cc`）、业务语义。
@@ -30,20 +30,22 @@ struct Completion {
     bool    silent = false;   // 关闭收口：只结账，不翻事件
 };
 
-class Reactor {
+class Proactor {
 public:
-    virtual ~Reactor() = default;
+    virtual ~Proactor() = default;
     virtual bool   arm(OpCtx& op) = 0;                       // 挂一张申请单
     virtual size_t wait(std::vector<Completion>& out) = 0;   // 阻塞到 ≥1 完成
     virtual size_t cancel_fd(int fd, std::vector<Completion>& out);  // 关闭前收口
     virtual const char* name() const = 0;
 };
 
-std::unique_ptr<Reactor> make_uring();   // 不可用返回 nullptr
-std::unique_ptr<Reactor> make_epoll();
+std::unique_ptr<Proactor> make_uring();   // 不可用返回 nullptr
+std::unique_ptr<Proactor> make_epoll();
 
 }  // namespace disp::detail
 ```
+
+**命名口径**：接口是 Proactor（提交操作 → 收完成项）；`io_uring` 为原生 Proactor，`epoll` 用 Reactor 的就绪机制适配出同一套完成项契约（读写在后端 `wait` 内完成）。`EpollReactor` 类名保留，如实反映其内部机制。
 
 | 字段 / 方法 | 语义 |
 |---|---|
@@ -59,7 +61,7 @@ std::unique_ptr<Reactor> make_epoll();
 ```cpp
 class Dispatcher {
 public:
-    std::unique_ptr<disp::detail::Reactor> reactor;  // 出生时选定；仅循环线程访问
+    std::unique_ptr<disp::detail::Proactor> proactor;  // 出生时选定；仅循环线程访问
     // 以下与后端无关，结构见 modules/01-dispatcher.md
     MpmcQueue queue;
     ThreadPool pool;
@@ -73,13 +75,13 @@ public:
 
 | 后端 | 生命周期 | 选择条件 |
 |---|---|---|
-| `UringReactor` | `io_uring_queue_init` → `io_uring_queue_exit` | 默认；`DOLL_DISP_BACKEND=uring` 可强制 |
+| `UringProactor` | `io_uring_queue_init` → `io_uring_queue_exit` | 默认；`DOLL_DISP_BACKEND=uring` 可强制 |
 | `EpollReactor` | `epoll_create1` → `close(epfd_)` | uring 不可用；`DOLL_DISP_BACKEND=epoll` 可强制 |
 
 ### io_uring 后端
 
 ```cpp
-class UringReactor final : public Reactor {
+class UringProactor final : public Proactor {
     io_uring ring_{};
     bool ok_ = false;
 };
@@ -105,7 +107,7 @@ struct Slot {
     bool    added = false; // 是否已 EPOLL_CTL_ADD
 };
 
-class EpollReactor final : public Reactor {
+class EpollReactor final : public Proactor {
     int epfd_ = -1;
     std::unordered_map<int, Slot> slots_;   // fd → 全双工在飞单
 };
@@ -132,7 +134,7 @@ class EpollReactor final : public Reactor {
 ### 完成项流转
 
 ```text
-Reactor::wait
+Proactor::wait
    └─ vector<Completion>
         └─ handle_completion
              ├─ silent=true  → settle（只结账）
@@ -161,7 +163,7 @@ DOLL_DISP_BACKEND=uring → make_uring()
 
 ### 查询面
 
-`reactor->name()` 只用于诊断与日志，不参与业务分支。
+`proactor->name()` 只用于诊断与日志，不参与业务分支。
 
 ### 与 `disp.cc` 的边界
 
@@ -175,7 +177,7 @@ DOLL_DISP_BACKEND=uring → make_uring()
 ### 线程模型
 
 ```text
-循环线程：run() → reactor.wait() → handle_completion → dispatch_to_pipes
+循环线程：run() → proactor.wait() → handle_completion → dispatch_to_pipes
 其它线程：post() / submit_op() / cancel_fd() 一律投队列，由循环线程代交
 线程池  ：drain_pipe() 消费事件，结果再 post() 回流
 ```
@@ -209,7 +211,7 @@ EpollReactor.slots_[fd].rd/wr.op ── cancel_fd ──→ Completion{-EBADF, o
 4. **fd 类型**：必须是 epoll 可管理的对象（socket / pipe / eventfd / timerfd / evdev）；普通文件禁止走本层。
 5. **关闭纪律**：关闭 fd 前必须 `disp::cancel_fd`，否则 epoll 下在飞单永远收不到完成。
 6. **静默收口**：`silent` 完成项只结账、不投事件，避免重复断连上报。
-7. **所有权**：`OpCtx` 由 `OpTable` 拥有，`Reactor` 只借指针；后端不负责登记/销档。
+7. **所有权**：`OpCtx` 由 `OpTable` 拥有，`Proactor` 只借指针；后端不负责登记/销档。
 8. **非阻塞**：epoll 后端在 `arm` 时保证 fd 非阻塞，避免事件循环被单次 `read/write` 卡住。
 
 ---
@@ -218,6 +220,6 @@ EpollReactor.slots_[fd].rd/wr.op ── cancel_fd ──→ Completion{-EBADF, o
 
 | 阶段 | 状态 |
 |---|---|
-| 设计文档 | ✅ 本文（v0.2） |
+| 设计文档 | ✅ 本文（v0.3） |
 | 计划与操作细则 | ✅ [plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md) §9 |
-| 代码 | ⬜ 未落地 |
+| 代码 | 🟡 P1 已落地：`Proactor` 接口 + io_uring 平移（373 测试全绿）；P2 落地 epoll 后端（`EpollReactor`） |

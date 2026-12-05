@@ -13,7 +13,7 @@
 
 1. **阻塞点只有一个**：板子内核 4.19 没有 io_uring（实测 `syscall(425)` 返回 `ENOSYS`），而 `src/01-dispatcher/disp.cc` 的 `Ring` 强依赖它；每个子进程都自带 01，所以 **5 个可执行文件一个都起不来**。
 2. **改动面很小**：io_uring 只在 01 用了 4 组 API（建环、取 SQE + prep read/write、收 CQE、submit_and_wait），上层 02/03/04/05/06/biz **只调 `disp` 门面**，不碰 liburing。因此回退**只动 01 + 构建 + 少量 fd 生命周期修正**。
-3. **做法**：把 `Ring` 抽成内部 `Reactor` 后端接口，提供 `io_uring` 与 `epoll` 两个实现；运行时先试 uring、失败退 epoll；x64 默认 uring，板子走 epoll。
+3. **做法**：把 `Ring` 抽成内部 `Proactor` 后端接口，提供 `io_uring` 与 `epoll` 两个实现；运行时先试 uring、失败退 epoll；x64 默认 uring，板子走 epoll。
 4. **最大风险不在 epoll 本身**，而在两处语义差：**fd 关闭时在飞申请单的收口**、**阻塞 fd + 短写**。本计划把它们单列为 P3。
 5. 本计划**不含**换内核（另立备选轨道，见 §6），也**不含** C++23 工具链本身（见 §3 P5）。
 
@@ -23,7 +23,7 @@
 
 | # | 决策点 | 选择 | 依据 | 代价 | 影响面 |
 |---|---|---|---|---|---|
-| D1 | 后端形态 | 抽 `Reactor` 内部接口，uring / epoll 两实现 | 业务只依赖门面，库里类型不出 01 | 多 2 个 TU | `src/01-dispatcher/` |
+| D1 | 后端形态 | 抽 `Proactor` 内部接口，uring / epoll 两实现 | 业务只依赖门面，库里类型不出 01 | 多 2 个 TU | `src/01-dispatcher/` |
 | D2 | 选择时机 | **运行时自动**：先 `io_uring_queue_init`，失败退 epoll；支持 `DOLL_DISP_BACKEND=uring\|epoll` 强制 | 一份二进制两端都能跑，测试可强制 | 两条路径都要测 | `disp::create()` |
 | D3 | 编译策略 | `DOLL_EVENT_BACKEND=auto\|uring\|epoll`；armv7 用 epoll 时**不链 liburing** | 少一个交叉依赖 | 需 CMake 分支 | `CMakeLists.txt` |
 | D4 | fd 关闭收口 | 新增 `disp::cancel_fd()`，关闭路径显式调用 | epoll 下 fd 一关，在飞单永远收不到完成，账本会泄漏 | 02/03/04 各加一处调用 | `ipc.cc`/`net.cc`/`tmr.cc` |
@@ -78,9 +78,9 @@
 
 | ID | 任务 | 文件 | 具体改动 | 验收 |
 |---|---|---|---|---|
-| T1.1 | 内部接口 | `src/01-dispatcher/disp_backend.h`（新增） | `struct Completion{int64_t res; OpCtx* op;}`；`class Reactor{arm / wait / cancel_fd}` | 编译通过 |
-| T1.2 | uring 平移 | `src/01-dispatcher/disp_uring.cc`（新增） | 现有 `Ring` 代码移入，实现 `Reactor`；`DOLL_HAS_URING` 条件编译 | 行为与现状一致 |
-| T1.3 | 编排改造 | `src/01-dispatcher/disp.cc` | 删除 `Ring`；`submit_now`→`reactor.arm`；`harvest`→遍历 `Completion`；`run`→`reactor.wait`；`create` 选后端 | x64 全量绿 |
+| T1.1 | 内部接口 | `src/01-dispatcher/disp_backend.h`（新增） | `struct Completion{int64_t res; OpCtx* op;}`；`class Proactor{arm / wait / cancel_fd}` | 编译通过 |
+| T1.2 | uring 平移 | `src/01-dispatcher/disp_uring.cc`（新增） | 现有 `Ring` 代码移入，实现 `Proactor`；`DOLL_HAS_URING` 条件编译 | 行为与现状一致 |
+| T1.3 | 编排改造 | `src/01-dispatcher/disp.cc` | 删除 `Ring`；`submit_now`→`proactor.arm`；`harvest`→遍历 `Completion`；`run`→`proactor.wait`；`create` 选后端 | x64 全量绿 |
 | T1.4 | 选择与强制 | `disp.cc` + CMake | `auto/uring/epoll`；`DOLL_DISP_BACKEND` 环境变量 | 强制 epoll 未实现时给清晰错误 |
 
 ### P2 epoll 后端（1.5 人日）
