@@ -207,6 +207,9 @@ size_t drop_count(Dispatcher& d) { return d.dropped.load(); }
 // ===== 编排函数 =====
 
 static void drain_pipe(std::shared_ptr<Pipe> pipe);   // 前置声明（调度点在前）
+static void cancel_now(Dispatcher& d, int fd);        // 前置：关闭收口（循环线程执行）
+static void handle_completions(Dispatcher& d, const std::vector<detail::Completion>& completions,
+                               uint64_t now_ns);      // 前置：完成项结算 + 翻译 + 入队
 
 void enqueue_event(Dispatcher& d, Event&& ev) {       // 入队点：backpressure 判定套在入队口
     bool ok = with(backpressure(d, ev), [&] {         // 业务：入队
@@ -230,6 +233,14 @@ void submit_op(Dispatcher& d, OpCtx op) {
         if (std::this_thread::get_id() == d.loop_id) submit_now(d, std::move(op));
         else post(d, Event{kTypeSubmitOp, kInternalWakeSource, kNoPipe, clock_ns(),
                            std::move(op), &kTypeSubmitOp});    // 代交：循环线程执行
+    });
+}
+
+void cancel_fd(Dispatcher& d, int fd) {
+    with(live(d), [&] {
+        if (std::this_thread::get_id() == d.loop_id) cancel_now(d, fd);
+        else post(d, Event{kTypeCancelFd, kInternalWakeSource, kNoPipe, clock_ns(),
+                           fd, &kTypeCancelFd});               // 代交：循环线程执行
     });
 }
 
@@ -275,8 +286,12 @@ void dispatch_to_pipes(Dispatcher& d) {               // 排空队列 → 按 ev
     Event ev;
     while (d.queue.try_dequeue(ev)) {
         if (ev.type == EventType(kTypeSubmitOp)) {    // 代交：循环线程执行申请单
-            submit_now(d, std::any_cast<OpCtx>(ev.payload));
-            continue;
+            if (d.running.load()) submit_now(d, std::any_cast<OpCtx>(ev.payload));
+            continue;                                 // 停后不再上环
+        }
+        if (ev.type == EventType(kTypeCancelFd)) {    // 代交：关闭前收口
+            if (d.running.load()) cancel_now(d, std::any_cast<int>(ev.payload));
+            continue;                                 // 停后不再改兴趣
         }
         std::shared_ptr<Pipe> pipe;
         {
@@ -316,7 +331,13 @@ static void drain_pipe(std::shared_ptr<Pipe> pipe) {  // 同管道消费串行�
     }
 }
 
-static void harvest_into_queue(Dispatcher& d, const std::vector<detail::Completion>& completions,
+static void cancel_now(Dispatcher& d, int fd) {       // 关闭前收口 → 静默结账（仅循环线程）
+    std::vector<detail::Completion> completions;
+    (void)d.proactor->cancel_fd(fd, completions);
+    handle_completions(d, completions, clock_ns());
+}
+
+static void handle_completions(Dispatcher& d, const std::vector<detail::Completion>& completions,
                                uint64_t now_ns) {   // 遍历完成项 → settle → translate → 入队
     for (const auto& completion : completions) {
         auto* op = completion.op;
@@ -346,7 +367,7 @@ void run(Dispatcher& d) {
         completions.clear();
         d.proactor->wait(completions);                // ①② 提交已挂单，等 ≥1 完成
         uint64_t now_ns = clock_ns();                // 每圈取一次时钟，整批同刻
-        harvest_into_queue(d, completions, now_ns);  // ③ 遍历完成项（结算 + 翻译 + 入队）
+        handle_completions(d, completions, now_ns);  // ③ 遍历完成项（结算 + 翻译 + 入队）
         dispatch_to_pipes(d);                        // ④ 队列 → 管道 → 线程池
     }
     dispatch_to_pipes(d);                            // 收尾排空

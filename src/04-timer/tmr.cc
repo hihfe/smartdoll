@@ -107,6 +107,7 @@ public:
     size_t      late_cancels = 0;
     OpCtx       wait;        // timerfd 常驻读申请单（原型；每 fire 重挂一副本）
     uint64_t    expirations_buf = 0;
+    std::atomic<bool> wait_inflight{false};   // 读单在飞标记：重挂去重（同 fd 同方向唯一）
     std::atomic<bool> running{true};
 
     bool stopped() const { return !running.load(); }   // live 切面查
@@ -235,7 +236,11 @@ Aspect heap(Timer& t) {
 }
 
 void fire_due(Timer& t, uint64_t now_ns, uint64_t expirations) {
-    with(live(t), heap(t), rearm(t.d, t.wait), [&] {
+    struct RearmOnExit {                     // 读完成必重挂（异常路也执行）；经在飞守卫去重
+        Timer& t;
+        ~RearmOnExit() { rearm_wait(t); }
+    } rearm_on_exit{t};
+    with(live(t), heap(t), [&] {
         while (!t.heap.empty() && t.heap.top().due_ns <= now_ns) {
             HeapItem top = t.heap.top();
             t.heap.pop();
@@ -261,10 +266,13 @@ void fire_due(Timer& t, uint64_t now_ns, uint64_t expirations) {
 void on_timer_event(Timer& t, const Event& ev) {
     with(ev, {
         {kTypeTimeout, [&](const Event& e) {
+            t.wait_inflight = false;                  // 本次读单已完成
             fire_due(t, clock_ns(), std::any_cast<uint64_t>(e.payload));
         }},
         {kTypeError, [&](const Event&) {              // 自愈重建 + 重挂（异常即自愈）
+            t.wait_inflight = false;                  // 本次读单已收口
             with(heap(t), [&] {
+                disp::cancel_fd(t.d, t.tfd.fd());     // 旧 fd 关闭前收口
                 t.tfd.rebuild();
                 t.wait.fd = t.tfd.fd();
             });
@@ -274,6 +282,7 @@ void on_timer_event(Timer& t, const Event& ev) {
 }
 
 static void rearm_wait(Timer& t) {                    // 挂/重挂 timerfd 读申请单（经 01 代交）
+    if (t.wait_inflight.exchange(true)) return;       // 已有在飞读单：重挂跳过（同 fd 同方向唯一）
     disp::submit_op(t.d, t.wait);
 }
 
@@ -353,6 +362,7 @@ bool resume_group(Timer& t, GroupId g) {
 
 void stop(Timer& t) {
     if (!t.running.exchange(false)) return;             // 幂等
+    disp::cancel_fd(t.d, t.tfd.fd());                   // 关 timerfd 前收口在飞读单
     with(heap(t), [&] {                                 // 清零 timerfd → 摘堆清账本
         t.tfd.clear();
         while (!t.heap.empty()) t.heap.pop();

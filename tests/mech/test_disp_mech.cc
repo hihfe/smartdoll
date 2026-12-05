@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -501,4 +502,88 @@ TEST_CASE("01：DOLL_DISP_BACKEND=epoll 强制老内核后端时 create 成功",
     auto fx = build_env_forced_to_epoll();
     run_create_with_forced_epoll(*fx);
     expect_epoll_reactor_created(*fx);
+}
+
+TEST_CASE("01：cancel_fd 跨线程代交——在飞读单静默收口且同 fd 可再挂", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        int probe_fd = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf{};
+        std::array<char, 8> probe_buf{};
+        OpCtx cancelled_op{};
+        OpCtx rearm_op{};
+        OpCtx probe_op{};
+        bool no_event_after_cancel = false;
+        bool probe_seen = false;
+        ssize_t peer_wrote = -1;
+        bool got_read = false;
+        size_t events = 0;
+        size_t late_drops_after = size_t(-1);
+
+        ~Fx() {
+            if (a >= 0) ::close(a);
+            if (b >= 0) ::close(b);
+            if (probe_fd >= 0) ::close(probe_fd);
+        }
+    };
+
+    auto build_loop_with_socketpair_and_probe = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->a = fds[0];
+        fx->b = fds[1];
+        fx->probe_fd = ::eventfd(0, EFD_NONBLOCK);
+        REQUIRE(fx->probe_fd >= 0);
+        fx->cancelled_op.kind = IoKind::kSocketRead;
+        fx->cancelled_op.fd = fx->a;
+        fx->cancelled_op.source = 9;
+        fx->cancelled_op.pipe = fx->box.pipe();
+        fx->cancelled_op.buf = fx->buf.data();
+        fx->cancelled_op.len = fx->buf.size();
+        fx->probe_op.kind = IoKind::kEventFdWake;
+        fx->probe_op.fd = fx->probe_fd;
+        fx->probe_op.source = 77;                        // 非内部源 → 翻 kTypeWake 入盒
+        fx->probe_op.pipe = fx->box.pipe();
+        fx->probe_op.buf = fx->probe_buf.data();
+        fx->probe_op.len = fx->probe_buf.size();
+        return fx;
+    };
+    auto run_submit_cancel_then_rearm_with_probe = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.cancelled_op);          // 代交上环
+        disp::cancel_fd(*fx.f.d, fx.a);                     // 跨线程（测试线程 ≠ 循环线程）代交收口
+        fx.no_event_after_cancel = !fx.box.wait_count(1, ms(100));
+        fx.rearm_op = fx.cancelled_op;                      // 同 fd 再挂：槽已释放才成功
+        disp::submit_op(*fx.f.d, fx.rearm_op);
+        disp::submit_op(*fx.f.d, fx.probe_op);              // FIFO 屏障：探针排在上环事件之后
+        const uint64_t one = 1;
+        (void)::write(fx.probe_fd, &one, sizeof(one));
+        fx.probe_seen = fx.box.wait_count(1, ms(1000));     // 探针到 = 上环未被拒
+        fx.peer_wrote = ::write(fx.b, "hello", 5);
+        fx.got_read = fx.box.wait_count(2, ms(1000));
+        fx.events = fx.box.all().size();
+        fx.late_drops_after = disp::late_drop_count(*fx.f.d);
+    };
+    auto expect_silent_cancel_and_rearmed_read = [](const Fx& fx) {
+        REQUIRE(fx.no_event_after_cancel);                  // 静默收口：不投完成项事件
+        REQUIRE(fx.probe_seen);
+        REQUIRE(fx.peer_wrote == 5);
+        REQUIRE(fx.got_read);
+        REQUIRE(fx.events == 2);                            // 探针 1 + 再挂读完成 1
+        size_t read_done = 0, wake = 0;
+        for (const auto& ev : fx.box.all()) {
+            if (ev.type == EventType(kTypeIoReadDone)) ++read_done;
+            if (ev.type == EventType(kTypeWake)) ++wake;
+        }
+        REQUIRE(wake == 1);
+        REQUIRE(read_done == 1);
+        REQUIRE(fx.late_drops_after == 0);                  // 收口是结账，不是迟到拒收
+    };
+
+    auto fx = build_loop_with_socketpair_and_probe();
+    run_submit_cancel_then_rearm_with_probe(*fx);
+    expect_silent_cancel_and_rearmed_read(*fx);
 }

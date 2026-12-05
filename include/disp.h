@@ -29,6 +29,7 @@ inline constexpr EventDef kTypeWake       {3, kDisp, Qos::kBlock};   // eventfd 
 inline constexpr EventDef kTypeError      {4, kDisp, Qos::kBlock};   // 错误事件（本层拦截后上报）
 inline constexpr EventDef kTypeTimeout    {5, kDisp, Qos::kBlock};   // 定时唤醒：timerfd 读完成，通知提交方（04）
 inline constexpr EventDef kTypeSubmitOp   {6, kDisp, Qos::kBlock};   // 内部：申请单代交（非循环线程 post 形），只回 01 自己的分发口
+inline constexpr EventDef kTypeCancelFd   {7, kDisp, Qos::kBlock};   // 内部：关闭前收口（非循环线程代交），只回 01 自己的分发口
 
 using SourceId = uint32_t;     // 来源编号：fd / 设备 / 进程
 constexpr SourceId kInternalWakeSource = 0;   // 保留：内部唤醒专用，永不分配给业务/对端
@@ -97,6 +98,7 @@ DispatcherPtr create();                 // 资源出生（RAII）
 void post(Dispatcher&, Event);          // 入队并写 eventfd 唤醒循环
 void submit(Dispatcher&, Task);         // 任务进线程池消费，结果由 fn 自行 post() 回流
 void submit_op(Dispatcher&, OpCtx);     // 申请单提交口：登记账本 + 上环（仅循环线程，其他线程 post() 代交）
+void cancel_fd(Dispatcher&, int fd);    // 关闭前收口：移出后端兴趣 + 在飞单静默结账（任意线程；先调后 close）
 void run(Dispatcher&);                  // 进入事件循环，阻塞到 stop
 void stop(Dispatcher&);                 // 资源死：置位 → 唤醒 → drain 队列 → 等在飞结清 → 释放
 

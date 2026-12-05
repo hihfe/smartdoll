@@ -98,8 +98,9 @@ bool response_keep_alive(const HttpResponseHead& head) {
     return head.http_1_1;   // HTTP/1.1 缺省可复用；1.0 缺省关
 }
 
-void close_fd(ConnRecord& conn) {
+void close_fd(Net& net, ConnRecord& conn) {
     if (conn.fd < 0) return;
+    disp::cancel_fd(net.d, conn.fd);   // 关闭前收口在飞读写单（epoll 下必须）
     ::shutdown(conn.fd, SHUT_RDWR);
     ::close(conn.fd);
     conn.fd = -1;
@@ -311,7 +312,7 @@ void finish_response_locked(Net& net, ConnRecord& conn, int32_t why) {
     conn.http = HttpReadState{};
     conn.state = ConnState::kIdle;
     if (!keep) {
-        close_fd(conn);
+        close_fd(net, conn);
         conn.up = false;
     }
 }
@@ -327,7 +328,7 @@ void fail_stream_locked(Net& net, ConnRecord& conn, NetErr why) {
     conn.up = false;
     conn.state = ConnState::kIdle;
     clear_write_locked(conn);
-    close_fd(conn);
+    close_fd(net, conn);
 }
 
 void process_body_locked(Net& net, ConnRecord& conn, std::string_view bytes) {
@@ -432,7 +433,7 @@ void handle_eof_locked(Net& net, ConnRecord& conn) {
         if (conn.http.head && conn.http.form == BodyForm::kEof) {
             finish_response_locked(net, conn, int32_t(NetErr::kOk));
             if (!conn.closed && conn.fd >= 0) {   // EOF 本身就是连接关闭
-                close_fd(conn);
+                close_fd(net, conn);
                 conn.up = false;
             }
             return;
@@ -443,7 +444,7 @@ void handle_eof_locked(Net& net, ConnRecord& conn) {
     // 空闲断连：报事实并按退避重连（只恢复空闲连接，绝不重放请求）。
     emit_event(net, conn, make_down_event(conn.id, conn.terminal, int32_t(NetErr::kBroken)));
     clear_write_locked(conn);
-    close_fd(conn);
+    close_fd(net, conn);
     conn.up = false;
     conn.state = ConnState::kIdle;
     if (!conn.closed) schedule_reconnect_locked(net, conn);
@@ -458,7 +459,7 @@ void handle_transport_error_locked(Net& net, ConnRecord& conn, int32_t why) {
     }
     emit_event(net, conn, make_down_event(conn.id, conn.terminal, code));
     clear_write_locked(conn);
-    close_fd(conn);
+    close_fd(net, conn);
     conn.up = false;
     conn.state = ConnState::kIdle;
     if (!conn.closed) schedule_reconnect_locked(net, conn);
@@ -807,7 +808,7 @@ void fail_all(Net& net, int32_t why) {
         conn->in_flight = false;
         conn->state = ConnState::kClosed;
         emit_event(net, *conn, make_down_event(conn->id, conn->terminal, why));
-        close_fd(*conn);
+        close_fd(net, *conn);
     }
 }
 
@@ -954,7 +955,7 @@ bool close_conn(Net& net, ConnId conn) {
     clear_write_locked(*record);
     cancel_timer(net.timer, record->connect_th);
     cancel_timer(net.timer, record->read_th);
-    close_fd(*record);
+    close_fd(net, *record);
     if (was_live)
         emit_event(net, *record,
                    make_down_event(record->id, record->terminal, int32_t(NetErr::kClosed)));
@@ -986,7 +987,7 @@ void stop(Net& net) {
             cancel_timer(net.timer, record->read_th);
             record->closed = true;
             record->dead = true;
-            close_fd(*record);
+            close_fd(net, *record);
         }
     }
     {

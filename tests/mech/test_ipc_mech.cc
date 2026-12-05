@@ -610,3 +610,64 @@ TEST_CASE("02：seq 跳号 → kTypeIpcDataLost（崩溃重建对账）", "[02]"
     run_skip_seq_then_capture_gap(*fx);
     expect_gap_range_reported_and_flow_continues(*fx);
 }
+
+TEST_CASE("02：大帧短写——按 offset 续写，整帧送达", "[02]") {
+    struct Fx {
+        std::unique_ptr<IpcHarness> h;
+        IpcMessage req{};
+        IpcMessage resp{};
+        size_t payload_bytes = 512 * 1024;      // 远大于 little 发送缓冲，必然短写
+        bool sndbuf_set = false;
+        RequestId id = 0;
+        bool request_seen = false;
+        std::optional<Event> in;
+        IpcMessageView in_view{};
+        bool response_seen = false;
+        std::optional<Event> out;
+        IpcMessageView out_view{};
+        uint64_t pending_after = size_t(-1);
+    };
+
+    auto build_loopback_with_tiny_sndbuf = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<IpcHarness>();
+        fx->req.body.resize(fx->payload_bytes);
+        for (size_t i = 0; i < fx->req.body.size(); ++i)
+            fx->req.body[i] = char('a' + (i % 26));
+        fx->resp.body = R"({"ok":1})";
+        int sndbuf = 16 * 1024;
+        fx->sndbuf_set = ::setsockopt(ipc::peer_fd(*fx->h->ip, fx->h->peer), SOL_SOCKET,
+                                      SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0;
+        return fx;
+    };
+    auto run_big_request_roundtrip = [](Fx& fx) {
+        if (!fx.sndbuf_set) return;
+        fx.id = ipc::request(*fx.h->ip, fx.h->peer, fx.req, fx.h->box.pipe(), 2'000'000'000ull);
+        fx.request_seen = fx.h->box.wait_type(kTypeIpcRequest, ms(5000));
+        fx.in = fx.h->find(kTypeIpcRequest);
+        if (fx.in) {
+            fx.in_view = std::any_cast<IpcMessageView>(fx.in->payload);
+            ipc::respond(*fx.h->ip, fx.in->source, fx.id, fx.resp, int32_t(IpcError::kOk));
+        }
+        fx.response_seen = fx.h->box.wait_type(kTypeIpcResponse, ms(5000));
+        fx.out = fx.h->find(kTypeIpcResponse);
+        if (fx.out) fx.out_view = std::any_cast<IpcMessageView>(fx.out->payload);
+        fx.pending_after = ipc::pending_count(*fx.h->ip);
+    };
+    auto expect_whole_frame_delivered_and_reconciled = [](const Fx& fx) {
+        REQUIRE(fx.sndbuf_set);
+        REQUIRE(fx.id != 0);
+        REQUIRE(fx.request_seen);
+        REQUIRE(fx.in.has_value());
+        REQUIRE(fx.in_view.body.size() == fx.payload_bytes);   // 短写续写：尾部不丢
+        REQUIRE(fx.in_view.body == fx.req.body);
+        REQUIRE(fx.response_seen);
+        REQUIRE(fx.out.has_value());
+        REQUIRE(fx.out_view.head.request_id == fx.id);
+        REQUIRE(fx.pending_after == 0u);
+    };
+
+    auto fx = build_loopback_with_tiny_sndbuf();
+    run_big_request_roundtrip(*fx);
+    expect_whole_frame_delivered_and_reconciled(*fx);
+}

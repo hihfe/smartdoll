@@ -315,3 +315,34 @@
 - 校验：本机解包 `uboot-images.tar.gz` 后 `md5sum -c uboot.md5` → 两块镜像 **OK**（与板上原文件一致）。
 - 回滚：把对应 tar 解回原路径即可；U-Boot 旧镜像刷写用板上原路径的 `u-boot-mmc.imx` / `u-boot-nand.imx`（`dd` 刷写步骤不在本计划范围，动 U-Boot 前另行确认）。
 - `out/` 在 `.gitignore` 内，本机副本不入库；板上副本不受本仓库操作影响。
+
+---
+
+## 11. P3 收口清单（2026-12-05）
+
+### 11.1 申请单 fd 属性（T3.5）
+
+| 提交点 | IO 形 | fd | 非阻塞来源 |
+|---|---|---|---|
+| 01 `create` 内部唤醒 | `kEventFdWake` | `eventfd(EFD_NONBLOCK)` | 创建即非阻塞 |
+| 02 `register_peer` 读单 | `kSocketRead` | accepted / connected UDS | accept / connect 处 `O_NONBLOCK`（P3 补齐） |
+| 02 `submit_write` 写单 | `kSocketWrite` | 同 peer fd | 同上（短写按 offset 续写） |
+| 02 `ring_for` 唤醒读单 | `kEventFdWake` | ShmRing efd | `eventfd(EFD_CLOEXEC \| EFD_NONBLOCK)`（P3 统一） |
+| 02 接管环唤醒读单 | `kEventFdWake` | 对端 efd | 创建端统一非阻塞；后端 `arm` 兜底 |
+| 03 net 读写 | `kSocket*` | socket | 建连处 `O_NONBLOCK` |
+| 03 terminal 读写 | `kSocket*` | socket | 建连处 `O_NONBLOCK` |
+| 04 `rearm_wait` | `kTimerWait` | timerfd | `TFD_NONBLOCK` |
+| 05 stio/txio | 线程池 `submit` / 阻塞 ALSA | — | 不占申请单 |
+
+### 11.2 关闭收口点（T3.1）
+
+> §9 A.7 为示例清单；P3 实际收口点以下表为准。
+
+| 关闭点 | 收口动作 |
+|---|---|
+| 02 `close_peer` | `disp::cancel_fd(peer fd)` → shutdown/close |
+| 02 `stop` / `close_connections` | peer fd 与环 efd 全部先 `cancel_fd`，再 close/clear |
+| 03 `close_fd`（net） | `disp::cancel_fd(conn fd)` → shutdown/close |
+| 03 `close_terminal_fd`（terminal） | 同上 |
+| 04 `stop` / `rebuild` | 关 timerfd 前 `cancel_fd` |
+| 01 `stop` 排空 | 丢弃 `kTypeSubmitOp` / `kTypeCancelFd`：停后不再上环/改兴趣 |

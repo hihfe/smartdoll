@@ -87,8 +87,9 @@ Event make_terminal_event(EventType type, SourceId source, PipeId pipe, std::any
     return ev;
 }
 
-void close_terminal_fd(ConnRecord& conn) {
+void close_terminal_fd(Net& net, ConnRecord& conn) {
     if (conn.fd < 0) return;
+    disp::cancel_fd(net.d, conn.fd);   // 关闭前收口在飞读写单（epoll 下必须）
     ::shutdown(conn.fd, SHUT_RDWR);
     ::close(conn.fd);
     conn.fd = -1;
@@ -152,7 +153,7 @@ void close_terminal_locked(Net& net, ConnRecord& conn, int32_t why) {
     emit_terminal_event(net, conn,
                         make_terminal_event(kTypeNetDown, SourceId(conn.id), conn.events,
                                    NetConnInfo{conn.id, conn.terminal, why}, &kTypeNetDown));
-    close_terminal_fd(conn);
+    close_terminal_fd(net, conn);
 }
 
 void send_voice_frame_locked(Net& net, ConnRecord& conn, TerminalId terminal, VoiceMeta meta,

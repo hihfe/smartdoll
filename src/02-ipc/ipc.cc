@@ -132,6 +132,7 @@ struct PeerRecord {                     // 每对端一份（unique_ptr 持有�
     std::vector<std::byte> write_buf;   // 在飞写缓冲（仅 writing=false 时可换，防写单读悬垂）
     std::deque<std::vector<std::byte>> wq;
     bool writing = false;
+    size_t write_off = 0;               // 在飞写偏移：短写后续写同一帧
 };
 
 struct RingRecord {                     // 每环一份（环回时读写同体；跨进程按方向 tx/rx 各一条）
@@ -320,7 +321,7 @@ ShmRing::ShmRing(size_t capacity) {
     if (::ftruncate(memfd_, off_t(map_size_)) != 0) goto fail;
     map_ = ::mmap(nullptr, map_size_, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
     if (map_ == MAP_FAILED) { map_ = nullptr; goto fail; }
-    efd_ = ::eventfd(0, EFD_CLOEXEC);        // 阻塞形：01 读单在内核睡等，非空才醒
+    efd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);   // 非阻塞：就绪后非阻塞读，不卡事件循环
     if (efd_ < 0) { ::munmap(map_, map_size_); map_ = nullptr; goto fail; }
     return;
 fail:
@@ -503,6 +504,19 @@ PeerId register_peer(Ipc& ip, int fd, PipeId events) {
     return id;
 }
 
+// 按当前写缓冲与偏移挂一张写单（调用方持 rec.wmu）
+static void submit_write(Ipc& ip, PeerRecord& rec) {
+    OpCtx op{};
+    op.kind = IoKind::kSocketWrite;
+    op.fd = rec.fd;
+    op.source = rec.id;
+    op.pipe = ip.inbox;
+    op.buf = rec.write_buf.data() + rec.write_off;
+    op.len = rec.write_buf.size() - rec.write_off;
+    op.row = &kOpUringIo;
+    disp::submit_op(ip.d, op);
+}
+
 // UDS 写：队列 + 单飞（在飞写缓冲不换，防 01 读单 buf 悬垂）
 bool queue_frame(Ipc& ip, PeerId to, std::vector<std::byte> frame) {
     PeerRecord* rec = nullptr;
@@ -517,15 +531,8 @@ bool queue_frame(Ipc& ip, PeerId to, std::vector<std::byte> frame) {
     if (rec->writing) { rec->wq.push_back(std::move(frame)); return true; }
     rec->write_buf = std::move(frame);
     rec->writing = true;
-    OpCtx op{};
-    op.kind = IoKind::kSocketWrite;
-    op.fd = rec->fd;
-    op.source = rec->id;
-    op.pipe = ip.inbox;
-    op.buf = rec->write_buf.data();
-    op.len = rec->write_buf.size();
-    op.row = &kOpUringIo;
-    disp::submit_op(ip.d, op);
+    rec->write_off = 0;
+    submit_write(ip, *rec);
     return true;
 }
 
@@ -557,8 +564,14 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
         std::lock_guard lk(rec->wmu);       // 写队列一并作废
         rec->wq.clear();
         rec->writing = false;
+        rec->write_off = 0;
     }
-    if (rec->fd >= 0) { ::shutdown(rec->fd, SHUT_RDWR); ::close(rec->fd); rec->fd = -1; }
+    if (rec->fd >= 0) {
+        disp::cancel_fd(ip.d, rec->fd);     // 在飞读写单先收口，再关 fd（epoll 下必须）
+        ::shutdown(rec->fd, SHUT_RDWR);
+        ::close(rec->fd);
+        rec->fd = -1;
+    }
 
     for (auto& e : ip.pending.take_to(pid)) {           // 未决请求 kBroken 回填
         if (e.th) tmr::cancel(ip.timer, e.th);
@@ -636,21 +649,26 @@ void on_read_done(Ipc& ip, const Event& ev) {
 void on_write_done(Ipc& ip, const Event& ev) {
     PeerRecord* rec = lookup_peer(ip, ev.source);
     if (!rec) return;
+    const auto& io = std::any_cast<IoResult>(ev.payload);
     std::lock_guard lk(rec->wmu);
+    if (rec->dead || rec->fd < 0) {
+        rec->wq.clear();
+        rec->writing = false;
+        rec->write_off = 0;
+        return;
+    }
+    rec->write_off += io.bytes;                          // 短写：按 offset 续写同一帧
+    if (rec->write_off < rec->write_buf.size()) {        // 未写满 → 保留缓冲与偏移，重挂剩余
+        submit_write(ip, *rec);
+        return;
+    }
     rec->writing = false;
-    if (rec->dead || rec->fd < 0 || rec->wq.empty()) { rec->wq.clear(); return; }
-    rec->write_buf = std::move(rec->wq.front());              // 写完成 → 释放发送缓冲，续下一批
+    rec->write_off = 0;
+    if (rec->wq.empty()) { rec->wq.clear(); return; }
+    rec->write_buf = std::move(rec->wq.front());         // 写完 → 释放发送缓冲，续下一批
     rec->wq.pop_front();
     rec->writing = true;
-    OpCtx op{};
-    op.kind = IoKind::kSocketWrite;
-    op.fd = rec->fd;
-    op.source = rec->id;
-    op.pipe = ip.inbox;
-    op.buf = rec->write_buf.data();
-    op.len = rec->write_buf.size();
-    op.row = &kOpUringIo;
-    disp::submit_op(ip.d, op);
+    submit_write(ip, *rec);
 }
 
 // 取一块（peek 不摘）：回填 ring/from、seq 对账（跳号投 DataLost）；空 = nullopt。
@@ -779,6 +797,7 @@ void acceptor_loop(Ipc& ip) {                            // 专用线程：poll 
         if (fds[0].revents & POLLIN) {
             const int client_fd = ::accept(lfd, nullptr, nullptr);
             if (client_fd >= 0) {
+                ::fcntl(client_fd, F_SETFL, ::fcntl(client_fd, F_GETFL, 0) | O_NONBLOCK);   // 读单非阻塞
                 register_peer(ip, client_fd, ip.listen_events);   // accept → 首挂读单
             }
         }
@@ -888,6 +907,7 @@ PeerId connect(Ipc& ip, const std::string& path, PipeId events) {
             ::close(fd);
             return 0;
         }
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);   // 读单非阻塞：不卡事件循环
         return register_peer(ip, fd, events);            // 建立即提交首张读申请单
     });
 }
@@ -997,9 +1017,15 @@ void close_connections(Ipc& ip) {
     {
         std::lock_guard lk(ip.mu);
         for (auto& [_, rec] : ip.peers) {
-            if (rec->fd >= 0) { ::shutdown(rec->fd, SHUT_RDWR); ::close(rec->fd); rec->fd = -1; }
+            if (rec->fd >= 0) {
+                disp::cancel_fd(ip.d, rec->fd);   // 断开前收口在飞单
+                ::shutdown(rec->fd, SHUT_RDWR);
+                ::close(rec->fd);
+                rec->fd = -1;
+            }
             rec->dead = true;
         }
+        for (auto& [_, rr] : ip.rings) disp::cancel_fd(ip.d, rr->ring.wake_fd());   // 环 efd 唤醒单收口
         ip.rings.clear();
         ip.tx_ring.clear();
         ip.rx_ring.clear();

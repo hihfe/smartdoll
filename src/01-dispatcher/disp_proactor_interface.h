@@ -23,7 +23,7 @@ struct Completion {          // 完成项归一：res ≥0 = 字节数，<0 = -e
 class Proactor {              // 事件后端：挂单 / 等完成 / 关闭收口
 public:
     virtual ~Proactor() = default;
-    virtual bool   arm(OpCtx& op) = 0;                      // 挂一张申请单（SQ 满等失败返回 false）
+    virtual bool   arm(OpCtx& op) = 0;                      // 挂一张申请单（SQ 满/同向占用/fd 无效等失败返回 false）
     virtual size_t wait(std::vector<Completion>& out) = 0;  // 提交已挂单，阻塞到 ≥1 完成，追加到 out
     virtual size_t cancel_fd(int fd, std::vector<Completion>& out) {   // 关闭前收口：在飞单合成 silent 完成项
         (void)fd;
