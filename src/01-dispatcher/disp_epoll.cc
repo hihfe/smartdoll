@@ -1,7 +1,7 @@
 // ===== disp_epoll.cc：epoll 后端（Proactor 的老内核实现） =====
 // 内部用 Reactor 的就绪机制（epoll_wait）适配出完成项语义：读写在后端 wait 内完成，
 // 对上只交 Completion。语义与 io_uring 后端一致，操作细则见计划文档 §9 附录 A。
-#include "disp_backend.h"
+#include "proactor_interface.h"
 
 #include <fcntl.h>
 #include <sys/epoll.h>

@@ -1,6 +1,6 @@
 #pragma once
 
-// ===== disp_backend.h：01 事件后端内部接口（Proactor） =====
+// ===== proactor_interface.h：01 事件后端内部接口（Proactor） =====
 // 两种后端（io_uring / epoll）只在本接口后面实现；库类型（SQE/CQE、epoll_event）
 // 不出各自翻译单元，disp.cc 只见本文件。结构/契约/不变量见 doc/epoll-backend.md。
 // 命名口径：接口是 Proactor（提交操作 → 收完成项）；io_uring 原生 Proactor，

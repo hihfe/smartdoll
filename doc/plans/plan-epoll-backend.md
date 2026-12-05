@@ -78,7 +78,7 @@
 
 | ID | 任务 | 文件 | 具体改动 | 验收 |
 |---|---|---|---|---|
-| T1.1 | 内部接口 | `src/01-dispatcher/disp_backend.h`（新增） | `struct Completion{int64_t res; OpCtx* op;}`；`class Proactor{arm / wait / cancel_fd}` | 编译通过 |
+| T1.1 | 内部接口 | `src/01-dispatcher/proactor_interface.h`（新增） | `struct Completion{int64_t res; OpCtx* op;}`；`class Proactor{arm / wait / cancel_fd}` | 编译通过 |
 | T1.2 | uring 平移 | `src/01-dispatcher/disp_uring.cc`（新增） | 现有 `Ring` 代码移入，实现 `Proactor`；`DOLL_HAS_URING` 条件编译 | 行为与现状一致 |
 | T1.3 | 编排改造 | `src/01-dispatcher/disp.cc` | 删除 `Ring`；`submit_now`→`proactor.arm`；`harvest`→遍历 `Completion`；`run`→`proactor.wait`；`create` 选后端 | x64 全量绿 |
 | T1.4 | 选择与强制 | `disp.cc` + CMake | `auto/uring/epoll`；`DOLL_DISP_BACKEND` 环境变量 | 强制 epoll 未实现时给清晰错误 |

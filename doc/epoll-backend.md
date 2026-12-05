@@ -19,7 +19,7 @@
 
 ## 数据结构
 
-### 内部契约（`disp_backend.h`）
+### 内部契约（`proactor_interface.h`）
 
 ```cpp
 namespace disp::detail {
