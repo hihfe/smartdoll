@@ -278,3 +278,40 @@
 | `tmr.cc` 析构 | 关闭 `fd_` 前同左 |
 
 > io_uring 后端 `cancel_fd` 为空实现，上述调用点在 uring 下不改变现行为。
+
+---
+
+## 10. P0 环境固化记录（2026-12-05）
+
+### 10.1 开发机（x64）
+
+| 项 | 值 |
+|---|---|
+| 分支 | `feat/epoll-backend`（自 `main@eff634d` 切出，基线 `0b055bd` 为其祖先） |
+| 构建 | `cmake --build build -j` |
+| 测试 | `ctest --test-dir build` → **370/370 通过**（`e2e_dialog_real`、`e2e_dialog_llm_real` 按设计 Skip） |
+
+### 10.2 板子（EmbedFire i.MX6ULL）
+
+| 项 | 值 |
+|---|---|
+| SSH | `ssh imx6ull` → `debian@npi.local`（Host 见 `~/.ssh/config`，不入库） |
+| IP | wlan0 `192.168.31.163/24`；usb0 `192.168.7.2/30`（USB RNDIS） |
+| 串口 | 本机未接 USB 串口（`/dev/ttyUSB*` 不存在），调试走 SSH |
+| 系统 | Debian 10 buster，内核 `4.19.35-imx6 armv7l`（单核），glibc 2.28 |
+| 资源 | 486MB DDR3（记录时 available 352MB），eMMC 根分区 7.1G（已用 907M） |
+| 板载工具 | g++ 8.3.0、CMake 3.13.4（均低于工程要求，交叉编译见 P5） |
+| io_uring | `grep -c io_uring /proc/kallsyms` = 0（与 §2.1 实测一致） |
+| 凭据 | 镜像 banner 公示默认口令，按 Q2 约定不落仓库/文档 |
+
+### 10.3 备份（T0.2，可回滚）
+
+| 内容 | 板上位置 | 本机副本 |
+|---|---|---|
+| `/boot`（19M） | `/opt/backup/p0-20261205/boot.tar.gz` | `out/backup-p0-20261205/boot.tar.gz` |
+| `/etc/wpa_supplicant`（52K） | `…/wpa_supplicant.tar.gz` | 同名副本 |
+| U-Boot 镜像（984K） | `…/uboot-images.tar.gz` + `…/uboot.md5` | 同名副本 |
+
+- 校验：本机解包 `uboot-images.tar.gz` 后 `md5sum -c uboot.md5` → 两块镜像 **OK**（与板上原文件一致）。
+- 回滚：把对应 tar 解回原路径即可；U-Boot 刷写用 `u-boot-mmc.imx` / `u-boot-nand.imx`（恢复流程见 §7 备选轨道说明）。
+- `out/` 在 `.gitignore` 内，本机副本不入库；板上副本不受本仓库操作影响。
