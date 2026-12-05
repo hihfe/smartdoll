@@ -5,3 +5,4 @@ vendor/sherpa/lib/
 vendor/sherpa/models/
 out/
 Testing/
+build-asan/

@@ -172,7 +172,7 @@ DOLL_DISP_BACKEND=uring → make_uring()
 | `ticket` 登记 / `settle` 结案 | 持有 `OpCtx*` 直到完成 |
 | `translate` 完成项 → `Event` | 只给 `res` / `silent` |
 | 管道投递、线程池、背压 | 不接触 `Event` / `Pipe` |
-| 后端选择与生命周期 | 建/销毁自身句柄 |
+| 后端选择与生命周期；迟到上环（fd 已关）的静默收口 | 建/销毁自身句柄 |
 
 ### 线程模型
 
@@ -222,4 +222,4 @@ EpollReactor.slots_[fd].rd/wr.op ── cancel_fd ──→ Completion{-EBADF, o
 |---|---|
 | 设计文档 | ✅ 本文（v0.3） |
 | 计划与操作细则 | ✅ [plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md) §9 |
-| 代码 | 🟢 P1~P3 已落地：`Proactor` 接口 + io_uring/epoll 双后端（A.1~A.6）+ 关闭收口/非阻塞/短写续写；双后端 ctest **381/381** 全绿；P4 补 e2e、稳定性与 ASan |
+| 代码 | 🟢 P1~P4 已落地：`Proactor` 接口 + io_uring/epoll 双后端（A.1~A.6）+ 关闭收口/非阻塞/短写续写；ctest 双后端 **424/424** 全绿（base 381 + epoll 整跑 38 + e2e 双跑）；稳定性 20×/例、ASan 另验 |

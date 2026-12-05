@@ -247,7 +247,7 @@ IoId submit_read(TxnIo& io, const std::shared_ptr<DeviceRec>& rec, IoTicket entr
          ticket(io.tickets, entry, row, &io.timer, row.timeout_ns,
                 timer_template(dev, io.inbox, id)),
          defer(io.d),
-         [&io, dev, channel, is_event, rec](IoTicket& tk) {
+         [&io, dev, channel, is_event, rec, id](IoTicket&) {
              int rc = 0;
              double value = 0;
              uint32_t code = 0;
@@ -258,7 +258,7 @@ IoId submit_read(TxnIo& io, const std::shared_ptr<DeviceRec>& rec, IoTicket entr
              } else {
                  rc = rec->shell->sample(channel, value);
              }
-             finish_read(io, tk.id, dev, rc, value, code, is_event);
+             finish_read(io, id, dev, rc, value, code, is_event);   // id 提交前取好：延迟体不得引用表内条目
          });
     if (io.stopped()) rec->busy.store(false, std::memory_order_release);   // live 拒绝兜底
     return id;
@@ -440,9 +440,9 @@ IoId command(TxnIo& io, const ActuatorCommand& cmd, PipeId reply) {
          ticket(io.tickets, entry, row, &io.timer, row.timeout_ns,
                 timer_template(cmd.dev, io.inbox, entry.id)),
          defer(io.d),
-         [&io, cmd, rec](IoTicket& tk) {
+         [&io, cmd, rec, id = entry.id](IoTicket&) {
              const int rc = rec->shell->command(cmd.action, cmd.arg);
-             finish_command(io, tk.id, cmd.dev, cmd.action, rc);
+             finish_command(io, id, cmd.dev, cmd.action, rc);   // id 提交前取好：延迟体不得引用表内条目
          });
     if (io.stopped()) rec->busy.store(false, std::memory_order_release);
     return entry.id;

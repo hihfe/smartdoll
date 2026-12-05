@@ -6,6 +6,7 @@
 #include <BS_thread_pool.hpp>
 
 #include <sys/eventfd.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -222,9 +223,18 @@ void enqueue_event(Dispatcher& d, Event&& ev) {       // 入队点：backpressur
 static void submit_now(Dispatcher& d, OpCtx op) {     // 挂单（仅循环线程）
     const OpPolicy& row = op.row ? *op.row : kOpUringIo;
     with(ticket(d.ops, std::move(op), row, nullptr, 0, Event{}), [&](OpCtx& ctx) {
+        const bool fd_open = ::fcntl(ctx.fd, F_GETFD) >= 0;
         // 读写按 IO 形分派归后端（uring 上环 / epoll 登记 interest）；票根 = 表内条目指针
-        if (!d.proactor->arm(ctx))
-            throw std::runtime_error(std::string("disp: 挂单失败（") + d.proactor->name() + "）");
+        if (fd_open && d.proactor->arm(ctx)) return;
+        // fd 已关（队列内迟到上环）或 arm 期间被他线程关闭（close 与 arm 的窗口）→ 静默结账
+        if (::fcntl(ctx.fd, F_GETFD) < 0) {
+            doll::log::markf("disp", "arm_abandoned", "fd=%d kind=%d", ctx.fd, int(ctx.kind));
+            std::vector<detail::Completion> completions;
+            completions.push_back(detail::Completion{-EBADF, &ctx, true});
+            handle_completions(d, completions, clock_ns());
+            return;
+        }
+        throw std::runtime_error(std::string("disp: 挂单失败（") + d.proactor->name() + "）");
     });
 }
 

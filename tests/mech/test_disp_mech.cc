@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <optional>
 #include <string>
@@ -586,4 +587,347 @@ TEST_CASE("01：cancel_fd 跨线程代交——在飞读单静默收口且同 fd
     auto fx = build_loop_with_socketpair_and_probe();
     run_submit_cancel_then_rearm_with_probe(*fx);
     expect_silent_cancel_and_rearmed_read(*fx);
+}
+
+TEST_CASE("01：读单 EOF——对端关闭，IoReadDone 带 0 字节", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf{};
+        OpCtx op{};
+        bool got_read = false;
+        size_t eof_bytes = size_t(-1);
+
+        ~Fx() {
+            if (a >= 0) ::close(a);
+            if (b >= 0) ::close(b);
+        }
+    };
+
+    auto build_loop_with_socketpair = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->a = fds[0];
+        fx->b = fds[1];
+        fx->op.kind = IoKind::kSocketRead;
+        fx->op.fd = fx->a;
+        fx->op.source = 11;
+        fx->op.pipe = fx->box.pipe();
+        fx->op.buf = fx->buf.data();
+        fx->op.len = fx->buf.size();
+        return fx;
+    };
+    auto run_submit_read_then_close_peer = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.op);
+        ::close(fx.b);
+        fx.b = -1;
+        fx.got_read = fx.box.wait_type(kTypeIoReadDone, ms(1000));
+        if (fx.got_read) {
+            for (const auto& ev : fx.box.all())
+                if (ev.type == EventType(kTypeIoReadDone))
+                    fx.eof_bytes = std::any_cast<IoResult>(ev.payload).bytes;
+        }
+    };
+    auto expect_zero_byte_read_done = [](const Fx& fx) {
+        REQUIRE(fx.got_read);
+        REQUIRE(fx.eof_bytes == 0);
+    };
+
+    auto fx = build_loop_with_socketpair();
+    run_submit_read_then_close_peer(*fx);
+    expect_zero_byte_read_done(*fx);
+}
+
+TEST_CASE("01：关闭 fd 带在飞单——cancel_fd 在 close 后仍能收口", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        int probe_fd = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf{};
+        std::array<char, 16> new_buf{};
+        std::array<char, 8> probe_buf{};
+        OpCtx closed_op{};
+        OpCtx probe_op{};
+        OpCtx new_op{};
+        int closed_fd = -1;
+        bool armed_before_close = false;
+        bool probe_after_cancel = false;
+        bool new_read_done = false;
+
+        ~Fx() {
+            if (a >= 0) ::close(a);
+            if (b >= 0) ::close(b);
+            if (probe_fd >= 0) ::close(probe_fd);
+        }
+    };
+
+    auto build_loop_with_socketpair_and_probe = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->a = fds[0];
+        fx->b = fds[1];
+        fx->probe_fd = ::eventfd(0, EFD_NONBLOCK);
+        REQUIRE(fx->probe_fd >= 0);
+        fx->closed_op.kind = IoKind::kSocketRead;
+        fx->closed_op.fd = fx->a;
+        fx->closed_op.source = 12;
+        fx->closed_op.pipe = fx->box.pipe();
+        fx->closed_op.buf = fx->buf.data();
+        fx->closed_op.len = fx->buf.size();
+        fx->probe_op.kind = IoKind::kEventFdWake;
+        fx->probe_op.fd = fx->probe_fd;
+        fx->probe_op.source = 78;                        // 非内部源 → kTypeWake 入盒
+        fx->probe_op.pipe = fx->box.pipe();
+        fx->probe_op.buf = fx->probe_buf.data();
+        fx->probe_op.len = fx->probe_buf.size();
+        return fx;
+    };
+    auto run_close_then_cancel_then_probe_then_new_fd = [](Fx& fx) {
+        auto wake_count = [&] {
+            size_t n = 0;
+            for (const auto& ev : fx.box.all())
+                if (ev.type == EventType(kTypeWake)) ++n;
+            return n;
+        };
+        disp::submit_op(*fx.f.d, fx.closed_op);          // 在飞
+        disp::submit_op(*fx.f.d, fx.probe_op);           // 探针①：排在读单上环之后
+        const uint64_t one = 1;
+        (void)::write(fx.probe_fd, &one, sizeof(one));
+        fx.armed_before_close = wait_until([&] { return wake_count() >= 1; }, ms(1000));
+        fx.closed_fd = fx.a;
+        ::close(fx.a);                                   // 关 fd（读单在飞）
+        fx.a = -1;
+        disp::cancel_fd(*fx.f.d, fx.closed_fd);          // close 后收口：清陈槽，防 fd 复用误挂
+        disp::submit_op(*fx.f.d, fx.probe_op);           // 探针②：排在收口之后
+        (void)::write(fx.probe_fd, &one, sizeof(one));
+        fx.probe_after_cancel = wait_until([&] { return wake_count() >= 2; }, ms(1000));
+        int fds[2] = {-1, -1};
+        (void)::socketpair(AF_UNIX, SOCK_STREAM, 0, fds);   // 可能复用已关 fd 号
+        fx.a = fds[0];
+        fx.b = fds[1];
+        fx.new_op = fx.closed_op;
+        fx.new_op.fd = fx.a;
+        fx.new_op.source = 13;
+        fx.new_op.buf = fx.new_buf.data();
+        disp::submit_op(*fx.f.d, fx.new_op);
+        (void)::write(fx.b, "hello", 5);
+        fx.new_read_done = wait_until(
+            [&] {
+                for (const auto& ev : fx.box.all())
+                    if (ev.type == EventType(kTypeIoReadDone) &&
+                        std::any_cast<IoResult>(ev.payload).bytes == 5)
+                        return true;
+                return false;
+            },
+            ms(1000));
+    };
+    auto expect_stale_slot_cleared_and_new_fd_works = [](const Fx& fx) {
+        REQUIRE(fx.armed_before_close);                 // 前提：读单确实挂上了
+        REQUIRE(fx.probe_after_cancel);                 // 收口已执行
+        REQUIRE(fx.new_read_done);                      // 陈槽已清：新 fd 正常读
+    };
+
+    auto fx = build_loop_with_socketpair_and_probe();
+    run_close_then_cancel_then_probe_then_new_fd(*fx);
+    expect_stale_slot_cleared_and_new_fd_works(*fx);
+}
+
+TEST_CASE("01：取消迟到——完成后 cancel 不产生重复事件与迟到计数", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        int probe_fd = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf{};
+        std::array<char, 8> probe_buf{};
+        OpCtx op{};
+        OpCtx probe_op{};
+        bool got_read = false;
+        bool probe_seen = false;
+        size_t read_events = 0;
+        size_t late_drops = size_t(-1);
+
+        ~Fx() {
+            if (a >= 0) ::close(a);
+            if (b >= 0) ::close(b);
+            if (probe_fd >= 0) ::close(probe_fd);
+        }
+    };
+
+    auto build_loop_with_socketpair_and_probe = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->a = fds[0];
+        fx->b = fds[1];
+        fx->probe_fd = ::eventfd(0, EFD_NONBLOCK);
+        REQUIRE(fx->probe_fd >= 0);
+        fx->op.kind = IoKind::kSocketRead;
+        fx->op.fd = fx->a;
+        fx->op.source = 14;
+        fx->op.pipe = fx->box.pipe();
+        fx->op.buf = fx->buf.data();
+        fx->op.len = fx->buf.size();
+        fx->probe_op.kind = IoKind::kEventFdWake;
+        fx->probe_op.fd = fx->probe_fd;
+        fx->probe_op.source = 79;
+        fx->probe_op.pipe = fx->box.pipe();
+        fx->probe_op.buf = fx->probe_buf.data();
+        fx->probe_op.len = fx->probe_buf.size();
+        return fx;
+    };
+    auto run_complete_then_late_cancel_with_probe = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.op);
+        (void)::write(fx.b, "hello", 5);
+        fx.got_read = fx.box.wait_type(kTypeIoReadDone, ms(1000));
+        disp::cancel_fd(*fx.f.d, fx.a);                  // 迟到取消：该单已结算
+        disp::submit_op(*fx.f.d, fx.probe_op);
+        const uint64_t one = 1;
+        (void)::write(fx.probe_fd, &one, sizeof(one));
+        fx.probe_seen = fx.box.wait_count(2, ms(1000));  // 探针到 = 迟到取消已执行
+        for (const auto& ev : fx.box.all())
+            if (ev.type == EventType(kTypeIoReadDone)) ++fx.read_events;
+        fx.late_drops = disp::late_drop_count(*fx.f.d);
+    };
+    auto expect_single_read_and_no_late_drop = [](const Fx& fx) {
+        REQUIRE(fx.got_read);
+        REQUIRE(fx.probe_seen);
+        REQUIRE(fx.read_events == 1);                    // 不重复投
+        REQUIRE(fx.late_drops == 0);                     // 收口无对象，不计迟到
+    };
+
+    auto fx = build_loop_with_socketpair_and_probe();
+    run_complete_then_late_cancel_with_probe(*fx);
+    expect_single_read_and_no_late_drop(*fx);
+}
+
+TEST_CASE("01：多 fd 同时在飞——两张读单各自完成互不串单", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        int c = -1;
+        int d = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf1{};
+        std::array<char, 16> buf2{};
+        OpCtx op1{};
+        OpCtx op2{};
+        size_t read_events = 0;
+        std::array<std::array<char, 16>, 2> contents{};
+        std::array<SourceId, 2> sources{};
+
+        ~Fx() {
+            for (int fd : {a, b, c, d})
+                if (fd >= 0) ::close(fd);
+        }
+    };
+
+    auto build_loop_with_two_socketpairs = [] {
+        auto fx = std::make_unique<Fx>();
+        int f1[2] = {-1, -1};
+        int f2[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, f1) == 0);
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, f2) == 0);
+        fx->a = f1[0];
+        fx->b = f1[1];
+        fx->c = f2[0];
+        fx->d = f2[1];
+        fx->op1.kind = IoKind::kSocketRead;
+        fx->op1.fd = fx->a;
+        fx->op1.source = 21;
+        fx->op1.pipe = fx->box.pipe();
+        fx->op1.buf = fx->buf1.data();
+        fx->op1.len = fx->buf1.size();
+        fx->op2 = fx->op1;
+        fx->op2.fd = fx->c;
+        fx->op2.source = 22;
+        fx->op2.buf = fx->buf2.data();
+        return fx;
+    };
+    auto run_two_reads_from_two_fds = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.op1);
+        disp::submit_op(*fx.f.d, fx.op2);
+        (void)::write(fx.b, "AAAA", 4);
+        (void)::write(fx.d, "BBBB", 4);
+        fx.read_events = 0;
+        const bool ok = fx.box.wait_count(2, ms(1000));
+        if (!ok) return;
+        for (const auto& ev : fx.box.all()) {
+            if (ev.type != EventType(kTypeIoReadDone)) continue;
+            if (fx.read_events >= 2) break;
+            const auto io = std::any_cast<IoResult>(ev.payload);
+            fx.sources[fx.read_events] = ev.source;
+            std::memcpy(fx.contents[fx.read_events].data(),
+                        (ev.source == 21 ? fx.buf1.data() : fx.buf2.data()), io.bytes);
+            ++fx.read_events;
+        }
+    };
+    auto expect_two_reads_with_matching_payload = [](const Fx& fx) {
+        REQUIRE(fx.read_events == 2);
+        REQUIRE(fx.sources[0] != fx.sources[1]);
+        for (size_t i = 0; i < 2; ++i) {
+            const char* want = fx.sources[i] == 21 ? "AAAA" : "BBBB";
+            REQUIRE(std::strncmp(fx.contents[i].data(), want, 4) == 0);
+        }
+    };
+
+    auto fx = build_loop_with_two_socketpairs();
+    run_two_reads_from_two_fds(*fx);
+    expect_two_reads_with_matching_payload(*fx);
+}
+
+TEST_CASE("01：stop 收尾——队列排空，停后不再上环", "[01]") {
+    struct Fx {
+        int a = -1;
+        int b = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf{};
+        OpCtx op{};
+        size_t queue_after_stop = size_t(-1);
+        size_t queue_after_post = size_t(-1);
+
+        ~Fx() {
+            if (a >= 0) ::close(a);
+            if (b >= 0) ::close(b);
+        }
+    };
+
+    auto build_loop_with_socketpair = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->a = fds[0];
+        fx->b = fds[1];
+        fx->op.kind = IoKind::kSocketRead;
+        fx->op.fd = fx->a;
+        fx->op.source = 15;
+        fx->op.pipe = fx->box.pipe();
+        fx->op.buf = fx->buf.data();
+        fx->op.len = fx->buf.size();
+        return fx;
+    };
+    auto run_submit_then_stop_then_post = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.op);                 // 在飞/排队
+        disp::stop(*fx.f.d);                             // 停：排空队列，停后不再上环
+        fx.queue_after_stop = disp::queue_len(*fx.f.d);
+        disp::post(*fx.f.d, mk_event(900, 0, fx.box.pipe()));   // stop 后一律拒绝
+        fx.queue_after_post = disp::queue_len(*fx.f.d);
+    };
+    auto expect_queue_drained_and_late_post_rejected = [](const Fx& fx) {
+        REQUIRE(fx.queue_after_stop == 0);
+        REQUIRE(fx.queue_after_post == 0);
+    };
+
+    auto fx = build_loop_with_socketpair();
+    run_submit_then_stop_then_post(*fx);
+    expect_queue_drained_and_late_post_rejected(*fx);
 }
