@@ -313,5 +313,5 @@
 | U-Boot 镜像（984K） | `…/uboot-images.tar.gz` + `…/uboot.md5` | 同名副本 |
 
 - 校验：本机解包 `uboot-images.tar.gz` 后 `md5sum -c uboot.md5` → 两块镜像 **OK**（与板上原文件一致）。
-- 回滚：把对应 tar 解回原路径即可；U-Boot 刷写用 `u-boot-mmc.imx` / `u-boot-nand.imx`（恢复流程见 §7 备选轨道说明）。
+- 回滚：把对应 tar 解回原路径即可；U-Boot 旧镜像刷写用板上原路径的 `u-boot-mmc.imx` / `u-boot-nand.imx`（`dd` 刷写步骤不在本计划范围，动 U-Boot 前另行确认）。
 - `out/` 在 `.gitignore` 内，本机副本不入库；板上副本不受本仓库操作影响。
