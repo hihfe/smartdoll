@@ -1,8 +1,12 @@
-// 01 机制测：管道投递与消费串行、代跑回流、申请单完成项翻事件、迟到丢弃、背压计数、stop 拒绝。
+// 01 机制测：管道投递与消费串行、代跑回流、申请单完成项翻事件、迟到丢弃、背压计数、stop 拒绝、后端选择。
 // 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <cstdlib>
+#include <exception>
+#include <optional>
+#include <string>
 #include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -11,6 +15,27 @@
 #include "disp_internal.h"
 
 using namespace doll::test;
+
+namespace {
+
+// 用例内临时改环境变量，析构还原：后端选择在 create() 读 env，进程级状态必须自还原
+class ScopedEnv {
+public:
+    ScopedEnv(const char* key, const char* value) : key_(key) {
+        if (const char* old = std::getenv(key)) saved_ = old;
+        ::setenv(key, value, 1);
+    }
+    ~ScopedEnv() {
+        if (saved_) ::setenv(key_.c_str(), saved_->c_str(), 1);
+        else ::unsetenv(key_.c_str());
+    }
+
+private:
+    std::string key_;
+    std::optional<std::string> saved_;
+};
+
+}  // namespace
 
 TEST_CASE("01：post 任意线程到管道，按 pipe 投递", "[01]") {
     struct Fx {
@@ -398,4 +423,85 @@ TEST_CASE("01：两跳管道转发保持事件顺序", "[01]") {
     auto fx = build_chain();
     run_chain(*fx);
     expect_ordered(*fx);
+}
+
+TEST_CASE("01：DOLL_DISP_BACKEND 取值非法时 create 抛清晰错误", "[01]") {
+    struct Fx {
+        bool threw = false;
+        std::string message;
+    };
+
+    auto build_env_with_unknown_backend_mode = [] { return std::make_unique<Fx>(); };
+    auto run_create_with_unknown_backend_mode = [](Fx& fx) {
+        ScopedEnv env{"DOLL_DISP_BACKEND", "bogus"};
+        try {
+            (void)disp::create();
+        } catch (const std::exception& e) {
+            fx.threw = true;
+            fx.message = e.what();
+        }
+    };
+    auto expect_error_names_valid_modes = [](const Fx& fx) {
+        REQUIRE(fx.threw);
+        REQUIRE(fx.message.find("auto|uring|epoll") != std::string::npos);
+    };
+
+    auto fx = build_env_with_unknown_backend_mode();
+    run_create_with_unknown_backend_mode(*fx);
+    expect_error_names_valid_modes(*fx);
+}
+
+TEST_CASE("01：DOLL_DISP_BACKEND=uring 强制默认后端时 create 成功", "[01]") {
+    struct Fx {
+        bool created = false;
+        std::string message;
+    };
+
+    auto build_env_forced_to_uring = [] { return std::make_unique<Fx>(); };
+    auto run_create_with_forced_uring = [](Fx& fx) {
+        ScopedEnv env{"DOLL_DISP_BACKEND", "uring"};
+        try {
+            auto d = disp::create();
+            fx.created = true;
+        } catch (const std::exception& e) {
+            fx.message = e.what();
+        }
+    };
+    auto expect_uring_reactor_created = [](const Fx& fx) {
+        REQUIRE(fx.created);
+        REQUIRE(fx.message.empty());
+    };
+
+    auto fx = build_env_forced_to_uring();
+    run_create_with_forced_uring(*fx);
+    expect_uring_reactor_created(*fx);
+}
+
+TEST_CASE("01：P1 占位——强制 epoll 未落地时 create 抛清晰错误", "[01]") {
+    struct Fx {
+        bool created = false;
+        bool threw = false;
+        std::string message;
+    };
+
+    auto build_env_forced_to_epoll = [] { return std::make_unique<Fx>(); };
+    auto run_create_with_forced_epoll = [](Fx& fx) {
+        ScopedEnv env{"DOLL_DISP_BACKEND", "epoll"};
+        try {
+            auto d = disp::create();
+            fx.created = true;
+        } catch (const std::exception& e) {
+            fx.threw = true;
+            fx.message = e.what();
+        }
+    };
+    auto expect_clear_epoll_unavailable_error = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.created);
+        REQUIRE(fx.threw);
+        REQUIRE(fx.message.find("epoll") != std::string::npos);
+    };
+
+    auto fx = build_env_forced_to_epoll();
+    run_create_with_forced_epoll(*fx);
+    expect_clear_epoll_unavailable_error(*fx);
 }

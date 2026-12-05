@@ -35,9 +35,15 @@ target_include_directories(doll_contracts INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_compile_features(doll_contracts INTERFACE cxx_std_23)
 
 # ===== 模块（M0 基础层） =====
-add_library(disp STATIC src/01-dispatcher/disp.cc)
+add_library(disp STATIC src/01-dispatcher/disp.cc
+                       src/01-dispatcher/disp_uring.cc
+                       src/01-dispatcher/disp_epoll.cc)
 target_link_libraries(disp PUBLIC doll_contracts PRIVATE doll_vendor)
 target_include_directories(disp PRIVATE src/01-dispatcher)
+# 有 liburing 的构建才编 uring 后端；没有时 make_uring 返回空，由选择器给出明确错误
+if(URING_LIB)
+    target_compile_definitions(disp PRIVATE DOLL_HAS_URING=1)
+endif()
 
 add_library(tmr STATIC src/04-timer/tmr.cc)
 target_link_libraries(tmr PUBLIC doll_contracts PRIVATE doll_vendor disp)

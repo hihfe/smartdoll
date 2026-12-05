@@ -1,10 +1,9 @@
 // ===== disp.cc：01 事件分发核心实现 =====
-// 资源聚合体 + 库薄壳（liburing / moodycamel / BS::thread_pool）住本文件；
+// 资源聚合体 + 库薄壳（moodycamel / BS::thread_pool）住本文件；
+// io_uring / epoll 句柄住各自后端翻译单元（disp_backend.h 后面，库类型不出 TU）；
 // 内脏自由函数住 disp 命名空间（不跨模块直调）；机械动作走 with 切面。
-#include <moodycamel/concurrentqueue.h>   // 先于 liburing：linux/fs.h 的 BLOCK_SIZE 宏会污染其成员名
+#include <moodycamel/concurrentqueue.h>   // 先于系统头：成员名不受内核 uapi 宏污染
 #include <BS_thread_pool.hpp>
-#include <liburing.h>
-#undef BLOCK_SIZE                        // 内核 uapi 宏（1<<10），本翻译单元不用，解除污染
 
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -13,48 +12,23 @@
 #include <any>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "disp.h"
+#include "disp_backend.h"
 #include "disp_internal.h"
 #include "with.h"
 
 // ===== 库薄壳（RAII + 不可再拆的库封装，不出本文件） =====
 
 namespace {
-
-class Ring {                 // liburing 薄壳
-    io_uring ring_{};
-    bool ok_ = false;
-
-public:
-    bool init(unsigned entries) {
-        ok_ = io_uring_queue_init(entries, &ring_, 0) >= 0;
-        return ok_;
-    }
-    io_uring_sqe* get_sqe() { return ok_ ? io_uring_get_sqe(&ring_) : nullptr; }
-
-    template <class F>
-    unsigned for_each_cqe(F&& visit) {
-        unsigned head = 0, count = 0;
-        struct io_uring_cqe* cqe;
-        io_uring_for_each_cqe(&ring_, head, cqe) {
-            visit(*cqe);
-            ++count;
-        }
-        return count;
-    }
-    void advance(unsigned count) { io_uring_cq_advance(&ring_, count); }
-    void submit_and_wait(unsigned count) { io_uring_submit_and_wait(&ring_, count); }
-    ~Ring() {
-        if (ok_) io_uring_queue_exit(&ring_);
-    }
-};
 
 class MpmcQueue {            // moodycamel 薄壳
     moodycamel::ConcurrentQueue<Event> events_;
@@ -138,7 +112,7 @@ public:
         std::unique_ptr<moodycamel::ProducerToken> token;
     };
 
-    Ring       ring;
+    std::unique_ptr<disp::detail::Reactor> reactor;   // 出生时选定（仅循环线程访问）
     MpmcQueue  queue;
     ThreadPool pool;
     OpTable    ops;
@@ -242,17 +216,11 @@ void enqueue_event(Dispatcher& d, Event&& ev) {       // 入队点：backpressur
     if (!ok) d.dropped++;                             // 丢弃即计数
 }
 
-static void submit_now(Dispatcher& d, OpCtx op) {     // 上环（仅循环线程）
+static void submit_now(Dispatcher& d, OpCtx op) {     // 挂单（仅循环线程）
     const OpPolicy& row = op.row ? *op.row : kOpUringIo;
     with(ticket(d.ops, std::move(op), row, nullptr, 0, Event{}), [&](OpCtx& ctx) {
-        io_uring_sqe* sqe = d.ring.get_sqe();
-        if (!sqe) throw std::runtime_error("disp: SQ 满");
-        // 读写按 IO 形分派（timerfd/eventfd/读单统一 read 形；socket 写必须 write 形，否则变成收数据）
-        if (ctx.kind == IoKind::kSocketWrite)
-            io_uring_prep_write(sqe, ctx.fd, ctx.buf, ctx.len, 0);
-        else
-            io_uring_prep_read(sqe, ctx.fd, ctx.buf, ctx.len, 0);
-        io_uring_sqe_set_data64(sqe, uint64_t(&ctx));           // 票根 = 表内条目指针
+        // 读写按 IO 形分派归后端（uring 上环 / epoll 登记 interest）；票根 = 表内条目指针
+        if (!d.reactor->arm(ctx)) throw std::runtime_error("disp: SQ 满");
     });
 }
 
@@ -347,39 +315,62 @@ static void drain_pipe(std::shared_ptr<Pipe> pipe) {  // 同管道消费串行�
     }
 }
 
-static void harvest_into_queue(Dispatcher& d, uint64_t now_ns) {   // 批量收割 → settle → translate → 入队
-    unsigned harvested = d.ring.for_each_cqe([&](const io_uring_cqe& cqe) {
-        auto* op = reinterpret_cast<OpCtx*>(cqe.user_data);
-        if (!op) return;
-        Cqe completion{cqe.res, cqe.user_data};
-        const OpPolicy& row = op->row ? *op->row : kOpUringIo;
+static void harvest_into_queue(Dispatcher& d, const std::vector<detail::Completion>& completions,
+                               uint64_t now_ns) {   // 遍历完成项 → settle → translate → 入队
+    for (const auto& completion : completions) {
+        auto* op = completion.op;
+        if (!op) continue;
+        const OpPolicy& row = op->row ? *op->row : kOpUringIo;   // 单据行：空回退 01 默认行
+        if (completion.silent) {                                 // 关闭收口：只结账，不翻事件
+            with(settle(d.ops, op, row, nullptr), [&](OpCtx&) {});
+            continue;
+        }
+        Cqe cqe{completion.res, uint64_t(op)};
         if (op->kind == IoKind::kEventFdWake && op->source == kInternalWakeSource) {
             with(settle(d.ops, op, row, nullptr), rearm(d, *op), [&](OpCtx& ctx) {
-                (void)translate(completion, ctx, now_ns);   // 内部唤醒：只叫醒循环，结果丢弃（读完成必重挂）
+                (void)translate(cqe, ctx, now_ns);   // 内部唤醒：只叫醒循环，结果丢弃（读完成必重挂）
             });
         } else {
             with(settle(d.ops, op, row, nullptr), [&](OpCtx& ctx) {
-                if (auto ev = translate(completion, ctx, now_ns)) enqueue_event(d, std::move(*ev));
+                if (auto ev = translate(cqe, ctx, now_ns)) enqueue_event(d, std::move(*ev));
             });
         }
-    });
-    d.ring.advance(harvested);
+    }
 }
 
 void run(Dispatcher& d) {
     d.loop_id = std::this_thread::get_id();
+    std::vector<detail::Completion> completions;     // 跨圈复用容量
     while (d.running.load()) {
-        d.ring.submit_and_wait(1);                    // ①② 提交申请单，等 ≥1 完成
-        uint64_t now_ns = clock_ns();                 // 每圈取一次时钟，整批同刻
-        harvest_into_queue(d, now_ns);                // ③ 批量收割
-        dispatch_to_pipes(d);                         // ④ 队列 → 管道 → 线程池
+        completions.clear();
+        d.reactor->wait(completions);                // ①② 提交已挂单，等 ≥1 完成
+        uint64_t now_ns = clock_ns();                // 每圈取一次时钟，整批同刻
+        harvest_into_queue(d, completions, now_ns);  // ③ 遍历完成项（结算 + 翻译 + 入队）
+        dispatch_to_pipes(d);                        // ④ 队列 → 管道 → 线程池
     }
-    dispatch_to_pipes(d);                             // 收尾排空
+    dispatch_to_pipes(d);                            // 收尾排空
+}
+
+static std::unique_ptr<detail::Reactor> select_reactor() {   // 出生时选后端（DOLL_DISP_BACKEND 可强制）
+    const char* forced = std::getenv("DOLL_DISP_BACKEND");
+    const std::string mode = forced ? forced : "auto";
+    if (mode != "auto" && mode != "uring" && mode != "epoll")
+        throw std::runtime_error("disp: DOLL_DISP_BACKEND 取值须为 auto|uring|epoll，得到: " + mode);
+    if (mode != "epoll") {                                   // 默认 / 强制 uring：先试 io_uring
+        if (auto reactor = detail::make_uring()) return reactor;
+        if (mode == "uring")
+            throw std::runtime_error("disp: DOLL_DISP_BACKEND=uring 但 io_uring 不可用");
+    }
+    if (auto reactor = detail::make_epoll()) return reactor; // uring 不可用退 epoll / 强制 epoll
+    if (mode == "epoll")
+        throw std::runtime_error("disp: DOLL_DISP_BACKEND=epoll 但 epoll 后端不可用");
+    throw std::runtime_error("disp: 无可用事件后端（DOLL_DISP_BACKEND=auto：io_uring 与 epoll 均不可用）");
 }
 
 DispatcherPtr create() {
+    auto reactor = select_reactor();                 // 后端选择先于资源分配：失败即抛，不泄漏
     auto d = DispatcherPtr(new Dispatcher());
-    d->ring.init(256);
+    d->reactor = std::move(reactor);
     d->wake_fd = ::eventfd(0, EFD_NONBLOCK);
     d->wake_op = OpCtx{.kind = IoKind::kEventFdWake, .fd = d->wake_fd,
                        .source = kInternalWakeSource, .pipe = kNoPipe,
