@@ -1,7 +1,7 @@
 // ===== disp_uring.cc：io_uring 后端（Proactor 的默认实现） =====
 // liburing 类型只住本翻译单元；DOLL_HAS_URING 未定义（无 liburing 的构建）时
 // make_uring 返回空，由 disp.cc 的选择器退往后端或给出明确错误。
-#include "proactor_interface.h"
+#include "disp_proactor_interface.h"
 
 #ifdef DOLL_HAS_URING
 

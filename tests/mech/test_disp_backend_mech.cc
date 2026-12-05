@@ -1,4 +1,4 @@
-// 01 事件后端机制测（白盒：proactor_interface.h）：epoll 后端的 arm/wait/cancel_fd 契约——
+// 01 事件后端机制测（白盒：disp_proactor_interface.h）：epoll 后端的 arm/wait/cancel_fd 契约——
 // 基础收发、EOF、大帧短写、同 fd 全双工、取消收口、完成后移出 interest（无空转）。
 // 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "common/fixture.h"
-#include "proactor_interface.h"
+#include "disp_proactor_interface.h"
 
 using doll::test::ms;
 using doll::test::wait_until;

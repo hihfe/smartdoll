@@ -1,6 +1,6 @@
 // ===== disp.cc：01 事件分发核心实现 =====
 // 资源聚合体 + 库薄壳（moodycamel / BS::thread_pool）住本文件；
-// io_uring / epoll 句柄住各自后端翻译单元（proactor_interface.h 后面，库类型不出 TU）；
+// io_uring / epoll 句柄住各自后端翻译单元（disp_proactor_interface.h 后面，库类型不出 TU）；
 // 内脏自由函数住 disp 命名空间（不跨模块直调）；机械动作走 with 切面。
 #include <moodycamel/concurrentqueue.h>   // 先于系统头：成员名不受内核 uapi 宏污染
 #include <BS_thread_pool.hpp>
@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "disp.h"
-#include "proactor_interface.h"
+#include "disp_proactor_interface.h"
 #include "disp_internal.h"
 #include "with.h"
 
