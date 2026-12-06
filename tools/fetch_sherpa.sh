@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # 下载 sherpa-onnx 动态库（可选测试模型）到 vendor/sherpa。
 # 用法：
-#   tools/fetch_sherpa.sh [--models]
+#   tools/fetch_sherpa.sh [--models] [--arch x64|armv7]
 #                         [--preset default|lite|all]
 #                         [--asr-model paraformer-small|zipformer-zh-en|zipformer-multi-zh|all]
 #                         [--tts-model fanchen|aishell3|amy|all]
 #
 # --models 默认取中文 paraformer-small + fanchen-C；--preset lite = zipformer-multi-zh + aishell3。
 # 显式 --asr-model / --tts-model（或对应 env）优先于 preset；各模型落独立目录，旧目录保留可切回。
+# --arch（env DOLL_SHERPA_ARCH 兜底，默认 x64）只影响动态库：x64 落 lib/，armv7 落 lib-armv7/
+# （模型与 C API 头与架构无关，armv7 包不含 include/，头复用已入库的 vendor/sherpa/include/）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,12 +20,17 @@ PROXY="${GH_PROXY-https://gh-proxy.com/}"
 
 DOWNLOAD_MODELS=0
 PRESET="default"
+ARCH="${DOLL_SHERPA_ARCH:-x64}"
 ASR_MODEL_NAME="${DOLL_SHERPA_ASR_MODEL:-}"
 TTS_MODEL="${DOLL_SHERPA_TTS_MODEL:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --models) DOWNLOAD_MODELS=1; shift ;;
+        --arch)
+            ARCH="${2:?--arch 需要参数：x64|armv7}"
+            shift 2
+            ;;
         --preset)
             PRESET="${2:?--preset 需要参数：default|lite|all}"
             shift 2
@@ -37,7 +44,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -65,6 +72,11 @@ esac
 ASR_MODEL_NAME="${ASR_MODEL_NAME:-paraformer-small}"
 TTS_MODEL="${TTS_MODEL:-fanchen}"
 
+case "$ARCH" in
+    x64|armv7) ;;
+    *) echo "未知 --arch：$ARCH（可选 x64|armv7）" >&2; exit 1 ;;
+esac
+
 fetch() {
     local url="$1"
     local out="$2"
@@ -75,19 +87,36 @@ fetch() {
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-if [[ -f "$DEST/lib/libsherpa-onnx-c-api.so" && -f "$DEST/include/sherpa-onnx-c-api.h" ]]; then
-    echo "sherpa-onnx ${VERSION} already in ${DEST}（跳过动态库下载）"
+case "$ARCH" in
+    x64)   LIB_DIR="lib"       ; ARCHIVE="sherpa-onnx-${TAG}-linux-x64-shared.tar.bz2" ;;
+    armv7) LIB_DIR="lib-armv7" ; ARCHIVE="sherpa-onnx-${TAG}-linux-arm-gnueabihf-shared.tar.bz2" ;;
+esac
+
+if [[ -f "$DEST/$LIB_DIR/libsherpa-onnx-c-api.so" && -f "$DEST/include/sherpa-onnx-c-api.h" ]]; then
+    echo "sherpa-onnx ${VERSION} ($ARCH) already in ${DEST}（跳过动态库下载）"
 else
-    ARCHIVE="sherpa-onnx-${TAG}-linux-x64-shared.tar.bz2"
     fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/${TAG}/${ARCHIVE}" \
           "$TMP/${ARCHIVE}"
     tar xjf "$TMP/${ARCHIVE}" -C "$TMP"
 
-    mkdir -p "$DEST/lib" "$DEST/include"
-    cp "$TMP/sherpa-onnx-${TAG}-linux-x64-shared/include/sherpa-onnx/c-api/c-api.h" \
-       "$DEST/include/sherpa-onnx-c-api.h"
-    cp "$TMP/sherpa-onnx-${TAG}-linux-x64-shared/lib/"*.so "$DEST/lib/"
-    echo "installed sherpa-onnx ${VERSION} -> ${DEST}"
+    mkdir -p "$DEST/$LIB_DIR" "$DEST/include"
+    # C API 头与架构无关：armv7 包不含 include/（已核实只有 bin/ 与 lib/），
+    # 头复用已入库的 vendor/sherpa/include/sherpa-onnx-c-api.h；x64 包内头覆盖之（幂等）。
+    if [[ -f "$TMP/sherpa-onnx-${TAG}-linux-x64-shared/include/sherpa-onnx/c-api/c-api.h" ]]; then
+        cp "$TMP/sherpa-onnx-${TAG}-linux-x64-shared/include/sherpa-onnx/c-api/c-api.h" \
+           "$DEST/include/sherpa-onnx-c-api.h"
+    elif [[ ! -f "$DEST/include/sherpa-onnx-c-api.h" ]]; then
+        echo "错误：${ARCH} 包不含 C API 头，且 $DEST/include/sherpa-onnx-c-api.h 不存在（应已入库）" >&2
+        exit 1
+    fi
+    cp "$TMP/sherpa-onnx-${TAG}-linux-"*"-shared/lib/"*.so "$DEST/$LIB_DIR/"
+    echo "installed sherpa-onnx ${VERSION} ($ARCH) -> ${DEST}/$LIB_DIR"
+fi
+
+# armv7 官方库在 glibc>=2.29 环境构建（libm 版本需求 GLIBC_2.29）；目标板 buster 2.28，
+# 把该版本需求改写为 libm 的 GLIBC_2.4 节点（幂等；见 tools/patch_glibc29.py）。
+if [[ "$ARCH" == "armv7" ]]; then
+    python3 "$ROOT/tools/patch_glibc29.py" "$DEST/lib-armv7/"*.so
 fi
 
 if [[ "$DOWNLOAD_MODELS" == "1" ]]; then

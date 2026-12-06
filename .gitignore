@@ -2,6 +2,7 @@ build/
 .cache/
 compile_commands.json
 vendor/sherpa/lib/
+vendor/sherpa/lib-armv7/
 vendor/sherpa/models/
 out/
 Testing/

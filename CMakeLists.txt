@@ -114,15 +114,31 @@ target_include_directories(net03 PRIVATE src/03-net)
 set(DOLL_SHERPA_ROOT "" CACHE PATH "sherpa-onnx root containing include/ and lib/")
 option(DOLL_WITH_SHERPA "Build sherpa-onnx ASR/TTS engines when the library is found" ON)
 
+# 库落点按目标架构选（plan-asr-tts-lite T0.3）：x64 → vendor/sherpa/lib，
+# armv7（i.MX6ULL 交叉）→ vendor/sherpa/lib-armv7（fetch_sherpa.sh --arch armv7）。
+set(SHERPA_LIB_HINTS ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7)")
+    set(SHERPA_LIB_HINTS ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib-armv7)
+endif()
+# 交叉构建（FIND_ROOT_PATH_MODE=ONLY）会把绝对 HINT 重根到 sysroot 内而探不到——
+# 故禁用重根并禁默认路径回落：只认显式落点，防误链宿主 x86 库；非交叉时选项为空，行为不变。
+set(SHERPA_FIND_OPTS "")
+if(CMAKE_CROSSCOMPILING)
+    set(SHERPA_FIND_OPTS NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+endif()
+
 find_path(SHERPA_INCLUDE_DIR sherpa-onnx-c-api.h
     HINTS ${DOLL_SHERPA_ROOT}/include
-          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/include)
+          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/include
+    ${SHERPA_FIND_OPTS})
 find_library(SHERPA_C_API_LIB NAMES sherpa-onnx-c-api
     HINTS ${DOLL_SHERPA_ROOT}/lib
-          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib)
+          ${SHERPA_LIB_HINTS}
+    ${SHERPA_FIND_OPTS})
 find_library(SHERPA_ORT_LIB NAMES onnxruntime
     HINTS ${DOLL_SHERPA_ROOT}/lib
-          ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sherpa/lib)
+          ${SHERPA_LIB_HINTS}
+    ${SHERPA_FIND_OPTS})
 
 # 未找到时不缓存 NOTFOUND：用户先 configure、后放库再 configure 也能重新探测。
 foreach(sherpa_var SHERPA_INCLUDE_DIR SHERPA_C_API_LIB SHERPA_ORT_LIB)
@@ -134,10 +150,26 @@ endforeach()
 if(DOLL_WITH_SHERPA AND SHERPA_INCLUDE_DIR AND SHERPA_C_API_LIB AND SHERPA_ORT_LIB)
     set(DOLL_SHERPA_FOUND ON)
     message(STATUS "06 AI: sherpa-onnx engines enabled (${SHERPA_C_API_LIB})")
+elseif(DOLL_WITH_SHERPA)
+    set(DOLL_SHERPA_FOUND OFF)
+    if(DOLL_SHERPA_ROOT)
+        set(_sherpa_probe_root "DOLL_SHERPA_ROOT=${DOLL_SHERPA_ROOT}；")
+    else()
+        set(_sherpa_probe_root "")
+    endif()
+    message(WARNING "06 AI: DOLL_WITH_SHERPA=ON 但未找到 sherpa-onnx（include=${SHERPA_INCLUDE_DIR} "
+        "c_api=${SHERPA_C_API_LIB} ort=${SHERPA_ORT_LIB}）——将编译桩工厂，ASR/TTS 一律返回 kEngine。\n"
+        "  探测落点：${_sherpa_probe_root}vendor/sherpa/include 与 ${SHERPA_LIB_HINTS}\n"
+        "  获取：tools/fetch_sherpa.sh（x64）或 tools/fetch_sherpa.sh --arch armv7（交叉）")
 else()
     set(DOLL_SHERPA_FOUND OFF)
-    message(STATUS "06 AI: sherpa-onnx engines disabled (stub factories return kEngine)")
+    message(STATUS "06 AI: sherpa-onnx engines disabled by DOLL_WITH_SHERPA=OFF (stub factories return kEngine)")
 endif()
+
+# armv7 官方 sherpa 库是在 glibc>=2.29 环境构建的，libm 版本需求指向 GLIBC_2.29；
+# 目标板 Debian 10 只有 glibc 2.28。获取阶段已由 tools/patch_glibc29.py 把该版本需求
+# 改写为 libm 的 GLIBC_2.4 节点（tools/fetch_sherpa.sh --arch armv7 自动执行）。
+# 另：DSO 引用 __aeabi_*@GCC_3.5，-static-libgcc 不覆盖 DSO，交叉构建需补动态 libgcc（见下）。
 
 add_library(ai06 STATIC src/06-ai/ai.cc src/06-ai/ai_rpc.cc src/06-ai/ai_client.cc
                         src/06-ai/mock_engines.cc)
@@ -149,6 +181,10 @@ if(DOLL_SHERPA_FOUND)
     target_compile_definitions(ai06 PRIVATE DOLL_WITH_SHERPA=1)
     target_include_directories(ai06 PRIVATE ${SHERPA_INCLUDE_DIR})
     target_link_libraries(ai06 PRIVATE ${SHERPA_C_API_LIB} ${SHERPA_ORT_LIB})
+    if(CMAKE_CROSSCOMPILING)
+        # DSO（onnxruntime/sherpa）引用 __aeabi_*@GCC_3.5：必须链动态 libgcc
+        target_link_libraries(ai06 PUBLIC gcc_s)
+    endif()
 else()
     target_sources(ai06 PRIVATE src/06-ai/sherpa_stub.cc)
 endif()
@@ -188,7 +224,11 @@ add_executable(doll-hub tools/apps/hub_main.cc)
 target_link_libraries(doll-hub PRIVATE doll_apps ipc tmr disp)
 target_include_directories(doll-hub PRIVATE src/02-ipc)
 
-set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub PROPERTIES
+# ASR 单点基准（plan-asr-tts-lite T3.2）：模型加载 / 每条 WAV RTF / 峰值 RSS
+add_executable(doll-asr-bench tools/apps/asr_bench.cc)
+target_link_libraries(doll-asr-bench PRIVATE doll_apps ai06 doll_wav)
+
+set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub doll-asr-bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
 # 交叉构建（armv7）不登记测试（plan T5.5 决策）：Catch2 在 sysroot 内不可用，

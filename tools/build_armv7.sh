@@ -12,7 +12,7 @@
 #   --force 置于步骤前：删掉对应已有产物强制重建（sysroot → 删 sysroot/；toolchain →
 #   删 out/gcc-cross out/gcc-build；build → 删 build-arm/）
 #
-# 产物：build-arm/tools/doll-{hub,ai,net,stio,dialog}（ARM EABI5 hard-float，max GLIBC_2.28）
+# 产物：build-arm/tools/doll-{hub,ai,net,stio,dialog,asr-bench}（ARM EABI5 hard-float，max GLIBC_2.28）
 # 说明：Ubuntu apt 的 g++-13-arm-linux-gnueabihf 不能直接用——其 C++ 头（c++config.h 按
 # glibc 2.39 配置）与 buster sysroot 的 glibc 2.28 头不同源，故必须整套自建（详见
 # cmake/toolchain-armv7.cmake 头注释）。
@@ -115,11 +115,11 @@ do_build() {
         -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/toolchain-armv7.cmake"
     cmake --build "$ROOT/build-arm" -j"$JOBS"
     echo "[build] 产物："
-    for f in doll-hub doll-ai doll-net doll-stio doll-dialog; do
+    for f in doll-hub doll-ai doll-net doll-stio doll-dialog doll-asr-bench; do
         file "$ROOT/build-arm/tools/$f" | sed 's/^/  /'
     done
     echo "[build] glibc 版本上限（应 ≤ 2.28）："
-    for f in doll-hub doll-ai doll-net doll-stio doll-dialog; do
+    for f in doll-hub doll-ai doll-net doll-stio doll-dialog doll-asr-bench; do
         printf '  %-12s %s\n' "$f" \
             "$(readelf --version-info "$ROOT/build-arm/tools/$f" 2>/dev/null \
                 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"

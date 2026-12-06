@@ -4,8 +4,9 @@
 
 | 件 | 版本 | 来源 | 落点 |
 |---|---|---|---|
-| C API 头 | v1.12.14 (Apache-2.0) | `sherpa-onnx/c-api/c-api.h` | `include/sherpa-onnx-c-api.h`（已入库） |
-| 动态库 | v1.12.14 linux-x64 shared | GitHub Release `sherpa-onnx-v1.12.14-linux-x64-shared.tar.bz2` | `lib/`（gitignore，本地/目标机放置） |
+| C API 头 | v1.12.14 (Apache-2.0) | `sherpa-onnx/c-api/c-api.h` | `include/sherpa-onnx-c-api.h`（已入库，架构无关） |
+| 动态库（x64） | v1.12.14 linux-x64 shared | GitHub Release `sherpa-onnx-v1.12.14-linux-x64-shared.tar.bz2` | `lib/`（gitignore，本地/目标机放置） |
+| 动态库（armv7） | v1.12.14 linux-arm-gnueabihf shared | GitHub Release `sherpa-onnx-v1.12.14-linux-arm-gnueabihf-shared.tar.bz2` | `lib-armv7/`（gitignore；`--arch armv7` 获取） |
 
 ## 为什么锁定 v1.12.14
 
@@ -22,6 +23,10 @@ tools/fetch_sherpa.sh --models     # 另取 ASR + 默认中文 TTS（fanchen-C�
 
 # 轻量档一次取齐：ASR zipformer-multi-zh + TTS aishell3（显式 --asr-model/--tts-model 可覆盖）
 tools/fetch_sherpa.sh --models --preset lite
+
+# armv7（i.MX6ULL 交叉）动态库 → vendor/sherpa/lib-armv7/（头复用 include/，模型与架构无关）
+tools/fetch_sherpa.sh --arch armv7           # 只取库
+tools/fetch_sherpa.sh --models --preset lite --arch armv7   # 库 + lite 模型
 
 # ASR 换模型族（各落独立目录，原 paraformer 目录保留）
 tools/fetch_sherpa.sh --models --asr-model zipformer-multi-zh   # 中文 transducer
@@ -83,6 +88,32 @@ build/tests/test_ai_sherpa "[06][sherpa][real][integration]"
 - `text→wav`：`06：真机端到端——文本进 06 TTS 出 PCM 块`，断言 16 kHz / 时长 > 1 s / RMS 高于静音；
   设置 `DOLL_SHERPA_TTS_OUT` 时把 PCM 写成 16k/mono/16bit WAV 供试听。
 - WAV 规格：输入输出统一 16 kHz / 单声道 / 16 bit PCM（见 [../../doc/media.md](../../doc/media.md)）。
+
+## 板端（armv7 / i.MX6ULL，glibc 2.28）
+
+官方 armv7 预编译库是在 glibc ≥ 2.29 环境构建的，`.gnu.version_r` 里记录「libm.so.6 需要
+GLIBC_2.29」（只涉及 `exp/log/log2/pow` 四个符号）；目标板 Debian 10 只有 glibc 2.28，直接
+链接/运行都会报该版本节点缺失。处理方式（获取阶段自动执行，幂等）：
+
+1. `tools/fetch_sherpa.sh --arch armv7` 下载后调用 `tools/patch_glibc29.py`，
+   把这条版本需求的 `vna_hash` 与名字改成 `GLIBC_2.4`（buster libm 有该节点，数值差在 ULP 级；
+   文件布局不变，可随时用官方包覆盖回去）；
+2. 交叉构建时给 ai06 补动态 `libgcc`（DSO 的 `__aeabi_*@GCC_3.5`，`-static-libgcc` 不覆盖 DSO）。
+
+**板上部署**：可执行文件需要能搜到 `libsherpa-onnx-c-api.so`、`libonnxruntime.so`。
+构建树 RUNPATH 已含 `vendor/sherpa/lib-armv7/`；拷到板子后把两个 `.so` 放到同一目录并设
+`LD_LIBRARY_PATH`（或安装到 `/usr/local/lib`）。
+
+**板上基准**（T3.3：RTF ≤1.0 / TTS 首块 ≤1.5s / RSS ≤180MB，仅 arm 二进制判 PASS/FAIL）：
+
+```bash
+# 到板第一步：不加载模型，验证二进制/动态库/libm 版本需求链路
+tools/smoke_armv7.sh
+
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
+    tools/bench_sherpa.sh          # 自动用 build-arm/tools/doll-asr-bench
+```
 
 ## 构建
 
