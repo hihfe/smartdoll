@@ -6,3 +6,5 @@ vendor/sherpa/models/
 out/
 Testing/
 build-asan/
+sysroot/
+build-arm/

@@ -2,17 +2,17 @@
 
 > 自底向上第一层：为逻辑调用提供平台。力学件全部用开源库（见 [../tech-stack.md](../tech-stack.md)），本模块只做编排与契约。
 >
-> 事件后端可替换：io_uring（默认，内核 ≥5.1）/ epoll（老内核回退），设计见 [../epoll-backend.md](../epoll-backend.md)。
+> 事件后端可插拔（已落地）：`Proactor` 内部接口 + `io_uring`（默认，内核 ≥5.1）/ `epoll`（老内核回退）两实现，出生时按 `DOLL_DISP_BACKEND=auto|uring|epoll` 选择（auto 先试 uring 失败退 epoll），结构/契约见 [../epoll-backend.md](../epoll-backend.md)；armv7 老内核板（4.19）交叉构建不链 liburing、只走 epoll。
 
 ## 职责
 
 调度中枢：向上提供统一的事件/任务入口，向下把开源库编排成流水线。
 
 1. **定义契约**：`Event` / `Task` 与 `disp::post()/submit()/submit_op()/run()` 等门面自由函数；上层只见契约与门面，不见库类型、不见类。
-2. **统一事件源**：IO 完成项（liburing，含 timerfd 的读）、eventfd 跨线程/跨进程唤醒，全以完成项形式汇入同一队列；时间堆与 timerfd 归 04，到期读完成与其它完成项同路。
+2. **统一事件源**：IO 完成项（`Proactor` 后端产出，含 timerfd 的读）、eventfd 跨线程/跨进程唤醒，全以完成项形式汇入同一队列；时间堆与 timerfd 归 04，到期读完成与其它完成项同路。
 3. **路由分发**：按事件自带的 `pipe`（收件地址）投到对应管道，01 不持归属表。
 4. **执行回流**：线程池消费 `Task`（BS::thread_pool），结果以 `Event` 回流，闭环。
-5. **薄封装**：三个开源库各包一层（liburing、moodycamel、BS::thread_pool；Boost.Heap 封装归 04），统一错误码与生命周期；库类型不出模块边界。
+5. **薄封装**：开源库各包一层（事件后端 `io_uring`/`epoll`、moodycamel、BS::thread_pool；Boost.Heap 封装归 04），统一错误码与生命周期；库类型不出模块边界、不出各自翻译单元。
 6. **背压与错误拦截**：队列满按类型分策略（`kBlock` 阻塞 / `kDropCount` 丢弃计数 / `kKeepLatest` 留最新——现状：后两者满 `kQueueHighWater`（4096）丢新计数，`kKeepLatest` 尚是丢新退化形、`kBlock` 恒不丢且无阻塞点，阻塞与丢旧留新待落地）；库错误在本层截获（`translate` 就地转 `kTypeError`；SQ 满等库异常例外仍可能上抛，见规则"错误拦截"）。
 
 **不负责**：业务逻辑（M2）、IPC 协议语义（02）、时间堆与定时语义（04；timerfd 与设时归 04，读申请单走本层收货口）、设备与网络（03/05）。
@@ -48,7 +48,7 @@ struct IoResult {              // 传输层完成项负载（字节数 / 错误�
     size_t  bytes = 0;
 };
 
-enum class IoKind {            // 申请单的 IO 形：决定怎么上环、完成项怎么翻
+enum class IoKind {            // 申请单的 IO 形：决定怎么挂后端、完成项怎么翻
     kSocketRead,               // 读（socket / UDS / 事件型设备）
     kSocketWrite,              // 写
     kDeviceIo,                 // 设备 IO（事件型常驻读单）
@@ -80,7 +80,7 @@ inline constexpr OpPolicy kOpUringIo{OpKind::kUringIo, TimeoutSrc::kNone, 0,
 
 struct OpCtx {
     IoKind   kind;                // IO 形：kSocketRead / kSocketWrite / kDeviceIo / kTimerWait / kEventFdWake（单据类别另见 policy.h 的 OpKind）
-    int      fd = -1;             // 作用对象（fd 封在申请单里，不出模块边界的例外：账本要上环）
+    int      fd = -1;             // 作用对象（fd 封在申请单里，不出模块边界的例外：账本要挂后端）
     SourceId source = 0;
     PipeId   pipe = 0;            // 回执地址：完成项翻成事件后投回这条管道
     void*    buf = nullptr;
@@ -105,7 +105,8 @@ namespace disp {
 DispatcherPtr create();                 // 资源出生（RAII）
 void post(Dispatcher&, Event);          // 入队并写 eventfd 唤醒循环
 void submit(Dispatcher&, Task);         // 任务进线程池消费，结果由 fn 自行 post() 回流（直推 pool，不经管道）
-void submit_op(Dispatcher&, OpCtx);     // 申请单提交口：登记账本 + 上环（仅循环线程，其他线程 post() 代交）
+void submit_op(Dispatcher&, OpCtx);     // 申请单提交口：登记账本 + 挂后端（仅循环线程，其他线程 post() 代交）
+void cancel_fd(Dispatcher&, int fd);    // 关闭前收口：移出后端兴趣 + 在飞单静默结账（任意线程；先调后 close）
 void run(Dispatcher&);                  // 进入事件循环，阻塞到 stop
 void stop(Dispatcher&);                 // 资源死：置位 → 唤醒 → drain 队列 → 等在飞结清 → 释放（现状：仅置位+唤醒+drain 队列，不等在飞、不释放，释放归 ~Dispatcher）；停后 post/submit/submit_op 拒绝（`live`）——"门面一律拒绝"待落地（open_pipe/close_pipe/queue_len 无 `live`）
 
@@ -124,21 +125,33 @@ uint64_t clock_ns();             // CLOCK_MONOTONIC 纳秒（01 提供，各模�
 ```
 
 ```cpp
-// ===== disp_internal.h / disp.cc：内部类型（实现文件） =====
+// ===== disp_internal.h：白盒类型（实现文件侧） =====
 
-struct Cqe {                 // 完成项薄壳（disp_internal.h，白盒可见）：liburing 的 cqe 封在实现文件
+struct Cqe {                 // 完成项薄壳（liburing 的 cqe 封在实现文件，翻译用此形）
     int64_t  res;
     uint64_t user_data;
 };
 
-class Ring {                // 库薄壳：liburing RAII + 不可再拆的库封装（SQE/CQE 封在壳内，不出边界）
-public:
-    bool          init(unsigned entries);   // 初始化环
-    io_uring_sqe* get_sqe();                // 取 SQE（SQ 满返回空）
-    unsigned      for_each_cqe(F&&);        // 批量遍历完成项，返回本批计数（head 壳内自管）
-    void          advance(unsigned n);      // 收割完归还槽位
-    void          submit_and_wait(unsigned); // 提交申请单，等 ≥ n 完成
+// ===== disp_proactor_interface.h：事件后端内部接口（实现文件侧，白盒可见） =====
+
+struct Completion {          // 完成项归一：res ≥0 = 字节数，<0 = -errno
+    int64_t res;
+    OpCtx*  op;              // 票根：指向 OpTable 内条目（地址稳定；后端不拥有）
+    bool    silent = false;  // 关闭收口：只结账，不翻事件（cancel_fd 合成）
 };
+
+class Proactor {             // 事件后端接口：挂单 / 等完成 / 关闭收口（两实现见下）
+public:
+    virtual bool   arm(OpCtx&) = 0;                      // 挂一张申请单（SQ 满/同向占用/fd 无效返回 false）
+    virtual size_t wait(std::vector<Completion>&) = 0;   // 提交已挂单，阻塞到 ≥1 完成，追加到 out
+    virtual size_t cancel_fd(int fd, std::vector<Completion>&);  // 关闭前收口：在飞单合成 silent 完成项
+    virtual const char* name() const = 0;                // 诊断用（uring/epoll），不参与业务分支
+};
+// 实现：UringProactor（disp_uring.cc，DOLL_HAS_URING 条件编译，库类型封在本 TU）
+//       EpollReactor（disp_epoll.cc，level-triggered + 按 pending 精确增删兴趣位）
+// 工厂：make_uring() / make_epoll() 不可用返回 nullptr；select_proactor() 按
+//       DOLL_DISP_BACKEND=auto|uring|epoll 选择，auto 先试 uring 失败退 epoll。
+// 注：io_uring 后端 cancel_fd 为空实现（内核完成项收口），epoll 后端合成 -EBADF。
 
 class MpmcQueue {           // 库薄壳：moodycamel RAII + 不可再拆的库封装（多生产者安全）
 public:
@@ -185,7 +198,7 @@ struct Pipe {                // 管道：单消费者队列，消费串行（dra
 // 资源聚合体：资源出生与生死归 create/stop，操作全在门面自由函数
 class Dispatcher {
 public:
-    Ring       ring;      // liburing 薄壳：仅循环线程访问（单提交者）
+    std::unique_ptr<detail::Proactor> proactor;   // 事件后端：出生时选定（仅循环线程访问）
     MpmcQueue  queue;     // moodycamel 薄壳：多生产者安全（入队按目的 pipe 分道保序）
     ThreadPool pool;      // BS::thread_pool 薄壳
     OpTable    ops;       // 账本
@@ -217,8 +230,8 @@ bool                 should_drop(const Event& ev, size_t qlen);  // 背压判定
 // ===== 编排函数：带副作用，动词用命令式 =====
 
 //（结案销账不是 01 内脏：settle 的 exit 调 with.h 的 close_entry——`--inflight 归零才 tab.erase`，见"翻译与结案"）
-void submit_now(Dispatcher&, OpCtx);            // 上环（仅循环线程；SQ 满 throw）
-void harvest_into_queue(Dispatcher& d, uint64_t now_ns); // 批量收割：with(settle(…)) → translate → 入队
+void submit_now(Dispatcher&, OpCtx);            // 挂后端（仅循环线程；SQ 满 throw）
+void handle_completions(Dispatcher& d, const std::vector<Completion>& cs, uint64_t now_ns); // 批量收割：silent 先结账；否则 with(settle(…)) → translate → 入队
 void enqueue_event(Dispatcher&, Event&&); // 入队点：with(backpressure(d, ev), 入队)
 void dispatch_to_pipes(Dispatcher& d);    // 排空队列 → 按 ev.pipe 投管道（背压只在入队点，不在投递点）
 void drain_pipe(std::shared_ptr<Pipe>);   // 同管道消费串行：一批一任务（线程池任务）
@@ -234,7 +247,8 @@ void drain_pipe(std::shared_ptr<Pipe>);   // 同管道消费串行：一批一�
 | `create()` | 启动时 | 资源出生（RAII，类定义在实现文件构造） |
 | `post(Dispatcher&, Event)` | 任意线程 | 入队并写 eventfd 唤醒循环 |
 | `submit(Dispatcher&, Task)` | 任意线程 | 任务进线程池消费（直推 pool，不经管道），结果由 `fn` 自行 `post()` 回流 |
-| `submit_op(Dispatcher&, OpCtx)` | 循环线程 | 登记账本并上环：读写/超时/唤醒申请单统一入口 |
+| `submit_op(Dispatcher&, OpCtx)` | 循环线程 | 登记账本并挂后端（`arm`）：读写/超时/唤醒申请单统一入口 |
+| `cancel_fd(Dispatcher&, int fd)` | 任意线程 | 关闭前收口：移出后端兴趣 + 在飞单静默结账（`silent` 完成项只结账不翻事件）；**先调后 close**——fd 一关，在飞单在 epoll 下永远收不到完成，不收口账本会泄漏（02/03/04 关闭路径均须调，io_uring 后端此调为空实现、行为不变） |
 | `open_pipe(Dispatcher&, Consumer)` | 任意线程 | 开管道 + 登记唯一消费者（谁登记谁收货） |
 | `close_pipe(Dispatcher&, PipeId)` | 任意线程 | 注销管道（残留事件丢弃） |
 | `queue_len(Dispatcher&)` | 任意线程 | 入队点观测：队列深度（背压判定用） |
@@ -243,45 +257,51 @@ void drain_pipe(std::shared_ptr<Pipe>);   // 同管道消费串行：一批一�
 
 现状：仅 `post` / `submit` / `submit_op` 的实现体以 `with(live(d), …)` 起手；`open_pipe` / `close_pipe` / `queue_len` 尚未包 `live`（stop 后照常可用）。「stop 后各门面一律拒绝」为设计目标（待落地）——落地后同样不靠每个函数自查（`live` 切面见 [../with.md](../with.md)）。
 
-**单提交者**：io_uring 申请单只由事件循环线程经 `submit_op()` 提交；其他线程要发起申请单一律 `post()`，由循环代交。并发提交由 moodycamel 队列接住。阻塞型设备调用不经申请单：走 `submit()` 进线程池代跑、完成后 `post()` 回流（05 事务侧，见 [05](./05-device-io.md)）；事件型设备的常驻读申请单照常经 `submit_op`。
+**单提交者**：申请单只由事件循环线程经 `submit_op()` 提交（后端 `arm` 挂单）；其他线程要发起申请单一律 `post()`，由循环代交。并发提交由 moodycamel 队列接住。阻塞型设备调用不经申请单：走 `submit()` 进线程池代跑、完成后 `post()` 回流（05 事务侧，见 [05](./05-device-io.md)）；事件型设备的常驻读申请单照常经 `submit_op`。
 
 **白盒观测口**（`disp_internal.h`，测试用）：`drop_count(Dispatcher&)` 背压丢弃计数（含无主管道）、`late_drop_count(Dispatcher&)` 迟到/作废拒绝计数——正常路径不调。
 
 ### 收割循环
 
-每圈四步：**提交 → 等待 → 收割 → 分发**。等待时睡眠，不空转。门面 `run` 的实现体（收割抽成内脏 `harvest_into_queue`，退出后再排空一次）：
+每圈四步：**等待 → 取钟 → 收割 → 分发**。等待时睡眠，不空转（`wait` 内部提交已挂单并阻塞到 ≥1 完成）。门面 `run` 的实现体（收割抽成内脏 `handle_completions`，退出后再排空一次）：
 
 ```cpp
 void disp::run(Dispatcher& d) {
     d.loop_id = std::this_thread::get_id();          // 记循环线程号（submit_op 判是否代交）
-    while (d.running) {
-        d.ring.submit_and_wait(1);                     // ①② 提交申请单，等 ≥1 完成
+    std::vector<Completion> completions;             // 跨圈复用容量
+    while (d.running.load()) {
+        completions.clear();
+        d.proactor->wait(completions);               // ①② 提交已挂单，等 ≥1 完成（后端产出归一项）
 
         uint64_t now_ns = clock_ns();                   // 每圈取一次时钟，整批同刻
-        harvest_into_queue(d, now_ns);                  // ③ 批量收割（见下）
+        handle_completions(d, completions, now_ns);   // ③ 批量收割（见下）
         dispatch_to_pipes(d);                           // ④ 队列 → 按 ev.pipe 投管道 → 线程池
     }
     dispatch_to_pipes(d);                               // 收尾排空（stop 置位后把队列投完）
 }
 
-// ③ 批量收割（disp.cc 内脏）：settle → translate → 入队；内部唤醒完成走 rearm 重挂分支
-static void harvest_into_queue(Dispatcher& d, uint64_t now_ns) {
-    unsigned n = d.ring.for_each_cqe([&](const Cqe& c) {   // 批量收割，返回本批计数
-        auto* op = (OpCtx*)c.user_data;                // 票根 = 表内条目指针
-        if (!op) return;
+// ③ 批量收割（disp.cc 内脏）：silent 先结账；否则 settle → translate → 入队
+static void handle_completions(Dispatcher& d, const std::vector<Completion>& cs, uint64_t now_ns) {
+    for (const Completion& c : cs) {                  // 逐完成项结案（保序：同 fd 单读单写）
+        auto* op = c.op;                              // 票根 = 表内条目指针
+        if (!op) continue;
         const OpPolicy& row = op->row ? *op->row : kOpUringIo;   // 单据行：空回退 01 默认行
+        if (c.silent) {                               // 关闭收口：只结账，不翻事件（cancel_fd 合成）
+            with(settle(d.ops, op, row, nullptr), [&](OpCtx&) {});
+            continue;
+        }
+        Cqe cqe{c.res, uint64_t(op)};                 // 归一完成项 → 翻译用薄壳
         if (op->kind == IoKind::kEventFdWake && op->source == kInternalWakeSource) {
             with(settle(d.ops, op, row, nullptr), rearm(d, *op), [&](OpCtx& ctx) {   // 内部唤醒：读完成必重挂
-                (void)translate(c, ctx, now_ns);         // 只叫醒循环，翻译结果丢弃
+                (void)translate(cqe, ctx, now_ns);         // 只叫醒循环，翻译结果丢弃
             });
         } else {
             with(settle(d.ops, op, row, nullptr), [&](OpCtx& ctx) {   // settle：收割该单
-                if (auto ev = translate(c, ctx, now_ns))              // 业务：翻译定形 + 错误拦截
+                if (auto ev = translate(cqe, ctx, now_ns))             // 业务：翻译定形 + 错误拦截
                     enqueue_event(d, std::move(*ev));                 // 业务：入队（背压判定套在入队点，见下）
             });
         }
-    });
-    d.ring.advance(n);                                  // 收割完立刻归还槽位
+    }
 }
 ```
 
@@ -294,7 +314,7 @@ static void harvest_into_queue(Dispatcher& d, uint64_t now_ns) {
 | 进程内其他线程 | `post()` 写 eventfd | 排空队列里回流的事件（含 05 事务侧代跑完成回流） |
 | 对端进程 | 共享内存写完，写 eventfd | 翻译成 `Wake`，按回执地址投回 02 的管道 |
 
-四路来源（归 io_uring 完成项与 eventfd 两类机制）都以完成项形式从**同一个收货口**出来。
+四路来源（归事件后端完成项与 eventfd 两类机制）都以完成项形式从**同一个收货口**出来。
 
 ### 翻译与结案（错误拦截点）
 
@@ -338,7 +358,7 @@ flowchart LR
         EFD["eventfd 被写"]
     end
 
-    subgraph LOOP["事件循环线程（Ring 唯一主人）"]
+    subgraph LOOP["事件循环线程（Proactor 唯一主人）"]
         SUB["① 提交申请单 → ② 等待"]
         HARV["③ 批量收割 → translate（错误拦截）→ close_entry（结案）"]
         DISP["④ dispatch_to_pipes（按 pipe 投递）"]
@@ -370,7 +390,7 @@ txio::watch（*io, 触摸传感器，0, 每 10ms, 触摸管道）;   // 05 门�
 tmr::every(*timer, 每 500ms, Event{.type = 呼吸 tick, .pipe = 仿生管道});   // 04 门面，到期原样投递，仿生收到的就是这条
 disp::run(*d);
 
-// 业务侧（线程池里）：只 disp::post()，不碰 io_uring
+// 业务侧（线程池里）：只 disp::post()，不碰事件后端
 // 触摸管道消费者（07 触摸服务）：any_cast<SensorSample> 解析出触摸点 → 滤波/归一化 → on_touch
 void bio::on_touch(Bio& b, 触摸点 t) {
     disp::post(d, Event{.type = 触摸事件, .pipe = 行为管道, .payload = t});   // 决策不在 07：只报"摸了哪里"
@@ -395,12 +415,12 @@ void bionic::on_touch(Bionic& bb, 触摸点 t) {
 
 ## 规则
 
-- **风格**：外壳函数式、类退居资源聚合体——门面 = `disp` 自由函数操作集（契约与门面声明在头文件，应用层唯一可见面），内脏住实现文件、住 `disp`（不跨模块直调；例外：`should_drop` 声明提到 `disp.h`，供 `with.h` 的 `backpressure` 调用）：纯函数（`translate` / `should_drop`）无副作用、可单测；编排函数（`harvest_into_queue` / `submit_now` / `dispatch_to_pipes` …）带副作用，动词用命令式 + 宾语。类只做资源聚合体与库薄壳；契约结构体不带方法（账本 `OpTable` 例外：按 with.h 的 Ledger 协议带 `alloc_id` / `insert` / `find` / `erase` 成员函数）。
+- **风格**：外壳函数式、类退居资源聚合体——门面 = `disp` 自由函数操作集（契约与门面声明在头文件，应用层唯一可见面），内脏住实现文件、住 `disp`（不跨模块直调；例外：`should_drop` 声明提到 `disp.h`，供 `with.h` 的 `backpressure` 调用）：纯函数（`translate` / `should_drop`）无副作用、可单测；编排函数（`handle_completions` / `submit_now` / `dispatch_to_pipes` …）带副作用，动词用命令式 + 宾语。类只做资源聚合体与库薄壳；契约结构体不带方法（账本 `OpTable` 例外：按 with.h 的 Ledger 协议带 `alloc_id` / `insert` / `find` / `erase` 成员函数）。
 - **门面准入**：新操作先问能否用既有门面组合实现——能则写成门面语法糖（参数适配、无新不变量），不能才新增门面原语；门面只增原语，不增类方法（演进防火墙）。
 - **机械性切面**：与业务无关且重复的机械动作一律 `with(切面…, 本体)` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`（停机守护）、提交/收割 `ticket`/`settle`（票根登记与结案）、投递 `backpressure`（背压判定）；"stop 后一律拒绝""先翻译后结账"等顺序条款由切面吸收；新增机械动作先过切面准入（工厂 + 参数审查），业务数据不进切面。
 - **扩展（号段约定）**：`EventType` 是弱类型 `uint32_t`（`enum class` 封死扩展，不用），01 只占 0–99（`kType*` 常量）；语义事件号段 = **模块号 × 100**（02→100、03→200、04→300、05→400、06→500、07→600，M2 业务层 1000 起），各模块在自己文档定义本号段的行（`EventDef`，见 [../policy.md](../policy.md)）与负载结构，无需改 01；负载同样弱类型（`std::any`，消费方 `any_cast`）。02 的 `IpcMessage`、05 的触摸点/传感器读数都不在 01 预置。
 - **寻址**：事件自带收件地址——IO 完成的回执地址由提交方声明（记在 `OpCtx.pipe`，`translate` 抄进 `Event.pipe`），语义事件由投递方在 `post()` 时声明；01 不持有 source→管道 归属表，管道是普通队列、单投递，谁登记谁收货。
-- **线程安全**：门面操作任意线程可调（`submit_op` 由循环线程执行，其他线程 `post()` 代交）；io_uring 环、账本只在循环线程，管道投递随循环走（`stop` 亦可在任意线程调一次 `dispatch_to_pipes` 收尾）。库类型（SQE、CQE、队列迭代器）不出模块边界。
+- **线程安全**：门面操作任意线程可调（`submit_op` 由循环线程执行，其他线程 `post()` 代交）；事件后端（`Proactor`）、账本只在循环线程，管道投递随循环走（`stop` 亦可在任意线程调一次 `dispatch_to_pipes` 收尾）。库类型（SQE、CQE、`epoll_event`、队列迭代器）不出模块边界、不出各自翻译单元。
 - **生命周期**：账本条目生死走 `ticket`/`settle`；`OpCtx` 统一由账本持有，禁裸 `new/delete`。
 - **取消**：摘账本条目/取消在飞申请单，条目里存的事件随之作废、永不投出；迟到的完成项走 `settle`（不进翻译、不产生事件），结账照常。定时器取消语义归 04。
 - **定时器**：机制只有一张 timerfd 读申请单（`IoKind::kTimerWait` → `kTypeTimeout`）；时间堆、timerfd 设时、语义句柄、到期交付全在 04。

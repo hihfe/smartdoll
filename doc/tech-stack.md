@@ -8,7 +8,7 @@
 
 | 模块 | 选型 | 协议 | 形态 | 说明 |
 |---|---|---|---|---|
-| io_uring 事件源 | **liburing** | MIT | 动态库 | 异步完成事件（CQE）来源，架构图中的 `Uring` |
+| io_uring 事件源 | **liburing**（可选） | MIT | 动态库 | 异步完成事件（CQE）来源，架构图中的 `事件后端`；**可插后端**——liburing 缺失/老内核（<5.1，如目标板 4.19）自动回退 epoll（01 `Proactor`，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），armv7 交叉构建不链此库 |
 | 无锁队列（queue / 管道） | **moodycamel::ConcurrentQueue** | BSD-2 / CC0 | header-only | 多生产者多消费者无锁队列，事实标准 |
 | 线程池 | **BS::thread_pool** | MIT | header-only | 消费管道任务，极简任务队列 + 工作线程模型 |
 | 定时器（时间堆） | **Boost.Heap** | BSL-1.0 | header-only | `d_ary_heap` + 句柄，支持到期项删除/更新；到期唤醒用 timerfd 设时 + 常驻读申请单与事件循环集成 |
@@ -32,7 +32,7 @@
 
 | 件 | 职责 | 为什么选它 |
 |---|---|---|
-| liburing | 异步事件源 | 架构图的 `Uring` 就是 io_uring，liburing 是其官方用户态库 |
+| liburing | 异步事件源（可选后端） | 架构图的 `事件后端` 默认走 io_uring，liburing 是其官方用户态库；无 io_uring 的老内核板回退 epoll（`DOLL_DISP_BACKEND` 可强制），两后端同一 `Proactor` 门面 |
 | moodycamel::ConcurrentQueue | queue 与管道 | 无锁并发队列性能标杆，header-only，MPMC 场景覆盖事件分发与管道消费 |
 | BS::thread_pool | 任务执行 | 纯"任务队列 + 工作线程"，与"管道消费"模型一一对应；比 Taskflow 概念轻（流水线无复杂 DAG 依赖） |
 | Boost.Heap | 定时器管理 | `d_ary_heap` 配 handle 可 O(log n) 删除/更新到期项，正是时间堆的教科书实现；与事件循环的集成点是最近到期点 `timerfd_settime` 设时 + 常驻读申请单 |
@@ -56,13 +56,13 @@
 | 形态 | 库 | 引入方式 |
 |---|---|---|
 | header-only | moodycamel、BS::thread_pool、Boost.Heap、nlohmann/json、sol2 | CMake `FetchContent` 或 vendored 子目录 |
-| 动态库 | liburing、libperiphery、ALSA、sherpa-onnx | 系统包 / 本地编译安装，CMake `find_package` 或 `pkg-config` |
+| 动态库 | liburing（可选）、libperiphery、ALSA、sherpa-onnx | 系统包 / 本地编译安装，CMake `find_package` 或 `pkg-config`；liburing 缺失时 01 走 epoll 回退，不报错 |
 
 ## 备选与放弃记录
 
 | 方案 | 放弃原因 |
 |---|---|
-| Asio 事件平台 | Proactor 语义原生、生态熟，但底层是 epoll 而非 io_uring，与架构图 `Uring` 不符；其 io_uring 支持成熟度存疑 |
+| Asio 事件平台 | Proactor 语义原生、生态熟，但底层是 epoll 而非 io_uring，需另做老内核回退层；其 io_uring 支持成熟度存疑 |
 | libuv | 老牌稳定，但同样是 epoll，且 C 风格回调与 C++24 气质不合 |
 | Taskflow | 支持任务依赖图，但当前流水线无复杂 DAG，概念偏重；若后续流水线出现阶段依赖再启用 |
 | io_uring 超时替代时间堆 | 代码最少，但无"时间堆"结构，取消/批量更新到期项时不如有句柄的堆；作为兜底方案保留 |

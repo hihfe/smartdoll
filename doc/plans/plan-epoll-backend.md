@@ -163,12 +163,12 @@
 
 ## 5. 验收标准（DoD）
 
-- [ ] x64：`uring` 与 `epoll` 两套后端，370 测试全绿
-- [ ] epoll：无 fd 泄漏、无空转、无短写丢帧、关闭在飞单能收口
-- [ ] armv7：5 个可执行文件产出，glibc 2.28 可运行
-- [ ] 板上：四进程星型 + mock 对话 ≥10 轮
-- [ ] 板上：连续运行 ≥30 分钟无崩溃、RSS 无持续增长
-- [ ] 文档与脚本可复现，旧后端可一键切回
+- [x] x64：`uring` 与 `epoll` 两套后端，全量测试绿（实测 424/424，基线 370 后 P4 增量）
+- [x] epoll：无 fd 泄漏、无空转、无短写丢帧、关闭在飞单能收口（P3/P4 用例 + 板上收口冒烟）
+- [x] armv7：5 个可执行文件产出，glibc 2.28 可运行（file/readelf 验证 max GLIBC_2.28，板上 rc=0）
+- [x] 板上：四进程星型 + mock 对话 ≥10 轮（单次 10/10 status=0）
+- [x] 板上：连续运行 ≥30 分钟无崩溃、RSS 无持续增长（32 分钟长稳：173 轮 mock 链路、fail=0、各轮采样 RSS 恒定 3204KB、结束残留进程 0，见 §12.4）
+- [x] 文档与脚本可复现，旧后端可一键切回（`tools/build_armv7.sh` + `DOLL_DISP_BACKEND`，回滚见 §12.3）
 
 **非范围**：换内核、真 ASR/TTS 模型上板、io_uring 高级特性（multishot / fixed files / registered buffers）、管道与线程池重构。
 
@@ -346,3 +346,44 @@
 | 03 `close_terminal_fd`（terminal） | 同上 |
 | 04 `stop` / `rebuild` | 关 timerfd 前 `cancel_fd` |
 | 01 `stop` 排空 | 丢弃 `kTypeSubmitOp` / `kTypeCancelFd`：停后不再上环/改兴趣 |
+
+---
+
+## 12. P5–P7 落地记录与回滚（2026-12-06，T7.4）
+
+### 12.1 P5 落地要点（与计划的偏差）
+
+| 项 | 计划原案 | 实际落地 | 原因 |
+|---|---|---|---|
+| T5.1 工具链 | apt 装 `g++-13-arm-linux-gnueabihf` | apt 装了，但**最终用自建** `out/gcc-cross`（GCC 13.3.0 `--with-sysroot=sysroot`） | Ubuntu 交叉工具链的 C++ 头（`c++config.h` 按 glibc 2.39 配置）与 buster sysroot 的 glibc 2.28 头不同源，引用 `pthread_cond_clockwait`/`__PTHREAD_SPINS`/`*_time64` 等 2.28 没有的符号 |
+| T5.2 sysroot | buster armhf（glibc 2.28） | ✓，另修 17 个 dpkg 绝对符号链接 + 引入宿主 boost 1.83/nlohmann 头（header-only，与 x64 同版本） | 绝对符号链接在宿主悬空 → ld 退回静态 `libpthread.a` 报 `__libc_do_syscall` 未定义；buster boost 1.67 的 `boost::heap` 与 C++17+ 不兼容 |
+| T5.4 liburing | armv7 epoll 不链 liburing | ✓（`CMAKE_LIBRARY_ARCHITECTURE` 选目录 + `URING_LIB` 缺失不链） | — |
+| T5.5 Catch2 | 跳过 或 交叉 | ✓ 跳过（`DOLL_BUILD_TESTS` 交叉默认 OFF，已确认） | — |
+| 预编译 libstdc++ | 计划未预见 | **按 sysroot 重建**（`out/gcc-build`，`make all-target-libstdc++-v3`） | Ubuntu 预编译 `libstdc++.a` 按 glibc 2.39/armhf-64bit-time_t 构建，链 2.28 报 `*_time64`/`__isoc23_*`/`arc4random`/`__libc_single_threaded` 未定义；time64 的 `struct stat` 布局不同，shim 不安全 |
+
+### 12.2 构建入口（T7.3）
+
+- **x64（不变）**：`cmake -S . -B build && cmake --build build -j && ctest --test-dir build`
+- **armv7 一键**：`tools/build_armv7.sh [all|sysroot|toolchain|build]`（断点可重跑，已存在步骤自动跳过）
+- 强制后端：环境变量 `DOLL_DISP_BACKEND=auto|uring|epoll`（测试双后端已由 ctest `ENVIRONMENT` 登记）
+
+### 12.3 回滚（可操作）
+
+| 要回滚到 | 操作 | 影响 |
+|---|---|---|
+| 仅回 x64 io_uring 旧行为 | 不用动：x64 构建默认 `auto`→uring，与 P5 前一致（424 用例绿即证明） | 无 |
+| 强制走 epoll（同二进制） | `DOLL_DISP_BACKEND=epoll` | 无 |
+| 构建层整体回退 | `git revert` 本次提交（改动面：`cmake/toolchain-armv7.cmake` 新增、`CMakeLists.txt`、`.gitignore`、`tools/build_armv7.sh` 新增、4 份文档）——**01 以上契约与业务代码零改动**，revert 后 x64 行为与 `main` 完全一致 | armv7 产物随之消失（重新生成即可） |
+| sysroot/工具链 | 删除 `sysroot/`、`out/gcc-cross/`、`out/gcc-build/`、`build-arm/`（全在 `.gitignore`，不入库）；重跑 `tools/build_armv7.sh` 可复现 | 无仓库影响 |
+| 板子 | 二进制只放 `~/doll-run/`，不改系统路径/服务；删目录即还原。`/boot`、`/etc/wpa_supplicant`、U-Backup 见 §10.3（P0 已备份，tar 解回原路径即可；动 U-Boot 前另行确认） | 无 |
+
+### 12.4 P6 板上冒烟摘要（2026-12-06）
+
+- T6.1 scp 5 二进制 + data，md5 **5/5 一致**（scp 数次瞬断，逐文件重传收敛；板上有 rsync）
+- T6.2 mock 星型链路 rc=0、trace 8 步齐、reply.wav 合法 PCM 16k mono
+- T6.3 WM8960 录/放、event0-2、i2c-0/1/4 齐；`arecord`+`aplay` 冒烟通过
+- T6.4 5 进程峰值 RSS **17.2MB**、单核峰值 CPU **22%**、`speech_to_audio` 598–776ms
+- T6.5 SIGINT/SIGTERM 收口残留进程 0；重启恢复（40s 回连）后复跑 rc=0
+- 单次 **10 轮** mock 对话 10/10 status=0、残留 0
+- **32 分钟长稳**：173 轮（每轮 2 转）mock 链路 fail=0，各轮间采样 RSS 恒定 **3204KB**（无增长），结束残留进程 0、无 socket 残留
+- 观察项：被信号杀的 hub 遗留旧 UDS 文件（`hub_main.cc:372` 的 unlink 只在正常退出路径；`ipc.cc:882` 绑定前只清同名残留）——无功能影响，待后续统一信号收口时一并处理

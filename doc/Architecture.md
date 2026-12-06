@@ -42,7 +42,7 @@ flowchart TD
     TMR["时间堆<br/>（进程内原语·04 持有）"]
 
     subgraph HUB["主进程（中枢·不跑业务）"]
-        URING["Uring<br/>（io_uring）"] --> QUEUE["queue"]
+        URING["事件后端<br/>（io_uring / epoll）"] --> QUEUE["queue"]
         QUEUE --> DISP["分发器"]
         DISP -->|管道（队列）| POOL["线程池"]
         POOL --> RELAY["02 星型转发 · 进程监护"]
@@ -64,7 +64,7 @@ flowchart TD
 
 - **进程**：主进程是**纯中枢**（Proactor：02 星型转发 + 进程监护，不跑业务），控制网络、设备 IO、AI、对话、仿生等子进程——**每个子进程自带一套 01+02+04**（独立事件循环、时间堆、IPC 端点）。设备 IO 拆**流式 IO**（音频、扬声器）与**事务 IO**（传感器、动作、触摸）两个进程，边界按时延预算与内核阻塞特性划（判据见 [modules/05-device-io.md](modules/05-device-io.md)）。其中延时 IO（I2C、SPI）由线程代跑、完成后回流事件，防止内核阻塞。**业务层两分支各一独立进程**：对话分支 = biz-dialog（[modules/biz-dialog.md](modules/biz-dialog.md)）；仿生分支 = 07 设备服务宿主（触摸/呼吸/体温/动作四类服务）+ biz-bionic 行为调度同进程（[modules/07-bionic.md](modules/07-bionic.md)、[modules/biz-bionic.md](modules/biz-bionic.md)）。
 - **定时**：时间堆是进程内原语（04 持有时间堆与定时语义），各进程 04 按堆顶 `timerfd_settime` 设时、到期读完成进事件循环，不设独立定时器进程。
-- **事件汇聚**：各子进程的异步完成事件统一进入 `Uring`（io_uring），经 `queue` 排队。
+- **事件汇聚**：各子进程的异步完成事件统一经 `事件后端`（01 `Proactor`：io_uring 默认，老内核板回退 epoll，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），经 `queue` 排队。
 - **分发**：`分发器` 从队列取出事件，写入管道（队列），由 `线程池` 消费执行，避免阻塞事件循环。
 - **业务**：业务层两路分支、**各一独立进程**——**对话分支**（biz-dialog：四步流水线，自带线程池驱动）、**仿生分支**（07 设备服务 + biz-bionic 行为调度，进程内直调 `bio::trigger`）；两分支互不共享进程，任一分支崩溃不波及另一分支，中枢负责拉起重启。
 - **联动**：对话分支与仿生分支**只经 02 事件联动**（单向 notify、无 RPC）——入 = `kTypeDlgState`(1000) / `kTypeDlgCue`(1003)，出 = `kTypeBionicSay`(1050) / `kTypeBionicMode`(1051)（1050–1099 为仿生行为预留段，见 [modules/biz-bionic.md](modules/biz-bionic.md)）。
@@ -87,7 +87,7 @@ flowchart TD
 
 ### 技术选型
 
-见 [tech-stack.md](./tech-stack.md)。底座力学件（io_uring 事件源、无锁队列、线程池、时间堆）全部使用开源库，自研代码只做编排与业务。
+见 [tech-stack.md](./tech-stack.md)。底座力学件（io_uring/epoll 事件后端、无锁队列、线程池、时间堆）全部使用开源库，自研代码只做编排与业务。
 
 ### 业务逻辑
 

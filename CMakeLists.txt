@@ -14,12 +14,28 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra)
 
 # 测试：Catch2（系统包；无外网也能装）
-find_package(Catch2 3 REQUIRED)
+# plan T5.5 决策：交叉构建跳过测试（CMAKE_CROSSCOMPILING 由 toolchain 文件置位），
+# 正确性由 x64 双后端全量回归覆盖，板上另做冒烟。
+set(DOLL_BUILD_TESTS_DEFAULT ON)
+if(CMAKE_CROSSCOMPILING)
+    set(DOLL_BUILD_TESTS_DEFAULT OFF)
+endif()
+option(DOLL_BUILD_TESTS "Build Catch2 tests (OFF for cross builds)" ${DOLL_BUILD_TESTS_DEFAULT})
+if(DOLL_BUILD_TESTS)
+    find_package(Catch2 3 REQUIRED)
+endif()
 
 # ===== 底座力学件（vendor/：无外网机器的引入形，见 vendor/README.md） =====
 set(DOLL_SYSROOT ${CMAKE_CURRENT_SOURCE_DIR}/vendor/sysroot/usr)
 
-find_library(URING_LIB uring HINTS ${DOLL_SYSROOT}/lib/x86_64-linux-gnu NO_DEFAULT_PATH)
+# 交叉构建（armv7）不链 liburing：CMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY 只搜 arm sysroot，
+# 此处按目标架构选 vendor 库目录，杜绝误链 x86 库（plan T5.4）
+if(CMAKE_LIBRARY_ARCHITECTURE)
+    set(DOLL_URING_LIB_DIR ${DOLL_SYSROOT}/lib/${CMAKE_LIBRARY_ARCHITECTURE})
+else()
+    set(DOLL_URING_LIB_DIR ${DOLL_SYSROOT}/lib/x86_64-linux-gnu)
+endif()
+find_library(URING_LIB uring HINTS ${DOLL_URING_LIB_DIR} NO_DEFAULT_PATH)
 
 add_library(doll_vendor INTERFACE)
 target_include_directories(doll_vendor INTERFACE
@@ -27,7 +43,9 @@ target_include_directories(doll_vendor INTERFACE
     ${DOLL_SYSROOT}/include                               # liburing.h
     ${DOLL_SYSROOT}/include/concurrentqueue               # moodycamel/concurrentqueue.h
 )
-target_link_libraries(doll_vendor INTERFACE ${URING_LIB})
+if(URING_LIB)
+    target_link_libraries(doll_vendor INTERFACE ${URING_LIB})
+endif()
 
 # 契约头（纯头文件库）：policy.h / media.h / with.h / disp.h / tmr.h
 add_library(doll_contracts INTERFACE)
@@ -173,5 +191,9 @@ target_include_directories(doll-hub PRIVATE src/02-ipc)
 set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
-enable_testing()
-add_subdirectory(tests)
+# 交叉构建（armv7）不登记测试（plan T5.5 决策）：Catch2 在 sysroot 内不可用，
+# 且 e2e 脚本按宿主可执行文件编写；正确性由 x64 双后端全量覆盖，板上做冒烟。
+if(DOLL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

@@ -22,7 +22,7 @@ smartdoll 是一个**多进程、事件驱动**的智能玩偶系统，目标是
 flowchart LR
     subgraph HUB["主进程 · 纯中枢"]
         direction LR
-        UR["io_uring<br/>统一完成事件"] --> Q["无锁队列"]
+        UR["事件后端<br/>（io_uring / epoll）"] --> Q["无锁队列"]
         Q --> DISP["01 分发器"]
         DISP --> POOL["线程池"]
         POOL --> IPC["02 星型转发<br/>进程监护"]
@@ -50,7 +50,7 @@ flowchart LR
 
 ### 设计要点
 
-- **Proactor 事件模型**：所有子进程的异步完成事件统一汇入 `io_uring`，经无锁队列（按目的管道分道保序）交给分发器与线程池，避免阻塞事件循环。
+- **Proactor 事件模型**：所有子进程的异步完成事件统一经事件后端（io_uring 默认，老内核自动回退 epoll，`DOLL_DISP_BACKEND` 可强制）汇入，经无锁队列（按目的管道分道保序）交给分发器与线程池，避免阻塞事件循环。
 - **子进程自带底座**：每个子进程各持一套 `01 分发器 + 02 IPC + 04 定时器`，拥有独立事件循环与时间堆。
 - **控制与数据分离**：控制指令走 Unix Domain Socket；音频等大块数据走 `memfd + mmap` 共享内存环（零拷贝）；`eventfd` 只负责唤醒。
 - **定时器是进程内原语**：`04` 持有时间堆（Boost.Heap），按堆顶用 `timerfd_settime` 设时，到期完成项回到统一收货口，不设独立定时器进程。
@@ -113,7 +113,7 @@ flowchart LR
 - `g++-13` 或支持 C++23 的编译器
 - CMake ≥ 3.20
 - Catch2 v3、ALSA 开发库、Boost 头文件
-- `liburing` 与 `moodycamel::ConcurrentQueue` 已随仓库放在 `vendor/sysroot/`，无需联网拉取
+- `liburing` 与 `moodycamel::ConcurrentQueue` 已随仓库放在 `vendor/sysroot/`，无需联网拉取；`liburing` 可选（缺失时 01 自动走 epoll 后端）
 
 ```bash
 sudo apt update
@@ -137,7 +137,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **348 个 CTest 条目**，覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
+当前共 **424 个 CTest 条目**（含每目标 epoll 整跑，见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -281,7 +281,7 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 |---|---|
 | 语言 | C++23（文档中称为 C++24，`g++-13` 实际使用 `-std=c++23`） |
 | 构建 | CMake |
-| 异步事件 | liburing（io_uring） |
+| 异步事件 | 事件后端：liburing（io_uring，默认）/ epoll（老内核回退，同一 `Proactor` 门面） |
 | 无锁队列 | moodycamel::ConcurrentQueue |
 | 线程池 | BS::thread_pool |
 | 定时器 | Boost.Heap（`d_ary_heap`）+ timerfd |
