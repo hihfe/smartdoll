@@ -26,6 +26,7 @@
 #include "disp.h"
 #include "ipc.h"
 #include "ipc_internal.h"
+#include "sherpa_pick.h"
 #include "tmr.h"
 
 using namespace doll::test;
@@ -360,12 +361,48 @@ std::string asr_wav_path(const std::string& dir) {
     return {};
 }
 
-SherpaAsrConfig paraformer_config(const std::string& dir) {
-    SherpaAsrConfig cfg;
-    cfg.model_type = "paraformer";
-    cfg.model = dir + "/model.int8.onnx";
-    cfg.tokens = dir + "/tokens.txt";
-    return cfg;
+// 真机 ASR 用例共用：按装配处同一路径（pick_asr）探目录，只测指定模型族。
+// 族不匹配时 SKIP（换目录即换档，另一族用例会接手），目录不可装配也 SKIP。
+void run_asr_family_case(const std::string& dir, const char* family) {
+    const doll::app::AsrPick pick = doll::app::pick_asr(dir, "auto");
+    if (!pick.error.empty()) SKIP("ASR 目录无法装配：" + pick.error);
+    if (pick.cfg.model_type != family)
+        SKIP("目录为 " + pick.cfg.model_type + " 族，由该模型族用例覆盖");
+
+    struct Fx {
+        SherpaAsrConfig cfg;
+        std::string wav_path;
+        std::optional<Wav> wav;
+        std::expected<std::shared_ptr<AsrEngine>, int32_t> engine;
+        std::expected<AsrDecoded, int32_t> decoded;
+    };
+
+    auto build_config_and_wav = [&dir, &pick] {
+        auto fx = std::make_unique<Fx>();
+        fx->cfg = pick.cfg;
+        fx->wav_path = asr_wav_path(dir);
+        if (!fx->wav_path.empty()) fx->wav = read_wav(fx->wav_path);
+        return fx;
+    };
+    auto run_decode = [](Fx& fx) {
+        fx.engine = ai::make_sherpa_asr(fx.cfg);
+        if (!fx.wav || !fx.engine) return;
+        const std::vector<std::byte> pcm = as_bytes(fx.wav->pcm);
+        fx.decoded = (*fx.engine)->decode(
+            pcm, AudioFormat{fx.wav->sample_rate, fx.wav->channels, fx.wav->bits_per_sample, 0});
+    };
+    auto expect_non_empty_text = [](const Fx& fx) {
+        CAPTURE(fx.wav_path);
+        REQUIRE(fx.wav.has_value());
+        REQUIRE(fx.engine.has_value());
+        REQUIRE(fx.decoded.has_value());
+        REQUIRE_FALSE(fx.decoded->text.empty());
+        CAPTURE(fx.decoded->text);
+    };
+
+    auto fx = build_config_and_wav();
+    run_decode(*fx);
+    expect_non_empty_text(*fx);
 }
 
 }  // namespace
@@ -464,41 +501,14 @@ TEST_CASE("06：sherpa ASR 真机识别一段 WAV 得非空文字",
           "[06][sherpa][real][integration]") {
     const auto dir = env_dir("DOLL_SHERPA_ASR_DIR");
     if (!dir) SKIP("未设置 DOLL_SHERPA_ASR_DIR，跳过 sherpa ASR 真机用例");
+    run_asr_family_case(*dir, "paraformer");
+}
 
-    struct Fx {
-        SherpaAsrConfig cfg;
-        std::string wav_path;
-        std::optional<Wav> wav;
-        std::expected<std::shared_ptr<AsrEngine>, int32_t> engine;
-        std::expected<AsrDecoded, int32_t> decoded;
-    };
-
-    auto build_config_and_wav = [&dir] {
-        auto fx = std::make_unique<Fx>();
-        fx->cfg = paraformer_config(*dir);
-        fx->wav_path = asr_wav_path(*dir);
-        if (!fx->wav_path.empty()) fx->wav = read_wav(fx->wav_path);
-        return fx;
-    };
-    auto run_decode = [](Fx& fx) {
-        fx.engine = ai::make_sherpa_asr(fx.cfg);
-        if (!fx.wav || !fx.engine) return;
-        const std::vector<std::byte> pcm = as_bytes(fx.wav->pcm);
-        fx.decoded = (*fx.engine)->decode(
-            pcm, AudioFormat{fx.wav->sample_rate, fx.wav->channels, fx.wav->bits_per_sample, 0});
-    };
-    auto expect_non_empty_text = [](const Fx& fx) {
-        CAPTURE(fx.wav_path);
-        REQUIRE(fx.wav.has_value());
-        REQUIRE(fx.engine.has_value());
-        REQUIRE(fx.decoded.has_value());
-        REQUIRE_FALSE(fx.decoded->text.empty());
-        CAPTURE(fx.decoded->text);
-    };
-
-    auto fx = build_config_and_wav();
-    run_decode(*fx);
-    expect_non_empty_text(*fx);
+TEST_CASE("06：sherpa ASR transducer（zipformer）目录真机识别一段 WAV 得非空文字",
+          "[06][sherpa][real][integration]") {
+    const auto dir = env_dir("DOLL_SHERPA_ASR_DIR");
+    if (!dir) SKIP("未设置 DOLL_SHERPA_ASR_DIR，跳过 sherpa ASR transducer 真机用例");
+    run_asr_family_case(*dir, "transducer");
 }
 
 TEST_CASE("06：sherpa TTS 真机按模型目录合成一段文字得非空 PCM",
@@ -568,7 +578,7 @@ TEST_CASE("06：真机端到端——WAV 进 06 ASR 出文字",
     auto build_harness_and_wav = [&dir] {
         auto fx = std::make_unique<Fx>();
         fx->harness = std::make_unique<RealHarness>();
-        fx->cfg = paraformer_config(*dir);
+        fx->cfg = doll::app::pick_asr(*dir, "auto").cfg;   // 与装配处同路径：目录即档位
         fx->wav_path = asr_wav_path(*dir);
         if (!fx->wav_path.empty()) {
             if (auto loaded = read_wav(fx->wav_path))

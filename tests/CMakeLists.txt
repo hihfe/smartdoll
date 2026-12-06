@@ -185,7 +185,7 @@ target_include_directories(test_ai_mech PRIVATE
 doll_discover(test_ai_mech)
 
 add_executable(test_ai_sherpa mech/test_ai_sherpa.cc)
-target_link_libraries(test_ai_sherpa PRIVATE ${DOLL_TEST_LIBS} ai06)
+target_link_libraries(test_ai_sherpa PRIVATE ${DOLL_TEST_LIBS} ai06 doll_apps)
 target_include_directories(test_ai_sherpa PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${DOLL_WHITEBOX_INCLUDES})
