@@ -254,6 +254,31 @@ DOLL_SHERPA_TTS_OUT=/tmp/doll-reply.wav \
 ctest --test-dir build -R test_ai_sherpa --output-on-failure
 ```
 
+i.MX6ULL（armv7 / glibc 2.28）交叉：
+
+```bash
+tools/fetch_sherpa.sh --arch armv7                             # 动态库 → vendor/sherpa/lib-armv7/
+tools/fetch_sherpa.sh --models --preset lite                   # 模型与架构无关，可复用
+tools/build_armv7.sh build                                     # 产物 build-arm/tools/
+
+# 到板第一步：不加载模型，验证二进制/动态库/libm 版本需求链路
+tools/smoke_armv7.sh
+
+# 板上基准：RTF / 峰值 RSS / 模型加载耗时 / TTS 首块（T3.3 预算，仅 arm 二进制判 PASS/FAIL）
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
+    tools/bench_sherpa.sh
+```
+
+> 板端模型加载慢（单核 A7 上 ASR/TTS 各约 45–60s），跑全链 `doll-hub --engine real` 时需放大
+> 两个默认 30s 等待：`DOLL_DLG_READY_TIMEOUT_MS=180000`（等 asr_open 建流回执）与
+> `DOLL_AI_RPC_TIMEOUT_MS=180000`（asr_open RPC 超时）。
+
+> 官方 armv7 预编译库要求 glibc ≥2.29；`tools/fetch_sherpa.sh --arch armv7` 获取时会自动把
+> libm 版本需求改写为 buster 的 `GLIBC_2.4`（`tools/patch_glibc29.py`，见
+> [vendor/sherpa/README.md](vendor/sherpa/README.md#板端armv7--imx6ullglibc-228)）。
+> 部署时把 `libsherpa-onnx-c-api.so`、`libonnxruntime.so` 一并带上。
+
 未放动态库时 CMake 自动编译桩工厂（返回 `kEngine`），既有测试不受影响；真机用例在未设置
 上述环境变量时 SKIP。版本锁定、模型目录布局与手工冒烟命令见 [vendor/sherpa/README.md](vendor/sherpa/README.md)。
 
