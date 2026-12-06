@@ -493,7 +493,11 @@ void on_data_block(Dialog& g, const Event& ev) {
 void on_asr_open_ack(Dialog& g, const Event& ev) {
     const TaskId task = std::any_cast<TaskId>(ev.payload);
     DialogSession* s = find_by_task(g, task);
-    if (s != nullptr && s->asr == task) s->asr_ready = true;
+    if (s != nullptr && s->asr == task) {
+        s->asr_ready = true;
+        // 建流完成才起空闲钟：真机模型加载慢（单核板可达分钟级）不应被判空闲超时。
+        arm_idle(g, *s);
+    }
 }
 
 void on_asr_final(Dialog& g, const Event& ev) {
@@ -838,7 +842,9 @@ SessionId begin(Dialog& g, const Route& route) {
         return 0;
     }
     emit_state(g, stored);
-    arm_idle(g, stored);
+    // 桩模式等 502 建流回执再起空闲钟（真机模型加载慢，就绪前不计空闲）；
+    // 进程内本体建流是同步的，直接起钟。
+    if (stored.asr_ready) arm_idle(g, stored);
     return s.id;
 }
 

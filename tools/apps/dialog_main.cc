@@ -139,7 +139,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
 
     // 异步桩：等 asr_open 的 502 建流回执后再放 05 采集，避免开头音频被丢。
-    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    // 真机模型加载可能很慢（i.MX6ULL 单核约 50s/引擎），等待上限可由环境变量放大（默认 30s）。
+    uint32_t ready_timeout_ms = 30'000;
+    if (const char* env = std::getenv("DOLL_DLG_READY_TIMEOUT_MS")) {
+        const auto value = std::strtoul(env, nullptr, 10);
+        if (value > 0) ready_timeout_ms = static_cast<uint32_t>(value);
+    }
+    const auto ready_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(ready_timeout_ms);
     bool asr_ready = false;
     while (std::chrono::steady_clock::now() < ready_deadline) {
         const auto info = dlg::info(*dialog, session);

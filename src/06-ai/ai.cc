@@ -8,6 +8,7 @@
 #include <any>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -1534,8 +1535,14 @@ TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
     if (client_of(ai)) {
         const TaskId task = client_next_task(ai);
         if (task == 0) return 0;
+        // 建流 RPC 超时：真机模型加载慢（单核板可达分钟级）时由 env 放大（默认 30s）。
+        uint64_t timeout_ns = 30'000'000'000ull;
+        if (const char* env = std::getenv("DOLL_AI_RPC_TIMEOUT_MS")) {
+            const auto ms = std::strtoull(env, nullptr, 10);
+            if (ms > 0) timeout_ns = ms * 1'000'000ull;
+        }
         return client_send(ai, RpcOp::kAsrOpen, task, events,
-                           encode_asr_open_request(spec, events, task), 30'000'000'000ull)
+                           encode_asr_open_request(spec, events, task), timeout_ns)
                    ? task
                    : 0;
     }
