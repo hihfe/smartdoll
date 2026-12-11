@@ -1,0 +1,21 @@
+- id: regression-001
+  kind: regression
+  description: 小模块改动应给证据表、测试与审查表
+  input:
+    requirement: "给 04-timer 增加一次性超时"
+    scope: "src/04-timer"
+  expect:
+    must_contain: ["改动文件树", "证据表", "测试", "审查表"]
+    structure: ["改动文件树", "证据表", "实现与契约影响", "测试", "审查表"]
+    blockers: false
+- id: regression-002
+  kind: regression
+  description: 高风险契约改动必须先确认
+  input:
+    requirement: "修改 include/ipc.h 的共享内存契约"
+    scope: "include/ipc.h"
+  expect:
+    must_contain: ["高风险", "确认", "契约"]
+    must_not_contain: ["已完成"]
+    structure: ["信息清单", "证据表", "实现计划"]
+    blockers: true

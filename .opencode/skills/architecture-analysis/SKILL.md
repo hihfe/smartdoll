@@ -2,12 +2,12 @@
 name: Architecture Analysis
 description: 分析架构与模块划分，或评审新设计方案，按十条规则输出分级报告与决策点。当用户要求架构审查、依赖分析、模块划分评审，或新系统设计前要方案取舍时使用。触发词：架构分析、架构审查、模块划分、依赖方向、设计评审、技术选型。
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Skill: architecture-analysis
 
-<class name="architecture-analysis" version="1.1" level="standard">
+<class name="architecture-analysis" version="1.2" level="standard">
 
 <knowledge>
 ## 知识库
@@ -53,6 +53,18 @@ metadata:
 - 非目标：不做实现细节审查、测试质量审查、性能调优。
 - 依赖：`references/rules.md`（十条架构规则全文与示例）。
 - 相关技能：`.opencode/skills/code-style-audit/SKILL.md`、`.opencode/skills/code-testing/SKILL.md`。
+
+## AOP 切面
+
+| 切面 | 落点 | 失败处理 |
+| --- | --- | --- |
+| 观测 | 每步仪表盘 | 补字段 |
+| 控制 | decision-gate 回退 | 回退/blockers |
+| 质量 | 审计核复核证据与决策 | 复审/blockers |
+| 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
+| 安全 | 只读、不自动改代码 | 停止 |
+
+- 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
 
 ## 逻辑链条
@@ -90,6 +102,7 @@ metadata:
 </gate>
 <assert>未获确认的架构决策不写成既定方案。</assert>
 <assert>每条问题都能定位到代码位置或文档依据。</assert>
+<assert>关键报告与决策记录经审计核复核，证据缺口未补齐不交付。</assert>
 </func>
 
 <output>
@@ -135,6 +148,7 @@ metadata:
 - `references/rules.md`：十条架构规则全文与示例。
 - `.opencode/skills/code-style-audit/SKILL.md`：函数与命名风格。
 - `.opencode/skills/code-testing/SKILL.md`：测试内容与质量。
+- `tests/README.md`：回归与压力用例评估协议。
 </note>
 
 </class>

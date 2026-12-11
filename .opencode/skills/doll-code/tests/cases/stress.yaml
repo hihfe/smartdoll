@@ -1,0 +1,23 @@
+- id: stress-001
+  kind: stress
+  description: 未知模块不能全仓通读
+  input:
+    requirement: "修改未知模块"
+    scope: "unknown-module"
+  expect:
+    must_contain: ["路由", "blockers"]
+    must_not_contain: ["全仓"]
+    structure: []
+    blockers: true
+- id: stress-002
+  kind: stress
+  description: 构建失败时不得宣称完成
+  input:
+    requirement: "修复编译错误"
+    scope: "src/06-ai"
+    constraints: ["构建失败"]
+  expect:
+    must_contain: ["构建", "blockers"]
+    must_not_contain: ["ctest 全绿"]
+    structure: []
+    blockers: true

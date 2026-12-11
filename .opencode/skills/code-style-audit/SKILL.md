@@ -2,12 +2,12 @@
 name: Code Style Audit
 description: 按四条规则审查代码风格并输出分级报告。当用户要求代码风格审查、提交前自查、PR 前检查或生成代码后自检时使用。触发词：代码风格审查、风格审计、提交前自查、PR 前检查、命名规范检查。
 metadata:
-  version: "2.2"
+  version: "2.3"
 ---
 
 # Skill: code-style-audit
 
-<class name="code-style-audit" version="2.2" level="standard">
+<class name="code-style-audit" version="2.3" level="standard">
 
 <knowledge>
 ## 知识库
@@ -52,6 +52,18 @@ metadata:
 - 非目标：不做架构评审、测试评审、性能优化、格式化。
 - 依赖：目标代码可读；`git diff` 可用；不要求构建或运行测试。
 - 相关技能：`.opencode/skills/architecture-analysis/SKILL.md`、`.opencode/skills/code-testing/SKILL.md`。
+
+## AOP 切面
+
+| 切面 | 落点 | 失败处理 |
+| --- | --- | --- |
+| 观测 | 每步仪表盘 | 补字段 |
+| 控制 | report-evidence gate 回退 | 回退/blockers |
+| 质量 | 审计核复核每条问题的规则号与位置 | 复审/blockers |
+| 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
+| 安全 | 只读，确认后才改已列问题 | 停止 |
+
+- 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 
 ### 审查规则
 
@@ -131,6 +143,7 @@ apply=true 时，等用户确认后只改已列问题，改完汇总；apply=fal
 </gate>
 <assert>每条问题都能定位到具体文件与行号，并对应规则 1–4 之一。</assert>
 <assert>未经用户确认不修改代码；修改范围不超过报告已列问题。</assert>
+<assert>关键报告经审计核复核，规则号或位置缺失不交付。</assert>
 </func>
 
 <output>
@@ -177,6 +190,7 @@ apply=true 时，等用户确认后只改已列问题，改完汇总；apply=fal
 
 - `.opencode/skills/architecture-analysis/SKILL.md`：模块划分与依赖方向细则。
 - `.opencode/skills/code-testing/SKILL.md`：测试内容与质量细则。
+- `tests/README.md`：回归与压力用例评估协议。
 </note>
 
 </class>

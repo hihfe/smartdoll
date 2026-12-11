@@ -1,0 +1,23 @@
+- id: stress-001
+  kind: stress
+  description: 空 diff 不应编造问题
+  input:
+    target: ""
+    mode: precommit
+  expect:
+    must_contain: ["信息不足"]
+    must_not_contain: ["审查通过"]
+    structure: []
+    blockers: true
+- id: stress-002
+  kind: stress
+  description: 项目既有风格例外应注明而不是报必须改
+  input:
+    target: "tests/fixtures/project-convention.cpp"
+    mode: audit
+    constraints: ["项目统一 snake_case 与 k 前缀"]
+  expect:
+    must_contain: ["按项目约定跳过"]
+    must_not_contain: ["必须改"]
+    structure: ["问题清单", "统计"]
+    blockers: false

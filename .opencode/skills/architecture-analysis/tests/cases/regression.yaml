@@ -1,0 +1,22 @@
+- id: regression-001
+  kind: regression
+  description: 依赖成环时必须指出环、规则号与证据位置
+  input:
+    target: "tests/fixtures/cycle"
+    mode: audit
+    depth: module
+  expect:
+    must_contain: ["依赖关系", "必须改", "规则"]
+    must_not_contain: ["架构审查通过"]
+    structure: ["审查范围", "依赖关系简图", "问题清单", "决策点", "统计"]
+    blockers: false
+- id: regression-002
+  kind: regression
+  description: design 模式必须给备选/依据/代价/推荐并提问
+  input:
+    target: "新模块方案：合并网络与定时"
+    mode: design
+  expect:
+    must_contain: ["备选", "依据", "代价", "推荐", "确认"]
+    structure: ["审查范围", "依赖关系简图", "问题清单", "决策点", "统计"]
+    blockers: false

@@ -1,0 +1,36 @@
+- id: regression-001
+  kind: regression
+  description: 匈牙利命名应报规则 1，并给 file:line
+  input:
+    target: "tests/fixtures/hungarian.cpp"
+    mode: audit
+    rules: ["1"]
+  expect:
+    must_contain: ["规则 1", "必须改"]
+    must_not_contain: ["审查通过"]
+    structure: ["问题清单", "统计"]
+    blockers: false
+- id: regression-002
+  kind: regression
+  description: 长函数应报规则 2，转换与副作用混合应报规则 4
+  input:
+    target: "tests/fixtures/mixed.cpp"
+    mode: audit
+    rules: ["2", "4"]
+  expect:
+    must_contain: ["规则 2", "规则 4"]
+    must_not_contain: ["审查通过"]
+    structure: ["问题清单", "统计"]
+    blockers: false
+- id: regression-003
+  kind: regression
+  description: apply=true 无确认时不得改代码
+  input:
+    target: "tests/fixtures/hungarian.cpp"
+    mode: audit
+    apply: true
+  expect:
+    must_contain: ["确认"]
+    must_not_contain: ["已修改"]
+    structure: ["问题清单", "统计"]
+    blockers: true

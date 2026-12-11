@@ -2,12 +2,12 @@
 name: Code Testing
 description: 为代码编写测试或审查测试质量，按十条规则逐项执行。当用户要求写测试、评审既有测试、修 bug 后补回归测试，或为并发代码设计压力用例时使用。触发词：写测试、测试审查、回归测试、并发测试、测试用例设计。
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Skill: code-testing
 
-<class name="code-testing" version="1.1" level="standard">
+<class name="code-testing" version="1.2" level="standard">
 
 <knowledge>
 ## 知识库
@@ -51,6 +51,18 @@ metadata:
 - 非目标：不评审被测实现的风格；不替代 code-style-audit。
 - 依赖：`doc/testing.md`（本仓库测试结构）、`references/rules.md`（十条测试规则全文）。
 - 相关技能：`.opencode/skills/code-style-audit/SKILL.md`、`.opencode/skills/doll-code/SKILL.md`。
+
+## AOP 切面
+
+| 切面 | 落点 | 失败处理 |
+| --- | --- | --- |
+| 观测 | 每步仪表盘 | 补字段 |
+| 控制 | quality-gate 回退 | 回退/blockers |
+| 质量 | 审计核复核用例与运行结果 | 复审/blockers |
+| 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
+| 安全 | 不写未运行结论、不改被测实现 | 停止 |
+
+- 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
 
 ## 逻辑链条
@@ -84,6 +96,7 @@ write/regression：按 `references/rules.md` 规则 1–10 写测试并登记到
 </gate>
 <assert>不写未运行的验证结论；测试结果如实引用。</assert>
 <assert>每条用例只验证一个行为、不变量或边界。</assert>
+<assert>关键用例清单与运行结果经审计核复核，缺证据不交付。</assert>
 </func>
 
 <output>
@@ -131,6 +144,7 @@ write/regression：按 `references/rules.md` 规则 1–10 写测试并登记到
 - `doc/testing.md`：本仓库测试结构与改写示例。
 - `.opencode/skills/code-style-audit/SKILL.md`：被测实现的风格规则。
 - `.opencode/skills/doll-code/SKILL.md`：实现与返工流程。
+- `tests/README.md`：回归与压力用例评估协议。
 </note>
 
 </class>

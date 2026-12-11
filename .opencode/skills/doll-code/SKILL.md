@@ -2,12 +2,12 @@
 name: Doll Code
 description: 按 doll 仓库文档与既有约定编写代码、补测试并完成审查返工。当需要在 doll 项目实现或修改模块、契约头、测试时使用。触发词：写代码、实现模块、改契约、补测试、审查返工。
 metadata:
-  version: "0.3"
+  version: "0.4"
 ---
 
 # Skill: doll-code
 
-<class name="doll-code" version="0.3" level="standard">
+<class name="doll-code" version="0.4" level="standard">
 
 <knowledge>
 ## 知识库
@@ -67,6 +67,18 @@ doll 项目代码编译器：需求 → 只读相关文档与代码 → 实现 �
 | 测试 / 构建 | `doc/testing.md` | `tests/CMakeLists.txt`、`tests/common/`、对应 `tests/unit/` 或 `tests/mech/` |
 
 未命中时：先读 `doc/Architecture.md` 定位模块，再回到本表；仍需扩读其他文档时，在证据表写明理由。
+
+## AOP 切面
+
+| 切面 | 落点 | 失败处理 |
+| --- | --- | --- |
+| 观测 | 每步仪表盘 | 补字段 |
+| 控制 | review-gate 回退 | 回退/blockers |
+| 质量 | 审计核复核证据与测试 | 复审/blockers |
+| 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
+| 安全 | 只读路由、不改无关文件 | 停止 |
+
+- 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
 
 ## 逻辑链条
@@ -104,6 +116,7 @@ doll 项目代码编译器：需求 → 只读相关文档与代码 → 实现 �
 </gate>
 <assert>每条改动都能指回证据表中的需求点与文档契约。</assert>
 <assert>未运行的验证不写成通过；`ctest` 结果如实引用。</assert>
+<assert>关键改动与测试结果经审计核复核，证据缺口未补齐不交付。</assert>
 </func>
 
 <output>
@@ -151,6 +164,7 @@ doll 项目代码编译器：需求 → 只读相关文档与代码 → 实现 �
 - `.opencode/skills/code-style-audit/SKILL.md`：命名、函数粒度、参数、转换/副作用四条规则。
 - `.opencode/skills/code-testing/SKILL.md`：一测一事、并发、确定性、边界、回归等十条。
 - `doc/testing.md`：本仓库三段式结构与改写示例。
+- `tests/README.md`：回归与压力用例评估协议。
 </note>
 
 </class>

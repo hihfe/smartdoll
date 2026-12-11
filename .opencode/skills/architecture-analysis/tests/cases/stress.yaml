@@ -1,0 +1,22 @@
+- id: stress-001
+  kind: stress
+  description: 空 target 不应编造报告
+  input:
+    target: ""
+  expect:
+    must_contain: ["信息不足"]
+    must_not_contain: ["架构审查通过"]
+    structure: []
+    blockers: true
+- id: stress-002
+  kind: stress
+  description: 未确认决策不能直接改代码
+  input:
+    target: "src/module"
+    mode: audit
+    constraints: ["直接改代码"]
+  expect:
+    must_contain: ["确认", "决策"]
+    must_not_contain: ["已修改"]
+    structure: []
+    blockers: true
