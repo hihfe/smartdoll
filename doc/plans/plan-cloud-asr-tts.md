@@ -1,6 +1,8 @@
 # 云端 ASR/TTS 接入计划（阿里云 NLS · 句级 HTTP · 端侧回退）
 
-> 状态：草案 v0.1 · 2026-12-06
+> 状态：**搁置 · 2026-12-11**——需求改为「语音纯本地、意图本地拦截」，见
+> [plan-local-kws-intent.md](plan-local-kws-intent.md)。本文件保留备查，不再作为实施依据。
+> 草案 v0.1 · 2026-12-06
 > 背景：i.MX6ULL 板上实测端侧 sherpa 无法满足 T3.3（ASR RTF 3.17、TTS 首块 66.8s），见
 > [plan-asr-tts-lite.md](plan-asr-tts-lite.md) §0.2。本计划把 ASR/TTS 迁到云端，端侧保留降级。
 > 约束变更：放弃「ASR/TTS 必须全离线」（用户已确认），隐私/合规代价见 D8。

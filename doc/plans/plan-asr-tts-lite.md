@@ -42,10 +42,11 @@
 `DOLL_DLG_READY_TIMEOUT_MS`（对话等建流回执，默认 30s）与 `DOLL_AI_RPC_TIMEOUT_MS`（asr_open RPC，默认 30s）。
 
 **结论与后续（D7 依据）**：当前"整句 ASR + 整段 VITS"形态在 Cortex-A7 上不可行。
-后续方案见 [plan-cloud-asr-tts.md](plan-cloud-asr-tts.md)（云端 ASR/TTS + 端侧回退，已确认）。
-若坚持全离线：① 启用 `kTypeAsrPartial` 流式 ASR；② TTS 改流式/分句增量合成，
-或换更小模型（如 piper-low/更小 VITS）；③ 模型懒加载或进程常驻预热；④ 若仍不达标，
-考虑 ASR/TTS 上移到局域网服务端（需另立架构决策）。
+需求已改为**语音纯本地（不上云）+ 本地意图拦截**，实施见
+[plan-local-kws-intent.md](plan-local-kws-intent.md)；云端方案
+[plan-cloud-asr-tts.md](plan-cloud-asr-tts.md) 搁置备查。
+若坚持本地通用语音：① 启用 `kTypeAsrPartial` 流式 ASR；② TTS 改流式/分句增量合成，
+或换更小模型；③ 模型懒加载或进程常驻预热。
 
 > 评审新增结论：**官方 armv7 预编译库要求 GLIBC_2.29**（`.gnu.version_r` 里 libm.so.6 的
 > `exp/log/log2/pow`），而目标板是 buster 2.28；`--arch armv7` 拉下来的库直接链接会报错。
