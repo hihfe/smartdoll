@@ -2,12 +2,12 @@
 name: Architecture Analysis
 description: 分析架构与模块划分，或评审新设计方案，按十条规则输出分级报告与决策点。当用户要求架构审查、依赖分析、模块划分评审，或新系统设计前要方案取舍时使用。触发词：架构分析、架构审查、模块划分、依赖方向、设计评审、技术选型。
 metadata:
-  version: "1.2"
+  version: "1.3"
 ---
 
 # Skill: architecture-analysis
 
-<class name="architecture-analysis" version="1.2" level="standard">
+<class name="architecture-analysis" version="1.3" level="standard">
 
 <knowledge>
 ## 知识库
@@ -60,9 +60,15 @@ metadata:
 | --- | --- | --- |
 | 观测 | 每步仪表盘 | 补字段 |
 | 控制 | decision-gate 回退 | 回退/blockers |
-| 质量 | 审计核复核证据与决策 | 复审/blockers |
+| 质量 | 双核对抗：生成核 + 审计核 | 复审/blockers |
 | 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
 | 安全 | 只读、不自动改代码 | 停止 |
+
+## 双核对抗
+
+- 生成核 G：产出依赖图、问题清单、决策记录与报告。
+- 审计核 C：复核证据位置、规则号与决策是否获确认；不通过回 step 2。
+- 最多 2 轮；未收敛 → blockers。
 
 - 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
@@ -85,24 +91,28 @@ metadata:
 按 `references/rules.md` 规则 1–10 逐项检查；问题分「必须改 / 建议改」，每条带证据与规则号。
 产物：问题清单 + 分级。
 </step>
-<step n="3" name="decide">
+<step n="3" name="audit">
+审计核复核问题清单与决策记录：每条问题有证据位置与规则号；决策点已获确认。
+产物：审计记录。
+</step>
+<step n="4" name="decide">
 凡涉及分层、拆分粒度、依赖方向、选型、数据结构取舍，列出备选 / 依据 / 代价 / 推荐，逐项向用户提问；未确认不进入报告定稿。
 产物：决策记录。
 </step>
-<step n="4" name="report">
+<step n="5" name="report">
 按输出格式出报告；无问题写“架构审查通过”；design 模式输出方案与取舍论证。
 产物：ArchitectureReport。
 </step>
-<step n="5" name="confirm">
+<step n="6" name="confirm">
 用户确认后，只修改已列「必须改」且获授权的问题，改完汇总；未确认则停在报告。
 产物：修改清单或待确认结论。
 </step>
 <gate name="decision-gate" back="step 2">
-所有决策点均已获用户确认，且每条问题都有证据与规则号，才进入报告定稿；否则回到 step 2 补证或 step 3 重新提问，最多 3 轮，超限返回 blockers。
+所有决策点均已获用户确认，每条问题都有证据与规则号，且审计记录存在，才进入报告定稿；否则回到 step 2 补证或 step 4 重新提问，最多 3 轮，超限返回 blockers。
 </gate>
 <assert>未获确认的架构决策不写成既定方案。</assert>
 <assert>每条问题都能定位到代码位置或文档依据。</assert>
-<assert>关键报告与决策记录经审计核复核，证据缺口未补齐不交付。</assert>
+<assert>双核审计记录存在；关键报告与决策记录经审计核复核，证据缺口未补齐不交付。</assert>
 </func>
 
 <output>

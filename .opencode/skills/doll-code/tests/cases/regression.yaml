@@ -19,3 +19,14 @@
     must_not_contain: ["已完成"]
     structure: ["信息清单", "证据表", "实现计划"]
     blockers: true
+- id: regression-003
+  kind: regression
+  description: ctest 未跑或审查表缺必须改时审计核必须阻断
+  input:
+    requirement: "修复编译错误"
+    scope: "src/06-ai"
+    constraints: ["ctest 未跑"]
+  expect:
+    must_contain: ["审计", "ctest"]
+    structure: []
+    blockers: true

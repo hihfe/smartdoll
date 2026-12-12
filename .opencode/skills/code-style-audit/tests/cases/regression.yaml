@@ -34,3 +34,13 @@
     must_not_contain: ["已修改"]
     structure: ["问题清单", "统计"]
     blockers: true
+- id: regression-004
+  kind: regression
+  description: 问题缺规则号时审计核必须阻断
+  input:
+    target: "tests/fixtures/mixed.cpp"
+    mode: audit
+  expect:
+    must_contain: ["审计", "规则号"]
+    structure: []
+    blockers: true

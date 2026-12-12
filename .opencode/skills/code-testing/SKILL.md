@@ -2,12 +2,12 @@
 name: Code Testing
 description: 为代码编写测试或审查测试质量，按十条规则逐项执行。当用户要求写测试、评审既有测试、修 bug 后补回归测试，或为并发代码设计压力用例时使用。触发词：写测试、测试审查、回归测试、并发测试、测试用例设计。
 metadata:
-  version: "1.2"
+  version: "1.3"
 ---
 
 # Skill: code-testing
 
-<class name="code-testing" version="1.2" level="standard">
+<class name="code-testing" version="1.3" level="standard">
 
 <knowledge>
 ## 知识库
@@ -58,9 +58,15 @@ metadata:
 | --- | --- | --- |
 | 观测 | 每步仪表盘 | 补字段 |
 | 控制 | quality-gate 回退 | 回退/blockers |
-| 质量 | 审计核复核用例与运行结果 | 复审/blockers |
+| 质量 | 双核对抗：生成核 + 审计核 | 复审/blockers |
 | 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
 | 安全 | 不写未运行结论、不改被测实现 | 停止 |
+
+## 双核对抗
+
+- 生成核 G：产出用例清单、测试代码、运行与假绿记录。
+- 审计核 C：复核一测一事、边界/异常、固定种子、期限等待、假绿是否变红；不通过回 step 2。
+- 最多 2 轮；未收敛 → blockers。
 
 - 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
@@ -91,12 +97,16 @@ write/regression：按 `references/rules.md` 规则 1–10 写测试并登记到
 运行测试；关键用例做假绿检查（临时改坏被测代码，确认变红，再恢复）；核对确定性、隔离与失败信息。
 产物：运行结果 + 假绿记录。
 </step>
+<step n="5" name="audit">
+审计核复核用例清单、测试代码与运行记录：一测一事、边界、固定种子、期限等待、假绿是否真的变红；生成核按审计记录修订。
+产物：审计记录。
+</step>
 <gate name="quality-gate" back="step 2">
-用例清单已确认，规则 1–10 逐条自审无遗漏，测试可运行且关键用例通过假绿检查，才进入报告；否则回到 step 2 补用例或修正，最多 3 轮，超限返回 blockers。
+用例清单已确认，规则 1–10 逐条自审无遗漏，测试可运行，关键用例通过假绿检查，且审计记录存在，才进入报告；否则回到 step 2 补用例或修正，最多 3 轮，超限返回 blockers。
 </gate>
 <assert>不写未运行的验证结论；测试结果如实引用。</assert>
 <assert>每条用例只验证一个行为、不变量或边界。</assert>
-<assert>关键用例清单与运行结果经审计核复核，缺证据不交付。</assert>
+<assert>双核审计记录存在；关键用例清单与运行结果经审计核复核，缺证据不交付。</assert>
 </func>
 
 <output>

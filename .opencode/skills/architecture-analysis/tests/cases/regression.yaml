@@ -20,3 +20,13 @@
     must_contain: ["备选", "依据", "代价", "推荐", "确认"]
     structure: ["审查范围", "依赖关系简图", "问题清单", "决策点", "统计"]
     blockers: false
+- id: regression-003
+  kind: regression
+  description: 问题缺证据位置时审计核必须阻断
+  input:
+    target: "tests/fixtures/cycle"
+    mode: audit
+  expect:
+    must_contain: ["审计", "规则号"]
+    structure: []
+    blockers: true

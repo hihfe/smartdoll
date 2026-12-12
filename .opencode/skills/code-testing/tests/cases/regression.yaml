@@ -29,3 +29,13 @@
     must_contain: ["假绿", "变红", "恢复"]
     structure: ["用例清单", "运行结果", "假绿检查", "统计"]
     blockers: false
+- id: regression-004
+  kind: regression
+  description: 关键用例没做假绿时审计核必须阻断
+  input:
+    target: "bug: parse 空输入崩溃"
+    mode: regression
+  expect:
+    must_contain: ["审计", "假绿"]
+    structure: []
+    blockers: true

@@ -2,12 +2,12 @@
 name: Code Style Audit
 description: 按四条规则审查代码风格并输出分级报告。当用户要求代码风格审查、提交前自查、PR 前检查或生成代码后自检时使用。触发词：代码风格审查、风格审计、提交前自查、PR 前检查、命名规范检查。
 metadata:
-  version: "2.3"
+  version: "2.4"
 ---
 
 # Skill: code-style-audit
 
-<class name="code-style-audit" version="2.3" level="standard">
+<class name="code-style-audit" version="2.4" level="standard">
 
 <knowledge>
 ## 知识库
@@ -59,9 +59,14 @@ metadata:
 | --- | --- | --- |
 | 观测 | 每步仪表盘 | 补字段 |
 | 控制 | report-evidence gate 回退 | 回退/blockers |
-| 质量 | 审计核复核每条问题的规则号与位置 | 复审/blockers |
+| 质量 | 双核对抗：生成核 + 审计核 | 复审/blockers |
 | 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
 | 安全 | 只读，确认后才改已列问题 | 停止 |
+
+## 双核对抗
+- 生成核 G：产出问题清单与分级报告。
+- 审计核 C：复核规则号、`file:line`、必须改/建议改；不通过回 step 2。
+- 最多 2 轮；未收敛 → blockers。
 
 - 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 
@@ -71,8 +76,7 @@ metadata:
 
 - 变量名和函数名必须直观表达用途，读名字就知道“是什么/做什么”。
 - 禁止匈牙利命名前缀：`strName`、`iCount`、`bIsValid`、`m_vecItems`、`pWidget`、`lpszFoo` 等。
-- 布尔值用 `is/has/should` 前缀；集合优先用复数或 `list/map/set` 后缀。
-- 避免无意义缩写：`u`、`n`、`tmp2` 这类名字不接受。
+- 布尔值用 `is/has/should` 前缀；集合优先用复数或 `list/map/set` 后缀；避免 `u`、`n`、`tmp2` 这类无意义缩写。
 
 反例：`var iCnt = getUsrList();`
 正例：`const userCount = getUserList();`
@@ -81,18 +85,14 @@ metadata:
 
 - 函数尽量简短，只承担一个职责。
 - 函数内出现多个明显不同的步骤（如“校验 + 组装 + 发请求”）时，拆分为多个函数。
-- 函数过长或嵌套过深（超过 3 层）视为需要拆分的信号。
-- 拆分后原函数应能用一句话概括其职责。
+- 函数过长或嵌套过深（超过 3 层）视为需要拆分的信号；拆分后原函数应能用一句话概括职责。
 
 反例：`function processUser()` 里同时查库、算余额、发邮件、写日志。
 正例：拆成 `fetchUser()`、`calculateBalance()`、`sendNotification()`。
 
 #### 3. 参数必须体现被修改的对象
 
-双重要求，缺一不可：
-
-- **被修改的对象必须作为参数显式传入**，不依赖全局变量、隐式可变状态或看不出改了谁的模糊参数。
-- **参数命名必须直观**，能看出改的是谁、改成什么。
+- **被修改的对象必须作为参数显式传入**，且参数命名必须直观，能看出改的是谁、改成什么；不依赖全局变量或隐式可变状态。
 
 反例：`rename(newName)`（改谁的对象？）、`update(u, n)`（缩写无意义）、函数内部直接改全局 `currentUser`。
 正例：`renameUser(user, newName)`、`updateUserName(account, newName)`。
@@ -130,20 +130,24 @@ metadata:
 按 rules 逐条检查；每条问题记录规则号、`file:line`、必须改/建议改、具体改法。规则 2 与规则 4 的边界按规则 4 的说明处理，不重复计数。
 产物：问题清单。
 </step>
-<step n="3" name="report">
+<step n="3" name="audit">
+审计核复核问题清单：规则号、`file:line`、必须改/建议改；生成核按审计记录修订。
+产物：审计记录。
+</step>
+<step n="4" name="report">
 按输出格式输出报告；统计必须改/建议改；无问题写“审查通过”。
 产物：StyleAuditReport。
 </step>
-<step n="4" name="confirm">
+<step n="5" name="confirm">
 apply=true 时，等用户确认后只改已列问题，改完汇总；apply=false 时停在报告，不改代码。
 产物：修改清单或待确认结论。
 </step>
 <gate name="report-evidence" back="step 1">
-每条问题都有规则号与 `file:line`；无法定位的条目已删除或标为待确认；否则回到 step 1 补证，最多 2 轮，超限返回 blockers。
+每条问题都有规则号与 `file:line`，且审计记录存在；无法定位的条目已删除或标为待确认；否则回到 step 1 补证，最多 2 轮，超限返回 blockers。
 </gate>
 <assert>每条问题都能定位到具体文件与行号，并对应规则 1–4 之一。</assert>
 <assert>未经用户确认不修改代码；修改范围不超过报告已列问题。</assert>
-<assert>关键报告经审计核复核，规则号或位置缺失不交付。</assert>
+<assert>双核审计记录存在；关键报告经审计核复核，规则号或位置缺失不交付。</assert>
 </func>
 
 <output>

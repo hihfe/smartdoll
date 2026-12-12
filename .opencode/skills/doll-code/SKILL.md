@@ -2,12 +2,12 @@
 name: Doll Code
 description: 按 doll 仓库文档与既有约定编写代码、补测试并完成审查返工。当需要在 doll 项目实现或修改模块、契约头、测试时使用。触发词：写代码、实现模块、改契约、补测试、审查返工。
 metadata:
-  version: "0.4"
+  version: "0.5"
 ---
 
 # Skill: doll-code
 
-<class name="doll-code" version="0.4" level="standard">
+<class name="doll-code" version="0.5" level="standard">
 
 <knowledge>
 ## 知识库
@@ -74,9 +74,15 @@ doll 项目代码编译器：需求 → 只读相关文档与代码 → 实现 �
 | --- | --- | --- |
 | 观测 | 每步仪表盘 | 补字段 |
 | 控制 | review-gate 回退 | 回退/blockers |
-| 质量 | 审计核复核证据与测试 | 复审/blockers |
+| 质量 | 双核对抗：生成核 + 审计核 | 复审/blockers |
 | 编排 | 生成策略：单线主 agent（重逻辑、强证据） | 降级单线 |
 | 安全 | 只读路由、不改无关文件 | 停止 |
+
+## 双核对抗
+
+- 生成核 G：产出代码改动、测试与审查表。
+- 审计核 C：复核证据表、契约影响、`ctest` 结果、必须改清单；不通过回 step 3。
+- 最多 2 轮；未收敛 → blockers。
 
 - 迭代升级：同一会话 ≥3 轮或连续 revise ≥2 次，先询问用户；按结构/输入/流程对齐。
 </context>
@@ -111,12 +117,16 @@ doll 项目代码编译器：需求 → 只读相关文档与代码 → 实现 �
 按 code-style-audit 规则 1–4 自审代码，按 code-testing 规则逐条自审测试；每条问题带 `file:line` 与规则号，分「必须改 / 建议改」。
 产物：审查表 + 必须改清单。
 </step>
+<step n="6" name="audit">
+审计核复核证据表、契约影响、`ctest` 结果与审查表；生成核按审计记录修订。
+产物：审计记录。
+</step>
 <gate name="review-gate" back="step 3">
-通过判据：审查表无「必须改」、`ctest` 全绿、无新增编译告警。不通过则按必须改清单回到 step 3 直接返工（不经确认），最多 `max_rounds` 轮；建议改项只列不动；超限停止并输出 blockers。
+通过判据：审查表无「必须改」、`ctest` 全绿、无新增编译告警、审计记录存在。不通过则按必须改清单回到 step 3 直接返工（不经确认），最多 `max_rounds` 轮；建议改项只列不动；超限停止并输出 blockers。
 </gate>
 <assert>每条改动都能指回证据表中的需求点与文档契约。</assert>
 <assert>未运行的验证不写成通过；`ctest` 结果如实引用。</assert>
-<assert>关键改动与测试结果经审计核复核，证据缺口未补齐不交付。</assert>
+<assert>双核审计记录存在；关键改动与测试结果经审计核复核，证据缺口未补齐不交付。</assert>
 </func>
 
 <output>
