@@ -19,4 +19,8 @@ std::shared_ptr<AsrEngine> make_asr(std::string text, uint32_t delay_ms = 0);
 std::shared_ptr<TtsEngine> make_tts(AudioFormat native = AudioFormat{16000, 1, 16, 0},
                                     double freq_hz = 440.0, uint32_t ms_per_char = 60);
 
+// 假 KWS：累计 trigger_ms 音频后回一次命中；reset 后清零，可重复触发。
+std::shared_ptr<KwsEngine> make_kws(std::string keyword = "小希",
+                                    uint32_t trigger_ms = 800);
+
 }  // namespace ai::mock

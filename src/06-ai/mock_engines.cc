@@ -66,6 +66,26 @@ private:
     }
 };
 
+struct MockKws final : KwsEngine {
+    std::string keyword = "小希";
+    uint32_t    trigger_ms = 800;
+    uint64_t    fed_bytes = 0;
+
+    std::expected<std::optional<KwsHit>, int32_t> accept(std::span<const std::byte> pcm,
+                                                         const AudioFormat& fmt) override {
+        const uint32_t bytes_per_sec =
+            fmt.sample_rate * uint32_t(fmt.channels) * uint32_t(fmt.bits_per_sample / 8);
+        if (bytes_per_sec == 0) return std::unexpected(int32_t(AiErr::kEngine));
+        fed_bytes += pcm.size();
+        const uint64_t need = uint64_t(bytes_per_sec) * trigger_ms / 1000u;
+        if (need == 0 || fed_bytes < need) return std::optional<KwsHit>{};
+        fed_bytes = 0;
+        return std::optional<KwsHit>{KwsHit{keyword, 1.0f}};
+    }
+
+    void reset() override { fed_bytes = 0; }
+};
+
 }  // namespace
 
 std::shared_ptr<AsrEngine> make_asr(std::string text, uint32_t delay_ms) {
@@ -80,6 +100,13 @@ std::shared_ptr<TtsEngine> make_tts(AudioFormat native, double freq_hz, uint32_t
     engine->native = native;
     engine->freq_hz = freq_hz;
     engine->ms_per_char = ms_per_char;
+    return engine;
+}
+
+std::shared_ptr<KwsEngine> make_kws(std::string keyword, uint32_t trigger_ms) {
+    auto engine = std::make_shared<MockKws>();
+    engine->keyword = std::move(keyword);
+    engine->trigger_ms = trigger_ms;
     return engine;
 }
 

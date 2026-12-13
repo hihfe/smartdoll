@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # e2e_dialog_llm_real：真 LLM 冒烟。环境不齐时以 77 退出（CTest SKIP）。
 # 默认同时跑真 sherpa ASR/TTS；DOLL_E2E_ENGINE=mock 可只隔离验证 LLM。
-# LLM 地址：DOLL_LLM_URL 直接指定；或给 DOLL_LLM_UPSTREAM 让脚本自动拉起本地反代。
+# LLM 地址：DOLL_LLM_URL 直接指定；或给 DOLL_LLM_UPSTREAM 让脚本自动拉起 Caddy 反代。
+# 自动反代需要 DOLL_LLM_API_KEY 与 caddy（vendor/caddy/<arch>/caddy 或 PATH）。
 set -euo pipefail
 
 HUB=${1:?missing doll-hub path}
@@ -9,19 +10,39 @@ OUT_DIR=${2:?missing output dir}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 ENGINE=${DOLL_E2E_ENGINE:-real}
-MODEL=${DOLL_LLM_MODEL:-deepseek-chat}
+MODEL=${DOLL_LLM_MODEL:-deepseek-flash}
 GAP_MS=${DOLL_CAPTURE_GAP_MS:-30000}
 TIMEOUT_S=${DOLL_E2E_TIMEOUT:-240}
 LLM_URL=${DOLL_LLM_URL:-}
+CA_FILE=${DOLL_LLM_CA_FILE:-$ROOT/data/ca/cacert.pem}
 PROXY_PID=""
 
 cleanup() {
     if [[ -n "$PROXY_PID" ]]; then
-        kill "$PROXY_PID" 2>/dev/null || true
+        kill -TERM "$PROXY_PID" 2>/dev/null || true
         wait "$PROXY_PID" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
+
+find_caddy() {
+    if [[ -n "${DOLL_CADDY_BIN:-}" && -x "${DOLL_CADDY_BIN}" ]]; then
+        echo "$DOLL_CADDY_BIN"
+        return 0
+    fi
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) return 1 ;;
+    esac
+    for candidate in "$ROOT/vendor/caddy/$arch/caddy" "$ROOT/vendor/caddy/caddy"; do
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    command -v caddy 2>/dev/null || return 1
+}
 
 if [[ "$ENGINE" != "real" && "$ENGINE" != "mock" ]]; then
     echo "e2e_dialog_llm_real: invalid DOLL_E2E_ENGINE=$ENGINE" >&2
@@ -41,6 +62,19 @@ if [[ -z "$LLM_URL" ]]; then
         echo "e2e_dialog_llm_real: DOLL_LLM_URL / DOLL_LLM_UPSTREAM not set, skip" >&2
         exit 77
     fi
+    if [[ -z "${DOLL_LLM_API_KEY:-}" ]]; then
+        echo "e2e_dialog_llm_real: auto proxy needs DOLL_LLM_API_KEY, skip" >&2
+        exit 77
+    fi
+    CADDY="$(find_caddy || true)"
+    if [[ -z "$CADDY" ]]; then
+        echo "e2e_dialog_llm_real: caddy not found, skip（先 tools/fetch_caddy.sh）" >&2
+        exit 77
+    fi
+    if [[ ! -r "$CA_FILE" ]]; then
+        echo "e2e_dialog_llm_real: CA bundle missing: $CA_FILE" >&2
+        exit 1
+    fi
     PROXY_PORT=$(python3 - <<'PY'
 import socket
 
@@ -50,8 +84,13 @@ print(probe.getsockname()[1])
 probe.close()
 PY
 )
-    python3 tools/llm_proxy.py --port "$PROXY_PORT" --upstream "$DOLL_LLM_UPSTREAM" \
-        2>"$OUT_DIR/proxy.log" &
+    DOLL_CADDY_BIN="$CADDY" \
+    DOLL_LLM_PROXY_CONFIG="$ROOT/tools/caddy/Caddyfile" \
+    DOLL_LLM_CA_FILE="$CA_FILE" \
+    DOLL_LLM_API_KEY="$DOLL_LLM_API_KEY" \
+    DOLL_LLM_UPSTREAM="$DOLL_LLM_UPSTREAM" \
+    DOLL_LLM_PROXY_LISTEN="127.0.0.1:${PROXY_PORT}" \
+    "$ROOT/tools/caddy/run_llm_proxy.sh" 2>"$OUT_DIR/proxy.log" &
     PROXY_PID=$!
     LLM_URL="http://127.0.0.1:${PROXY_PORT}/v1/chat/completions"
     PROXY_READY=0
@@ -92,8 +131,13 @@ fi
 TRACE="$OUT_DIR/trace.log"
 echo "e2e_dialog_llm_real: engine=$ENGINE llm=$LLM_URL model=$MODEL"
 START_NS=$(date +%s%N)
+HUB_ENV=(env)
+if [[ -n "$PROXY_PID" ]]; then
+    HUB_ENV+=(-u DOLL_LLM_API_KEY)
+fi
+HUB_ENV+=(DOLL_TRACE=1)
 set +e
-DOLL_TRACE=1 "$HUB" \
+"${HUB_ENV[@]}" "$HUB" \
     --in data/hello.wav \
     --out "$OUT_DIR/reply-real.wav" \
     --engine "$ENGINE" \

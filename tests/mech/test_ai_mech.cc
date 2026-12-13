@@ -131,6 +131,24 @@ struct MockTts : TtsEngine {
     }
 };
 
+struct MockKws : KwsEngine {
+    std::atomic<int> calls{0};
+    std::atomic<int> trigger_at{1};   // 第 N 次 accept 起触发
+    std::atomic<int> err{0};
+    std::atomic<int> resets{0};
+    std::string keyword = "小希";
+
+    std::expected<std::optional<KwsHit>, int32_t> accept(std::span<const std::byte>,
+                                                         const AudioFormat&) override {
+        const int n = calls.fetch_add(1) + 1;
+        if (err.load() != 0) return std::unexpected(err.load());
+        if (n >= trigger_at.load()) return std::optional<KwsHit>{KwsHit{keyword, 0.9f}};
+        return std::optional<KwsHit>{};
+    }
+
+    void reset() override { resets.fetch_add(1); }
+};
+
 struct AiHarness {
     LoopFixture f;
     TimerPtr    t;
@@ -138,13 +156,15 @@ struct AiHarness {
     EventBox    box;
     std::shared_ptr<MockAsr> asr = std::make_shared<MockAsr>();
     std::shared_ptr<MockTts> tts = std::make_shared<MockTts>();
+    std::shared_ptr<MockKws> kws = std::make_shared<MockKws>();
     LlmInjector llm;
     ai::AiPtr   ai;
     std::string path;
     PeerId      peer = 0;
     bool        peers_up = false;
 
-    AiHarness(bool with_asr = true, bool with_tts = true, bool with_data_peer = true)
+    AiHarness(bool with_asr = true, bool with_tts = true, bool with_data_peer = true,
+              bool with_kws = false)
         : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), box(*f.d) {
         path = "/tmp/doll-ai-" + std::to_string(::getpid()) + "-" +
                std::to_string(g_ai_sock.fetch_add(1)) + ".sock";
@@ -154,6 +174,7 @@ struct AiHarness {
         AiDeps deps;
         if (with_asr) deps.asr = asr;
         if (with_tts) deps.tts = tts;
+        if (with_kws) deps.kws = kws;
         deps.llm_endpoint.addr = "test";   // 非空 + net=nullptr = 事件注入模式
         deps.data_peer = with_data_peer ? peer : 0;
         ai = ai::create(*f.d, *t, *ip, std::move(deps));
@@ -1665,4 +1686,182 @@ TEST_CASE("06：ASR 引擎收到的是归一化后的模型规格，而非原始
     auto fx = build_harness();
     run_feed_48k_stereo(*fx);
     expect_model_format(*fx);
+}
+
+KwsSpec make_kws_spec(uint32_t src, uint32_t cooldown_ms = 1500) {
+    KwsSpec spec{};
+    spec.src = src;
+    spec.fmt = AudioFormat{16000, 1, 16, 320};
+    spec.keywords_buf = "x :x";
+    spec.cooldown_ms = cooldown_ms;
+    return spec;
+}
+
+size_t count_events(const EventBox& box, EventType type) {
+    size_t count = 0;
+    for (const Event& ev : box.all())
+        if (ev.type == type) ++count;
+    return count;
+}
+
+TEST_CASE("06：KWS 命中投 515，冷却内抑制重复，冷却后可再触发", "[06][mech][wake]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        bool first = false;
+        bool cooled = false;
+        bool second = false;
+        std::optional<ai::WakeInfo> info;
+    };
+
+    auto build_kws = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>(true, true, true, true);
+        return fx;
+    };
+    auto run_hits = [](Fx& fx) {
+        fx.task = ai::kws_open(*fx.h->ai, make_kws_spec(1001, 100), fx.h->box.pipe());
+        fx.h->feed(1001, 0, false);
+        fx.first = wait_until([&] { return count_events(fx.h->box, kTypeWakeHit) == 1; }, kWait);
+        fx.h->feed(1001, 1, false);
+        fx.cooled = wait_until(
+            [&] {
+                const auto current = ai::wake_info(*fx.h->ai, 1001);
+                return current.has_value() && current->blocks == 2;
+            },
+            kWait);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        fx.h->feed(1001, 2, false);
+        fx.second = wait_until([&] { return count_events(fx.h->box, kTypeWakeHit) == 2; }, kWait);
+        fx.info = ai::wake_info(*fx.h->ai, 1001);
+    };
+    auto expect_two_hits = [](const Fx& fx) {
+        REQUIRE(fx.task != 0);
+        REQUIRE(fx.first);
+        REQUIRE(fx.cooled);
+        REQUIRE(fx.second);
+        REQUIRE(fx.info.has_value());
+        REQUIRE(fx.info->blocks == 3u);
+        REQUIRE(fx.info->hits == 2u);
+        REQUIRE(fx.h->kws->resets.load() == 3);   // 命中（含被冷却压掉的）后都清解码态
+    };
+
+    auto fx = build_kws();
+    run_hits(*fx);
+    expect_two_hits(*fx);
+}
+
+TEST_CASE("06：唤醒流与 ASR 流按 src 分流，互不串流", "[06][mech][wake]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId kws = 0;
+        TaskId asr = 0;
+        size_t wake_hits = 0;
+        size_t asr_finals = 0;
+        std::optional<ai::WakeInfo> wake;
+        std::optional<ai::SpeechInfo> speech;
+    };
+
+    auto build_two_streams = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>(true, false, false, true);
+        return fx;
+    };
+    auto run_both = [](Fx& fx) {
+        fx.kws = ai::kws_open(*fx.h->ai, make_kws_spec(1001), fx.h->box.pipe());
+        fx.asr = ai::asr_open(*fx.h->ai, make_asr_spec(7, kSegVad), fx.h->box.pipe());
+        fx.h->feed(1001, 0, false);
+        (void)wait_until([&] { return count_events(fx.h->box, kTypeWakeHit) == 1; }, kWait);
+        fx.h->feed(7, 0, false);
+        const std::vector<uint8_t> silence = pcm_block(8, 0);
+        fx.h->feed(7, 1, true, silence);
+        (void)wait_until([&] { return count_events(fx.h->box, kTypeAsrFinal) == 1; }, kWait);
+        fx.wake_hits = count_events(fx.h->box, kTypeWakeHit);
+        fx.asr_finals = count_events(fx.h->box, kTypeAsrFinal);
+        fx.wake = ai::wake_info(*fx.h->ai, 1001);
+        fx.speech = ai::speech_info(*fx.h->ai, 7);
+    };
+    auto expect_isolated = [](const Fx& fx) {
+        REQUIRE(fx.kws != 0);
+        REQUIRE(fx.asr != 0);
+        REQUIRE(fx.wake_hits == 1u);
+        REQUIRE(fx.asr_finals == 1u);
+        REQUIRE(fx.wake.has_value());
+        REQUIRE(fx.wake->blocks == 1u);
+        REQUIRE(fx.speech.has_value());
+        REQUIRE(fx.speech->blocks == 2u);
+        REQUIRE(fx.speech->segments == 1u);
+    };
+
+    auto fx = build_two_streams();
+    run_both(*fx);
+    expect_isolated(*fx);
+}
+
+TEST_CASE("06：KWS 引擎缺省时 kws_open 拒单并回 kEngine", "[06][mech][wake]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId task = 0;
+        std::optional<Event> error;
+    };
+
+    auto build_without_kws = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>(true, false, false, false);
+        return fx;
+    };
+    auto run_open = [](Fx& fx) {
+        fx.task = ai::kws_open(*fx.h->ai, make_kws_spec(1001), fx.h->box.pipe());
+        (void)wait_until([&] { return count_events(fx.h->box, kTypeAiError) == 1; }, kWait);
+        fx.error = fx.h->find(kTypeAiError);
+    };
+    auto expect_rejected = [](const Fx& fx) {
+        REQUIRE(fx.task == 0);
+        REQUIRE(fx.error.has_value());
+        const auto* info = std::any_cast<AiErrorInfo>(&fx.error->payload);
+        REQUIRE(info != nullptr);
+        REQUIRE(info->err == int32_t(AiErr::kEngine));
+        REQUIRE(ai::wake_count(*fx.h->ai) == 0u);
+    };
+
+    auto fx = build_without_kws();
+    run_open(*fx);
+    expect_rejected(*fx);
+}
+
+TEST_CASE("06：唤醒流单实例，第二路 kws_open 被拒且首路保留", "[06][mech][wake]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId first = 0;
+        TaskId second = 0;
+        size_t wake_streams = 0;
+        std::optional<Event> error;
+    };
+
+    auto build_two_opens = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>(true, false, false, true);
+        return fx;
+    };
+    auto run_second_open = [](Fx& fx) {
+        fx.first = ai::kws_open(*fx.h->ai, make_kws_spec(1001), fx.h->box.pipe());
+        fx.second = ai::kws_open(*fx.h->ai, make_kws_spec(1002), fx.h->box.pipe());
+        (void)wait_until([&] { return count_events(fx.h->box, kTypeAiError) == 1; }, kWait);
+        fx.wake_streams = ai::wake_count(*fx.h->ai);
+        for (const Event& ev : fx.h->box.all())
+            if (ev.type == kTypeAiError) fx.error = ev;
+    };
+    auto expect_first_kept = [](const Fx& fx) {
+        REQUIRE(fx.first != 0);
+        REQUIRE(fx.second == 0);
+        REQUIRE(fx.wake_streams == 1u);
+        REQUIRE(fx.error.has_value());
+        const auto* info = std::any_cast<AiErrorInfo>(&fx.error->payload);
+        REQUIRE(info != nullptr);
+        REQUIRE(info->err == int32_t(AiErr::kRejected));
+    };
+
+    auto fx = build_two_opens();
+    run_second_open(*fx);
+    expect_first_kept(*fx);
 }

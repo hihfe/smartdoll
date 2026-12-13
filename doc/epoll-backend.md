@@ -1,8 +1,8 @@
 # 01 事件后端（Proactor）
 
 > 状态：设计 v0.3 · 2026-12-05
-> 关联：[plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md)、[modules/01-dispatcher.md](./modules/01-dispatcher.md)、[with.md](./with.md)
-> 背景：目标板内核 4.19 无 io_uring，01 需要在同一门面下提供 epoll 后端。回退的动机、范围、排期与验收见计划文档；本文只写结构、契约与不变量，**具体操作步骤住计划文档 §9**。
+> 关联：[modules/01-dispatcher.md](./modules/01-dispatcher.md)、[with.md](./with.md)
+> 背景：目标板 RK3568 内核 4.19 无 io_uring，01 需要在同一门面下提供 epoll 后端。本文只写结构、契约与不变量。
 
 ---
 
@@ -221,5 +221,4 @@ EpollReactor.slots_[fd].rd/wr.op ── cancel_fd ──→ Completion{-EBADF, o
 | 阶段 | 状态 |
 |---|---|
 | 设计文档 | ✅ 本文（v0.3） |
-| 计划与操作细则 | ✅ [plans/plan-epoll-backend.md](./plans/plan-epoll-backend.md) §9 |
 | 代码 | 🟢 P1~P4 已落地：`Proactor` 接口 + io_uring/epoll 双后端（A.1~A.6）+ 关闭收口/非阻塞/短写续写；ctest 双后端 **424/424** 全绿（base 381 + epoll 整跑 38 + e2e 双跑）；稳定性 20×/例、ASan 另验 |

@@ -58,6 +58,16 @@ struct DialogSpec {         // 会话业务参数：策略值出处（改值不�
     uint64_t    idle_ns = 60'000'000'000ull;        // 空闲回待机（1010）
     uint64_t    watch_ns = 5'000'000'000ull;        // 送 TTS 后等首块（1011）
     uint32_t    sentence_max = 60;                  // 拼句长度上限（超长强切）
+    bool        barge_in = true;                    // 说话期是否接受 barge-in（回声/半双工时关）
+
+    // 唤醒词（策略值）：wake_src = 0 关闭；开启后空闲麦克风转 06 KWS。
+    uint32_t    wake_src = 0;                       // 唤醒流键（须区别于 asr_src）
+    std::string wake_keywords;                      // 词表文件路径
+    std::string wake_keywords_buf;                  // 内联词表（优先）
+    float       wake_threshold = 0.25f;
+    float       wake_score = 1.0f;
+    uint32_t    wake_cooldown_ms = 1500;
+    Route       wake_route;                         // 唤醒后开会话的默认路
 };
 
 enum class DlgErr : int32_t {   // 一轮业务结局（Turn.status）
@@ -121,6 +131,7 @@ void      bind_hub(Dialog&, PeerId);   // 绑定 hub 对端（数据面上/下�
 PipeId    inbox(Dialog&);              // 对话管道：client 模式作 ai::open_client 的 app_events
 
 SessionId begin(Dialog&, const Route&);          // 开会话：asr_open + 挂空闲 + 投 kListening
+bool      start_wake(Dialog&);                   // 开唤醒流：kws_open；失败 = 唤醒不可用
 void      end(Dialog&, SessionId, int32_t why);  // 结束会话：cancel 在飞 + 归档 + 投 kIdle
 void      stop(Dialog&);                         // 资源死：归档在飞 + cancel + 撤模板；之后门面拒绝
 

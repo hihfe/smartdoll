@@ -249,8 +249,8 @@ ctest --test-dir build -R "ai" --output-on-failure
 # 全量
 ctest --test-dir build --output-on-failure
 
-# 真机反代链路
-caddy run --config doc/llm-proxy.caddy
+# 真机反代链路（现行配置见 tools/caddy/Caddyfile）
+tools/caddy/run_llm_proxy.sh
 DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
   --in data/hello.wav --out out/reply.wav \
   --engine real --llm-url http://127.0.0.1:8080/v1/chat/completions \
@@ -302,4 +302,4 @@ DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
 | 2026-12-02 | 超时分工 | 03 读空闲 + 06 首增量/任务；`NetErr→AiErr`（用户确认） |
 | 2026-12-02 | P0.2 删除范围 | 改为只增不删：`LlmTransport` 三件套推迟到 P3 一并退役（用户确认） |
 | 2026-12-03 | P3/P4 落地 | 06 直连 200/203/206/207；`LlmTransport`/`llm_http.cc`/506/507 退役；03 新增客户端桩 + `doll-net` + hub `role=net`；mock e2e 与「本地 mock SSE 服务端 + 03 真 HTTP」五进程链路通过 |
-| 2026-12-03 | 真 LLM 联调 | DeepSeek（`api.deepseek.com` + `deepseek-chat`）经 `tools/llm_proxy.py` 本地 TLS 反代跑通单轮：真 ASR 46ms、LLM 首 token ~170ms、整链 ~18.7s；`e2e_dialog_real` 与全量 320 测通过。真回复偏长时需调大 `--capture-gap-ms`，并等 TTS 队列排空 |
+| 2026-12-03 | 真 LLM 联调 | DeepSeek（`api.deepseek.com` + `deepseek-chat`）经当时的 Python 本地 TLS 反代（已删除；现行 Caddy 反代见 `tools/caddy/`）跑通单轮：真 ASR 46ms、LLM 首 token ~170ms、整链 ~18.7s；`e2e_dialog_real` 与全量 320 测通过。真回复偏长时需调大 `--capture-gap-ms`，并等 TTS 队列排空 |

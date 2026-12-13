@@ -84,7 +84,8 @@ void complete_response(ClientState& c, RequestId id, const IpcMessageView& view)
         post_failure(c, call.events, call.task, err, error_text(err));
         return;
     }
-    if (call.op == RpcOp::kAsrOpen) post_app(c, call.events, kTypeAiOpenAck, call.task);
+    if (call.op == RpcOp::kAsrOpen || call.op == RpcOp::kKwsOpen)
+        post_app(c, call.events, kTypeAiOpenAck, call.task);
 }
 
 void fail_all(ClientState& c) {
@@ -112,6 +113,21 @@ std::string encode_asr_open_request(const AsrSpec& spec, PipeId events, TaskId h
     body["fmt"] = format_json(spec.fmt);
     body["seg"] = spec.seg_mode;
     body["lang"] = spec.lang;
+    body["events"] = events;
+    return body.dump();
+}
+
+std::string encode_kws_open_request(const KwsSpec& spec, PipeId events, TaskId hint) {
+    json body;
+    body["op"] = "kws_open";
+    body["hint"] = hint;
+    body["src"] = spec.src;
+    body["fmt"] = format_json(spec.fmt);
+    body["keywords"] = spec.keywords;
+    body["keywords_buf"] = spec.keywords_buf;
+    body["threshold"] = spec.threshold;
+    body["score"] = spec.score;
+    body["cooldown_ms"] = spec.cooldown_ms;
     body["events"] = events;
     return body.dump();
 }

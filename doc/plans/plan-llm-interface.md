@@ -103,8 +103,8 @@ M2 biz-dialog ──(02 RPC，契约不变)──► 06 ai
 ## 4. 验收命令（目标形态）
 
 ```bash
-# 1. 起反代（见附录 A）
-caddy run --config doc/llm-proxy.caddy
+# 1. 起反代（现行配置见 tools/caddy/Caddyfile）
+tools/caddy/run_llm_proxy.sh
 
 # 2. 起链路（mock ASR/TTS 亦可，LLM 走真云端）
 DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
@@ -142,7 +142,7 @@ ctest --test-dir build
 
 ---
 
-## 附录 A · caddy 反代样例（`doc/llm-proxy.caddy`）
+## 附录 A · caddy 反代样例（历史；现行配置见 `tools/caddy/Caddyfile`）
 
 ```
 :8080 {

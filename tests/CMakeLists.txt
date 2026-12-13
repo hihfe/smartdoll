@@ -275,6 +275,21 @@ set_tests_properties(e2e_dialog_mock_epoll PROPERTIES
     TIMEOUT 60
     ENVIRONMENT "DOLL_DISP_BACKEND=epoll")
 
+add_test(NAME e2e_dialog_wake_mock
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_wake_mock.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-wake-out)
+set_tests_properties(e2e_dialog_wake_mock PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 60)
+
+add_test(NAME e2e_dialog_wake_mock_epoll
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_wake_mock.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-wake-out-epoll)
+set_tests_properties(e2e_dialog_wake_mock_epoll PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 60
+    ENVIRONMENT "DOLL_DISP_BACKEND=epoll")
+
 add_test(NAME e2e_dialog_real
          COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_real.sh
                  $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-real-out)
@@ -298,6 +313,18 @@ add_test(NAME e2e_dialog_llm_real
 set_tests_properties(e2e_dialog_llm_real PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     TIMEOUT 300
+    SKIP_RETURN_CODE 77
+    LABELS "integration;llm"
+    RESOURCE_LOCK llm)
+
+# 板端反代形态：本地自签 TLS 上游 + Caddy，验证 key 注入与 SSE 不缓冲。
+# 没取 Caddy 时返回 77（SKIP），不阻塞默认 ctest -LE integration。
+add_test(NAME e2e_llm_proxy_caddy
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/llm_proxy_caddy.sh
+                 ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/e2e-llm-proxy-caddy)
+set_tests_properties(e2e_llm_proxy_caddy PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 60
     SKIP_RETURN_CODE 77
     LABELS "integration;llm"
     RESOURCE_LOCK llm)

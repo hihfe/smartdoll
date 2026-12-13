@@ -113,7 +113,7 @@ struct DlgHarness {
     std::thread       llm_pump;
 
     explicit DlgHarness(bool with_llm = true, bool with_tts = true, uint32_t llm_delay_ms = 0,
-                        DialogSpec spec = make_spec())
+                        DialogSpec spec = make_spec(), bool auto_begin = true)
         : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), obs(*f.d) {
         path = "/tmp/doll-dlg-" + std::to_string(::getpid()) + "-" +
                std::to_string(g_dlg_sock.fetch_add(1)) + ".sock";
@@ -122,6 +122,7 @@ struct DlgHarness {
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
+        deps.kws = ai::mock::make_kws("小希", 2);
         if (with_llm) deps.llm_endpoint.addr = "test";   // 事件注入模式
         ai = ai::create(*f.d, *t, *ip, deps);
         llm.d = f.d.get();
@@ -134,7 +135,9 @@ struct DlgHarness {
         dlg::bind_ai(*dialog, *ai);
         dlg::bind_hub(*dialog, 0);
         dlg::set_tag_out(*dialog, false);
-        sid = dlg::begin(*dialog, make_route());
+        if (auto_begin) {
+            sid = dlg::begin(*dialog, make_route());
+        }
         if (with_llm) {
             llm_pump = std::thread([this, llm_delay_ms] {
                 const std::vector<std::string> chunks{"你好，", "我是小希。"};
@@ -329,6 +332,61 @@ TEST_CASE("dlg：思考态收到 SpeechBegin 触发 barge-in，本轮归档 kInt
     auto fx = build_harness();
     run_barge_in(*fx);
     expect_interrupted_then_ok(*fx);
+}
+
+TEST_CASE("dlg：关闭 barge-in 后思考态 SpeechBegin 不打断本轮", "[dlg][mech]") {
+    struct Fx {
+        std::unique_ptr<DlgHarness> h;
+        bool thinking = false;
+        bool completed = false;
+        std::vector<Turn> turns;
+    };
+
+    auto build_no_barge = [] {
+        auto spec = make_spec();
+        spec.barge_in = false;
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<DlgHarness>(true, true, 200, spec);
+        return fx;
+    };
+    auto run_speech_begin = [](Fx& fx) {
+        fx.h->feed_sentence();
+        fx.thinking = wait_until(
+            [&] {
+                const auto info = dlg::info(*fx.h->dialog, fx.h->sid);
+                return info.has_value() && info->state == kDlgThinking;
+            },
+            kWait);
+        const auto info = dlg::info(*fx.h->dialog, fx.h->sid);
+        Event begin{};
+        begin.type = kTypeSpeechBegin;
+        begin.pipe = dlg::inbox(*fx.h->dialog);
+        begin.ts_ns = clock_ns();
+        begin.payload = SpeechSeg{info ? info->asr : 0, 0, begin.ts_ns};
+        begin.def = &kTypeSpeechBegin;
+        disp::post(*fx.h->f.d, begin);
+        Event final_ev{};
+        final_ev.type = kTypeAsrFinal;
+        final_ev.pipe = dlg::inbox(*fx.h->dialog);
+        final_ev.ts_ns = clock_ns();
+        final_ev.payload = AsrResult{info ? info->asr : 0, 0, "插话", 0.0f, final_ev.ts_ns};
+        final_ev.def = &kTypeAsrFinal;
+        disp::post(*fx.h->f.d, final_ev);
+        fx.completed = fx.h->wait_turns(1);
+        fx.h->wait_listening();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        fx.turns = fx.h->turns();
+    };
+    auto expect_turn_not_interrupted = [](const Fx& fx) {
+        REQUIRE(fx.thinking);
+        REQUIRE(fx.completed);
+        REQUIRE(fx.turns.size() == 1u);
+        REQUIRE(fx.turns[0].status == int32_t(DlgErr::kOk));
+    };
+
+    auto fx = build_no_barge();
+    run_speech_begin(*fx);
+    expect_turn_not_interrupted(*fx);
 }
 
 TEST_CASE("dlg：LLM 不可用时说兜底话并归档 kLlmFail", "[dlg][mech]") {
@@ -606,4 +664,56 @@ TEST_CASE("dlg：05 的 411/412 观测事件经控制面计数", "[dlg][mech]") 
     auto fx = build_harness();
     run_post_events(*fx);
     expect_counted(*fx);
+}
+
+TEST_CASE("dlg：空闲唤醒命中后才开会话，会话内再命中不重复开", "[dlg][mech][wake]") {
+    struct Fx {
+        DialogSpec spec;
+        std::unique_ptr<DlgHarness> h;
+        bool started = false;
+        bool ready = false;
+        bool opened = false;
+        bool turned = false;
+        size_t sessions_after_turn = 0;
+        size_t sessions_after_repeat = 0;
+        std::vector<Turn> turns;
+    };
+
+    auto build_wake_harness = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->spec = make_spec();
+        fx->spec.wake_src = 1001;
+        fx->spec.wake_keywords_buf = "x :x";
+        fx->spec.wake_route = make_route();
+        fx->h = std::make_unique<DlgHarness>(true, true, 0, fx->spec, false);
+        return fx;
+    };
+    auto run_wake = [](Fx& fx) {
+        fx.started = dlg::start_wake(*fx.h->dialog);
+        fx.ready = dlg::wake_ready(*fx.h->dialog);
+        fx.h->feed_voiced(1001, 2);   // mock KWS 第 2 拍命中
+        fx.opened = wait_until([&] { return dlg::session_count(*fx.h->dialog) == 1; }, kWait);
+        fx.h->feed_sentence(kMic);
+        fx.turned = fx.h->wait_turns(1);
+        fx.sessions_after_turn = dlg::session_count(*fx.h->dialog);
+        fx.h->feed_voiced(1001, 2);   // 会话已存在：515 应被忽略
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fx.sessions_after_repeat = dlg::session_count(*fx.h->dialog);
+        fx.turns = fx.h->turns();
+    };
+    auto expect_single_session = [](const Fx& fx) {
+        REQUIRE(fx.started);
+        REQUIRE(fx.ready);
+        REQUIRE(fx.opened);
+        REQUIRE(fx.turned);
+        REQUIRE(fx.sessions_after_turn == 1u);
+        REQUIRE(fx.sessions_after_repeat == 1u);
+        REQUIRE(fx.turns.size() == 1u);
+        REQUIRE(fx.turns[0].heard == "介绍一下自己");
+        REQUIRE(fx.turns[0].status == int32_t(DlgErr::kOk));
+    };
+
+    auto fx = build_wake_harness();
+    run_wake(*fx);
+    expect_single_session(*fx);
 }

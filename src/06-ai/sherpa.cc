@@ -40,10 +40,24 @@ struct AudioDeleter {
     }
 };
 
+struct SpotterDeleter {
+    void operator()(const SherpaOnnxKeywordSpotter* p) const {
+        if (p) SherpaOnnxDestroyKeywordSpotter(p);
+    }
+};
+
+struct OnlineStreamDeleter {
+    void operator()(const SherpaOnnxOnlineStream* p) const {
+        if (p) SherpaOnnxDestroyOnlineStream(p);
+    }
+};
+
 using RecognizerPtr = std::unique_ptr<const SherpaOnnxOfflineRecognizer, RecognizerDeleter>;
 using TtsPtr = std::unique_ptr<const SherpaOnnxOfflineTts, TtsDeleter>;
 using StreamPtr = std::unique_ptr<const SherpaOnnxOfflineStream, StreamDeleter>;
 using AudioPtr = std::unique_ptr<const SherpaOnnxGeneratedAudio, AudioDeleter>;
+using SpotterPtr = std::unique_ptr<const SherpaOnnxKeywordSpotter, SpotterDeleter>;
+using OnlineStreamPtr = std::unique_ptr<const SherpaOnnxOnlineStream, OnlineStreamDeleter>;
 
 void fill_asr_model(const SherpaAsrConfig& cfg, SherpaOnnxOfflineRecognizerConfig& recognizer_config) {
     recognizer_config.feat_config.sample_rate = int32_t(kModelAudioFormat.sample_rate);
@@ -77,6 +91,51 @@ void fill_asr_model(const SherpaAsrConfig& cfg, SherpaOnnxOfflineRecognizerConfi
         recognizer_config.model_config.zipformer_ctc.model = cfg.model.c_str();
     } else {   // paraformer 缺省
         recognizer_config.model_config.paraformer.model = cfg.model.c_str();
+    }
+}
+
+void fill_kws_model(const SherpaKwsConfig& cfg, SherpaOnnxKeywordSpotterConfig& kws_config) {
+    kws_config.feat_config.sample_rate = int32_t(kModelAudioFormat.sample_rate);
+    kws_config.feat_config.feature_dim = 80;
+    kws_config.model_config.transducer.encoder = cfg.encoder.c_str();
+    kws_config.model_config.transducer.decoder = cfg.decoder.c_str();
+    kws_config.model_config.transducer.joiner = cfg.joiner.c_str();
+    kws_config.model_config.tokens = cfg.tokens.c_str();
+    kws_config.model_config.num_threads = cfg.num_threads;
+    kws_config.model_config.provider = cfg.provider.c_str();
+    kws_config.model_config.model_type = cfg.model_type.c_str();
+    kws_config.model_config.debug = cfg.debug ? 1 : 0;
+    kws_config.max_active_paths = cfg.max_active_paths;
+    kws_config.num_trailing_blanks = cfg.num_trailing_blanks;
+    kws_config.keywords_score = cfg.keywords_score;
+    kws_config.keywords_threshold = cfg.keywords_threshold;
+    kws_config.keywords_file = cfg.keywords_file.empty() ? nullptr : cfg.keywords_file.c_str();
+    kws_config.keywords_buf = cfg.keywords_buf.empty() ? nullptr : cfg.keywords_buf.c_str();
+    kws_config.keywords_buf_size = int32_t(cfg.keywords_buf.size());
+}
+
+void fill_tts_model(const SherpaTtsConfig& cfg, SherpaOnnxOfflineTtsConfig& tts_config) {
+    tts_config.model.num_threads = cfg.num_threads;
+    tts_config.model.provider = cfg.provider.c_str();
+    tts_config.model.debug = cfg.debug ? 1 : 0;
+    tts_config.max_num_sentences = 1;
+
+    if (cfg.model_type == "matcha") {
+        tts_config.model.matcha.acoustic_model = cfg.acoustic_model.c_str();
+        tts_config.model.matcha.vocoder = cfg.vocoder.c_str();
+        tts_config.model.matcha.tokens = cfg.tokens.c_str();
+        tts_config.model.matcha.data_dir = cfg.data_dir.empty() ? nullptr : cfg.data_dir.c_str();
+        tts_config.model.matcha.lexicon = cfg.lexicon.empty() ? nullptr : cfg.lexicon.c_str();
+        tts_config.model.matcha.dict_dir = cfg.dict_dir.empty() ? nullptr : cfg.dict_dir.c_str();
+        tts_config.model.matcha.noise_scale = cfg.noise_scale;
+        tts_config.model.matcha.length_scale = cfg.length_scale;
+    } else {
+        tts_config.model.vits.model = cfg.model.c_str();
+        tts_config.model.vits.tokens = cfg.tokens.c_str();
+        tts_config.model.vits.data_dir = cfg.data_dir.empty() ? nullptr : cfg.data_dir.c_str();
+        tts_config.model.vits.lexicon = cfg.lexicon.empty() ? nullptr : cfg.lexicon.c_str();
+        tts_config.model.vits.dict_dir = cfg.dict_dir.empty() ? nullptr : cfg.dict_dir.c_str();
+        tts_config.model.vits.length_scale = 1.0f;
     }
 }
 
@@ -186,6 +245,48 @@ private:
     uint32_t sample_rate_ = 16000;
 };
 
+class SherpaKwsEngine final : public KwsEngine {
+public:
+    SherpaKwsEngine(SpotterPtr spotter, OnlineStreamPtr stream)
+        : spotter_(std::move(spotter)), stream_(std::move(stream)) {}
+
+    std::expected<std::optional<KwsHit>, int32_t> accept(std::span<const std::byte> pcm,
+                                                         const AudioFormat& fmt) override {
+        if (!spotter_ || !stream_) return std::unexpected(int32_t(AiErr::kEngine));
+        auto prepared = prepare_model_pcm(pcm, fmt);
+        if (!prepared) return std::unexpected(prepared.error());
+        const std::vector<float> wave = pcm16_to_float(*prepared);
+        if (wave.empty()) return std::optional<KwsHit>{};
+        SherpaOnnxOnlineStreamAcceptWaveform(stream_.get(),
+                                             int32_t(kModelAudioFormat.sample_rate),
+                                             wave.data(), int32_t(wave.size()));
+
+        std::optional<KwsHit> hit;
+        while (SherpaOnnxIsKeywordStreamReady(spotter_.get(), stream_.get()) != 0) {
+            SherpaOnnxDecodeKeywordStream(spotter_.get(), stream_.get());
+            const SherpaOnnxKeywordResult* result =
+                SherpaOnnxGetKeywordResult(spotter_.get(), stream_.get());
+            if (!result) break;
+            if (!hit && result->keyword != nullptr && result->keyword[0] != '\0')
+                hit = KwsHit{result->keyword, 1.0f};
+            SherpaOnnxDestroyKeywordResult(result);
+            if (hit) {
+                SherpaOnnxResetKeywordStream(spotter_.get(), stream_.get());
+                break;
+            }
+        }
+        return hit;
+    }
+
+    void reset() override {
+        if (spotter_ && stream_) SherpaOnnxResetKeywordStream(spotter_.get(), stream_.get());
+    }
+
+private:
+    SpotterPtr      spotter_;
+    OnlineStreamPtr stream_;
+};
+
 }  // namespace
 
 std::expected<std::shared_ptr<AsrEngine>, int32_t> make_sherpa_asr(const SherpaAsrConfig& cfg) {
@@ -198,20 +299,27 @@ std::expected<std::shared_ptr<AsrEngine>, int32_t> make_sherpa_asr(const SherpaA
 
 std::expected<std::shared_ptr<TtsEngine>, int32_t> make_sherpa_tts(const SherpaTtsConfig& cfg) {
     SherpaOnnxOfflineTtsConfig config{};
-    config.model.vits.model = cfg.model.c_str();
-    config.model.vits.tokens = cfg.tokens.c_str();
-    config.model.vits.data_dir = cfg.data_dir.empty() ? nullptr : cfg.data_dir.c_str();
-    config.model.vits.lexicon = cfg.lexicon.empty() ? nullptr : cfg.lexicon.c_str();
-    config.model.vits.dict_dir = cfg.dict_dir.empty() ? nullptr : cfg.dict_dir.c_str();
-    config.model.vits.length_scale = 1.0f;
-    config.model.num_threads = cfg.num_threads;
-    config.model.provider = cfg.provider.c_str();
-    config.model.debug = cfg.debug ? 1 : 0;
-    config.max_num_sentences = 1;
+    fill_tts_model(cfg, config);
 
     TtsPtr tts(SherpaOnnxCreateOfflineTts(&config));
     if (!tts) return std::unexpected(int32_t(AiErr::kEngine));
     return std::shared_ptr<TtsEngine>(new SherpaTtsEngine(std::move(tts), cfg));
+}
+
+std::expected<std::shared_ptr<KwsEngine>, int32_t> make_sherpa_kws(const SherpaKwsConfig& cfg) {
+    if (cfg.encoder.empty() || cfg.decoder.empty() || cfg.joiner.empty() || cfg.tokens.empty())
+        return std::unexpected(int32_t(AiErr::kEngine));
+    if (cfg.keywords_file.empty() && cfg.keywords_buf.empty())
+        return std::unexpected(int32_t(AiErr::kEngine));
+
+    SherpaOnnxKeywordSpotterConfig config{};
+    fill_kws_model(cfg, config);
+    SpotterPtr spotter(SherpaOnnxCreateKeywordSpotter(&config));
+    if (!spotter) return std::unexpected(int32_t(AiErr::kEngine));
+    OnlineStreamPtr stream(SherpaOnnxCreateKeywordStream(spotter.get()));
+    if (!stream) return std::unexpected(int32_t(AiErr::kEngine));
+    return std::shared_ptr<KwsEngine>(
+        new SherpaKwsEngine(std::move(spotter), std::move(stream)));
 }
 
 }  // namespace ai

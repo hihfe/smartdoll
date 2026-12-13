@@ -844,6 +844,31 @@ TEST_CASE("06：decode_llm_chunk 单块多行按到达顺序产多条增量", "[
     expect_ordered_deltas(*fx);
 }
 
+TEST_CASE("06：decode_llm_chunk 跳过 content=null 的思考块并续接正文", "[06][pure]") {
+    struct Fx {
+        ai::LlmParseState state;
+        std::expected<std::vector<LlmDelta>, int32_t> result;
+    };
+
+    auto build_thinking_stream = [] { return std::make_unique<Fx>(); };
+    auto run_decode_thinking = [](Fx& fx) {
+        fx.result = ai::decode_llm_chunk(
+            fx.state,
+            "data: {\"choices\":[{\"delta\":{\"content\":null,"
+            "\"reasoning_content\":\"先想一下\"}}]}\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n");
+    };
+    auto expect_text_after_reasoning = [](const Fx& fx) {
+        REQUIRE(fx.result.has_value());
+        REQUIRE(fx.result->size() == 1);
+        REQUIRE(fx.result->at(0).text == "你好");
+    };
+
+    auto fx = build_thinking_stream();
+    run_decode_thinking(*fx);
+    expect_text_after_reasoning(*fx);
+}
+
 TEST_CASE("06：decode_llm_chunk 收到 [DONE] 后不再产增量（幂等）", "[06][pure]") {
     struct Fx {
         ai::LlmParseState state;

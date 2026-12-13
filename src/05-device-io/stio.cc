@@ -5,9 +5,13 @@
 
 #include <alsa/asoundlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -16,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "log.h"
 #include "stio.h"
 #include "stio_internal.h"
 
@@ -48,15 +53,45 @@ snd_pcm_t* open_pcm(const StreamSpec& spec) {
     const snd_pcm_stream_t dir =
         spec.dir == kCapture ? SND_PCM_STREAM_CAPTURE : SND_PCM_STREAM_PLAYBACK;
     snd_pcm_t* handle = nullptr;
-    if (snd_pcm_open(&handle, spec.pcm.c_str(), dir, 0) < 0) return nullptr;
-    const unsigned latency_us =
+    const int open_rc = snd_pcm_open(&handle, spec.pcm.c_str(), dir, 0);
+    if (open_rc < 0) {
+        doll::log::markf("stio", "pcm_open_fail", "pcm=%s dir=%d rc=%d",
+                         spec.pcm.c_str(), int(dir), open_rc);
+        return nullptr;
+    }
+    const unsigned period_us =
         spec.fmt.sample_rate
             ? unsigned(1'000'000ull * spec.fmt.period_frames / spec.fmt.sample_rate)
             : 20'000u;
-    if (snd_pcm_set_params(handle, fmt, SND_PCM_ACCESS_RW_INTERLEAVED, spec.fmt.channels,
-                           spec.fmt.sample_rate, 1, latency_us) < 0) {
+    // 播放侧给 200ms 缓冲：TTS 分块生成与 ASR/TTS 抢核会把 20ms 缓冲直接打穿。
+    const unsigned latency_us = dir == SND_PCM_STREAM_PLAYBACK
+                                    ? std::max(period_us, 200'000u)
+                                    : period_us;
+    auto set_params = [&](unsigned latency) {
+        return snd_pcm_set_params(handle, fmt, SND_PCM_ACCESS_RW_INTERLEAVED,
+                                  spec.fmt.channels, spec.fmt.sample_rate, 1, latency);
+    };
+    int rc = set_params(latency_us);
+    if (rc < 0 && latency_us != period_us) {
+        // 某些 PCM 插件不接受大 buffer；回退到旧节拍并留痕，避免整条链路起不来。
+        doll::log::markf("stio", "pcm_latency_fallback", "pcm=%s dir=%d rc=%d latency_us=%u",
+                         spec.pcm.c_str(), int(dir), rc, latency_us);
+        rc = set_params(period_us);
+    }
+    if (rc < 0) {
+        doll::log::markf("stio", "pcm_params_fail", "pcm=%s dir=%d rc=%d",
+                         spec.pcm.c_str(), int(dir), rc);
         snd_pcm_close(handle);
         return nullptr;
+    }
+    if (dir == SND_PCM_STREAM_CAPTURE && snd_pcm_state(handle) == SND_PCM_STATE_PREPARED) {
+        const int start_rc = snd_pcm_start(handle);
+        if (start_rc < 0) {
+            doll::log::markf("stio", "pcm_start_fail", "pcm=%s rc=%d",
+                             spec.pcm.c_str(), start_rc);
+            snd_pcm_close(handle);
+            return nullptr;
+        }
     }
     return handle;
 }
@@ -67,6 +102,17 @@ public:
     explicit AlsaPcmShell(const StreamSpec& spec)
         : frame_bytes_(size_t(spec.fmt.channels) * (spec.fmt.bits_per_sample / 8u)) {
         if (frame_bytes_ == 0) return;        // 非法帧长：保持空壳
+        if (spec.dir == kPlayback) {
+            if (const char* env = std::getenv("DOLL_ALSA_GAIN")) {
+                char* end = nullptr;
+                const float value = std::strtof(env, &end);
+                if (end != env && *end == '\0' && value > 0.0f) gain_ = value;
+            }
+        } else if (const char* env = std::getenv("DOLL_ALSA_CAPTURE_GAIN")) {
+            char* end = nullptr;
+            const float value = std::strtof(env, &end);
+            if (end != env && *end == '\0' && value > 0.0f) capture_gain_ = value;
+        }
         pcm_ = open_pcm(spec);
     }
     ~AlsaPcmShell() override {
@@ -80,12 +126,36 @@ public:
     int readi(std::span<std::byte> dst) override {
         const snd_pcm_sframes_t frames_read =
             snd_pcm_readi(pcm_, dst.data(), frames_of(dst.size()));
-        return frames_read < 0 ? int(frames_read)
-                               : int(frames_read * snd_pcm_sframes_t(frame_bytes_));
+        if (frames_read < 0)
+            return int(frames_read);
+        const size_t bytes = size_t(frames_read) * frame_bytes_;
+        if (capture_gain_ != 1.0f && frame_bytes_ == 2) {
+            for (size_t i = 0; i + 1 < bytes; i += 2) {
+                std::int16_t sample = 0;
+                std::memcpy(&sample, dst.data() + i, sizeof(sample));
+                int value = int(float(sample) * capture_gain_);
+                value = std::clamp(value, -32768, 32767);
+                sample = std::int16_t(value);
+                std::memcpy(dst.data() + i, &sample, sizeof(sample));
+            }
+        }
+        return int(bytes);
     }
     int writei(std::span<const std::byte> buf) override {
-        const snd_pcm_sframes_t frames_written =
-            snd_pcm_writei(pcm_, buf.data(), frames_of(buf.size()));
+        snd_pcm_sframes_t frames_written = 0;
+        if (gain_ != 1.0f && frame_bytes_ == 2 && !buf.empty()) {
+            const size_t samples = buf.size() / 2;
+            std::vector<std::int16_t> scaled(samples);
+            const auto* src = reinterpret_cast<const std::int16_t*>(buf.data());
+            for (size_t i = 0; i < samples; ++i) {
+                int value = int(float(src[i]) * gain_);
+                value = std::clamp(value, -32768, 32767);
+                scaled[i] = std::int16_t(value);
+            }
+            frames_written = snd_pcm_writei(pcm_, scaled.data(), frames_of(scaled.size() * 2));
+        } else {
+            frames_written = snd_pcm_writei(pcm_, buf.data(), frames_of(buf.size()));
+        }
         return frames_written < 0 ? int(frames_written)
                                   : int(frames_written * snd_pcm_sframes_t(frame_bytes_));
     }
@@ -96,6 +166,8 @@ private:
 
     snd_pcm_t* pcm_ = nullptr;
     size_t     frame_bytes_ = 1;
+    float      gain_ = 8.0f;   // 板载 RK809 模拟增益偏低；可用 DOLL_ALSA_GAIN 覆盖
+    float      capture_gain_ = 2.0f;   // 麦克风电平偏低；可用 DOLL_ALSA_CAPTURE_GAIN 覆盖
 };
 
 // 每条流一份：资源 + 线程 + 观测计数（map 持 shared_ptr，worker 捕获同一份）
@@ -176,6 +248,8 @@ void capture_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
             }
             if (action == PcmErrorAction::kXrun) {
                 const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+                doll::log::markf("stio", "capture_xrun", "dev=%u total=%llu rc=%d",
+                                 unsigned(rec->id), (unsigned long long)xrun_total, bytes_read);
                 rec->pcm->recover(bytes_read);
                 disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(),
                                                     rec->events));
@@ -208,6 +282,9 @@ void playback_loop(StreamIo& io, std::shared_ptr<StreamRec> rec) {
             }
             if (action == PcmErrorAction::kXrun) {
                 const uint64_t xrun_total = rec->xruns.fetch_add(1) + 1;
+                doll::log::markf("stio", "playback_xrun", "dev=%u total=%llu rc=%d",
+                                 unsigned(rec->id), (unsigned long long)xrun_total,
+                                 bytes_written);
                 rec->pcm->recover(bytes_written);
                 disp::post(io.d, make_stream_health(rec->id, xrun_total, clock_ns(),
                                                     rec->events));

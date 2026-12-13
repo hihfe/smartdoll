@@ -611,3 +611,85 @@ TEST_CASE("media：VoiceBlockHeader 线格式经字节往返不丢字段", "[06]
     run_memcpy_roundtrip(*fx);
     expect_fields_preserved_and_layout_locked(*fx);
 }
+
+TEST_CASE("06 RPC：kws_open 请求解析出词表/阈值/冷却/管道", "[06][rpc][wake]") {
+    struct Fx {
+        std::string body =
+            R"({"op":"kws_open","src":1001,"fmt":{"sample_rate":16000,"channels":1,)"
+            R"("bits_per_sample":16},"keywords":"data/kws/keywords.txt",)"
+            R"("threshold":0.3,"score":1.5,"cooldown_ms":800,"events":45})";
+        std::expected<ai::RpcCall, int32_t> call;
+    };
+
+    auto build_kws_open_request = [] { return std::make_unique<Fx>(); };
+    auto run_parse_kws_open = [](Fx& fx) { fx.call = ai::parse_rpc_call(fx.body); };
+    auto expect_kws_fields_restored = [](const Fx& fx) {
+        REQUIRE(fx.call.has_value());
+        const ai::RpcCall& call = *fx.call;
+        REQUIRE(call.op == ai::RpcOp::kKwsOpen);
+        REQUIRE(call.kws.src == 1001u);
+        REQUIRE(call.kws.fmt.sample_rate == 16000u);
+        REQUIRE(call.kws.keywords == "data/kws/keywords.txt");
+        REQUIRE(call.kws.threshold == 0.3f);
+        REQUIRE(call.kws.score == 1.5f);
+        REQUIRE(call.kws.cooldown_ms == 800u);
+        REQUIRE(call.events == 45u);
+    };
+
+    auto fx = build_kws_open_request();
+    run_parse_kws_open(*fx);
+    expect_kws_fields_restored(*fx);
+}
+
+TEST_CASE("06 RPC：kws_open 既无文件也无内联词表被拒绝", "[06][rpc][wake]") {
+    struct Fx {
+        std::string body =
+            R"({"op":"kws_open","src":1001,"fmt":{"sample_rate":16000,"channels":1,)"
+            R"("bits_per_sample":16},"events":45})";
+        std::expected<ai::RpcCall, int32_t> call;
+    };
+
+    auto build_empty_keywords = [] { return std::make_unique<Fx>(); };
+    auto run_parse = [](Fx& fx) { fx.call = ai::parse_rpc_call(fx.body); };
+    auto expect_rejected = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.call.has_value());
+        REQUIRE(fx.call.error() == int32_t(AiErr::kRejected));
+    };
+
+    auto fx = build_empty_keywords();
+    run_parse(*fx);
+    expect_rejected(*fx);
+}
+
+TEST_CASE("06 信封：WakeHit 往返保留关键词与得分", "[06][wire][wake]") {
+    struct Fx {
+        uint64_t t_ns = clock_ns();
+        Event original{};
+        std::expected<Event, int32_t> decoded;
+    };
+
+    auto build_wake_envelope = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->original.type = kTypeWakeHit;
+        fx->original.pipe = 46;
+        fx->original.ts_ns = fx->t_ns;
+        fx->original.payload = WakeHit{"小希", 0.75f, fx->t_ns};
+        fx->original.def = &kTypeWakeHit;
+        return fx;
+    };
+    auto run_roundtrip = [](Fx& fx) { fx.decoded = envelope_roundtrip(fx.original); };
+    auto expect_fields_restored = [](const Fx& fx) {
+        REQUIRE(fx.decoded.has_value());
+        REQUIRE(fx.decoded->type == kTypeWakeHit);
+        REQUIRE(fx.decoded->pipe == 46u);
+        const auto* hit = std::any_cast<WakeHit>(&fx.decoded->payload);
+        REQUIRE(hit != nullptr);
+        REQUIRE(hit->keyword == "小希");
+        REQUIRE(hit->score == 0.75f);
+        REQUIRE(hit->t_ns == fx.t_ns);
+    };
+
+    auto fx = build_wake_envelope();
+    run_roundtrip(*fx);
+    expect_fields_restored(*fx);
+}

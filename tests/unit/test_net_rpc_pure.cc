@@ -248,3 +248,34 @@ TEST_CASE("03：事件 notify 信封 200/202/203 往返保持字段", "[03][net_
     run_roundtrip(*fx);
     expect_fields(*fx);
 }
+
+TEST_CASE("03：事件 notify 信封承载切在 UTF-8 中间的原始字节", "[03][net_rpc]") {
+    struct Fx {
+        std::string chunk;
+        std::expected<std::string, int32_t> body;
+        std::expected<Event, int32_t> decoded;
+    };
+
+    auto build_split_chunk = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->chunk = "data: ";
+        fx->chunk.push_back(char(0xE4));   // “你”的首字节：故意停在 UTF-8 中间
+        return fx;
+    };
+    auto run_roundtrip = [](Fx& fx) {
+        fx.body = net::encode_net_event_envelope(
+            make_event(kTypeNetText, NetText{3, fx.chunk}), 7);
+        if (fx.body) fx.decoded = net::decode_net_event_envelope(*fx.body);
+    };
+    auto expect_bytes_preserved = [](const Fx& fx) {
+        REQUIRE(fx.body.has_value());
+        REQUIRE(fx.decoded.has_value());
+        const auto* text = std::any_cast<NetText>(&fx.decoded->payload);
+        REQUIRE(text != nullptr);
+        REQUIRE(text->chunk == fx.chunk);
+    };
+
+    auto fx = build_split_chunk();
+    run_roundtrip(*fx);
+    expect_bytes_preserved(*fx);
+}

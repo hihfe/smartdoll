@@ -696,7 +696,8 @@ TEST_CASE("03：02 RPC send_http 全链（connect/send_http op + notify 信封�
                 saw_head = env.value("status", 0) == 200;
             }
             if (ev == uint32_t(kTypeNetText)) {
-                saw_text = env.value("chunk", std::string{}) == "rpc";
+                const auto decoded = net::base64_decode(env.value("chunk_b64", std::string{}));
+                saw_text = decoded && *decoded == "rpc";
             }
             if (ev == uint32_t(kTypeNetTextEnd)) {
                 saw_end = env.value("why", 1) == 0;

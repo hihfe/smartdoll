@@ -52,11 +52,13 @@ TEST_CASE("用例名", "[tag]") {
 | `DOLL_SHERPA_ASR_DIR` | 真机 ASR | paraformer 模型目录 |
 | `DOLL_SHERPA_TTS_DIR` | 真机 TTS | VITS 模型目录 |
 | `DOLL_LLM_URL` | 真 LLM | 已可访问的 OpenAI 兼容地址 |
-| `DOLL_LLM_MODEL` | 真 LLM | 默认 `deepseek-chat` |
+| `DOLL_LLM_MODEL` | 真 LLM | 默认 `deepseek-flash` |
 | `DOLL_LLM_API_KEY` | 真 LLM | 由 06 填入 `Authorization`；反代注入时可缺省 |
-| `DOLL_LLM_UPSTREAM` | 真 LLM | 不给 `DOLL_LLM_URL` 时，脚本自动拉起 `tools/llm_proxy.py` |
+| `DOLL_LLM_UPSTREAM` | 真 LLM | 不给 `DOLL_LLM_URL` 时，脚本自动拉起 `tools/caddy/run_llm_proxy.sh`（需 Caddy 与 `DOLL_LLM_API_KEY`） |
 | `DOLL_E2E_ENGINE` | 真 LLM 冒烟 | 默认 `real`；`mock` 只隔离验证 LLM |
 | `DOLL_E2E_TIMEOUT` | 真 LLM 冒烟 | hub 超时秒数，默认 240 |
+| `DOLL_CADDY_BIN` | 板端反代 e2e | 不给时找 `vendor/caddy/<arch>/caddy` 或 PATH；都没有则 SKIP |
+| `DOLL_LLM_CA_FILE` | 真 LLM 自动反代 | 上游 CA bundle，默认 `data/ca/cacert.pem` |
 
 ```bash
 # 默认/CI：无外部依赖，集成用例自动 SKIP

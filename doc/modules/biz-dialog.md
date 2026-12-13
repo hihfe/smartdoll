@@ -10,9 +10,10 @@
 2. **四步流水线编排**：逐步调用 06 的三项能力串起"音频 → 转文字 → 文字 → Socket(LLM) → 文字 → 转语音 → 语音 → 扬声器/终端"——`asr_open` → `llm_request` → `synthesize` → 直投，衔接每步的事件与状态，一步不落一步不抢。
 3. **会话上下文**：system prompt、人设、多轮历史的**持有与拼装**——`build_messages`（system + 历史 + 本轮）随请求下发，06 无状态不存不改；历史保留 N 轮、出队裁剪（多轮记忆的唯一住处）。
 4. **增量拼句与会话节奏**：LLM 流式增量（`kTypeLlmDelta`）拼句——切句判据 = 标点 / 长度上限 / 流末，**句满即送 TTS 不等整段**；何时听、何时说、何时停全在本模块。
-5. **打断与状态机**：会话状态机（`kIdle`/`kListening`/`kThinking`/`kSpeaking`）驱动四步流转；**说话期兼听**——收 `kTypeSpeechBegin` 即 barge-in：`cancel` LLM/TTS、本轮归档 `kInterrupted`、回倾听。
+5. **打断与状态机**：会话状态机（`kIdle`/`kListening`/`kThinking`/`kSpeaking`）驱动四步流转；**说话期兼听**——收 `kTypeSpeechBegin` 即 barge-in：`cancel` LLM/TTS、本轮归档 `kInterrupted`、回倾听。`DialogSpec.barge_in = false` 可关闭该裁决（本地喇叭/耳机回声大时用半双工，避免 TTS 被自己的声音打断）。
 6. **选路与混音**：语音双路（终端 / 本地声卡）由业务选（`Route`）；音频块**换封转发**——上行选路写 06 环，TTS 块按块头 `peer` 直投 03/05；`media.h` 解释权右半（选路/节奏）在此。
-7. **业务策略**："该回什么话"、兜底话、人设语气、会话起止（命令/唤醒/空闲）——策略值住 `DialogSpec`（改值不改代码），不散写进流水线。
+7. **唤醒与会话起止**：`wake_src` 非 0 时开唤醒流（`ai::kws_open`）；**空闲态**把麦克风块转 06 KWS，收 `kTypeWakeHit`(515) 才 `begin`；会话存在时 515 忽略（打断仍走 510 barge-in）。唤醒策略值住 `DialogSpec`（词表/阈值/冷却/唤醒后路由）。
+8. **业务策略**："该回什么话"、兜底话、人设语气、会话起止（命令/唤醒/空闲）——策略值住 `DialogSpec`（改值不改代码），不散写进流水线。
 
 **不负责**：音频↔文字、文字↔语音的转换本体与 LLM 报文方言（06）；字节收发、连接生命周期与断线重连（03）；声卡与设备 IO（05）；IPC 协议语义（02）；事件循环、管道、定时机制本体（01/02/04）；触摸、呼吸、体温等仿生（独立仿生进程：[07](./07-bionic.md) 与 biz-bionic，见 [biz-bionic.md](./biz-bionic.md)）；PCM 内容本身——只搬运、只选路，不听不看。
 
@@ -58,6 +59,14 @@ struct DialogSpec {         // 会话业务参数：策略值出处（改值不�
     uint64_t    idle_ns;      // 空闲超时：无输入回待机（04 模板 1010）
     uint64_t    watch_ns;     // 流水线看门狗：送 TTS 后等首块（04 模板 1011）
     uint32_t    sentence_max; // 拼句长度上限（超长强制切句）
+    bool        barge_in;     // 说话/思考期是否接受 barge-in；回声大时关（半双工）
+    uint32_t    wake_src;     // 唤醒流键；0 = 关闭（须区别于 asr_src）
+    std::string wake_keywords;      // 词表文件路径
+    std::string wake_keywords_buf;  // 内联词表（优先）
+    float       wake_threshold;     // KWS 阈值
+    float       wake_score;         // KWS boosting
+    uint32_t    wake_cooldown_ms;   // 命中冷却
+    Route       wake_route;         // 唤醒后开会话的默认路
 };
 
 // 错误码：一轮的业务结局（Turn.status），独立常量空间——不占 EventType 号段，避免撞号。
@@ -217,6 +226,7 @@ M2 住**对话进程**：自带 01 线程池消费对话管道（`on_dlg_event`�
 |---|---|---|
 | `create(Dispatcher&, Timer&, Ipc&, Net&, Ai&, DialogSpec, events)` | 启动时 | 资源出生（RAII）+ 管道装配：登记 `on_dlg_event` 为对话管道消费者；状态/归档/观测事件投 `events` |
 | `begin(Dialog&, Route)` | 任意线程 | 开会话：`ai::asr_open`（`src` = 路源，`seg` = 终端 `kSegUpstream` / 本地 `kSegVad`）+ 挂空闲（1010）+ 投 `kTypeDlgState(kListening)`；返回 `SessionId` |
+| `start_wake(Dialog&)` | 启动时 | 开常驻唤醒流：`ai::kws_open`；返回 false = 唤醒不可用（模型/引擎缺失）；空闲麦克风随即转 KWS |
 | `end(Dialog&, SessionId, why)` | 任意线程 | 结束会话：`cancel` 在飞 → `Turn` 归档 → 撤 04 模板 → 投 `kTypeDlgState(kIdle)` |
 | `stop(Dialog&)` | 停机时 | 在飞会话 `kBroken` 归档 → `cancel` 全部在飞 → 撤模板注销管道；之后门面调用一律拒绝（`live`） |
 
@@ -228,6 +238,7 @@ M2 住**对话进程**：自带 01 线程池消费对话管道（`on_dlg_event`�
 stateDiagram-v2
     direction LR
     [*] --> kIdle
+    kIdle --> kListening: kTypeWakeHit 515（唤醒；无会话时）
     kIdle --> kListening: begin（asr_open + 挂空闲 1010）
     kListening --> kThinking: kTypeAsrFinal（拼 messages → llm_request）
     kThinking --> kSpeaking: 句满（synthesize）
@@ -299,6 +310,7 @@ sequenceDiagram
 | 06 | `kTypeSpeechBegin` 510（抢跑信号） | `on_speech_begin`：说话期 = barge-in 裁决；倾听期 = 起句（撤空闲计时） |
 | 06 | `kTypeSpeechEnd` 511（整句边界） | `on_speech_end`：节奏观测，等 `kTypeAsrFinal` |
 | 06 | `kTypeAsrFinal` 512（整句文字） | `on_asr_final` → `begin_turn`：`build_messages` → `llm_request` |
+| 06 | `kTypeWakeHit` 515（唤醒命中） | `on_wake_hit`：无会话才 `begin(wake_route)`；会话内忽略（打断走 510） |
 | 06 | `kTypeLlmDelta` 550（增量） | `on_llm_delta`：`next_sentence` 拼句，句满 → `speak` |
 | 06 | `kTypeLlmDone` 551（回包结束） | `on_llm_done`：尾句补送 → `Turn` 归档（`kTypeDlgTurnEnd`）→ 历史入队裁剪 |
 | 06 | `kTypeTtsBegin` 580 / `kTypeTtsDone` 581 | 撤看门狗 / 一轮说毕（节奏收口） |
@@ -383,4 +395,4 @@ SessionId s = dlg::begin(*dlg, Route{.kind = kRouteTerminal, .terminal = T1,
 - **线程安全**：对话管道消费**单线程裁决**——状态机迁移、拼句、历史销账、打断全在此串行（同 02/03/06 的 inbox 裁决点）；门面任意线程可调（`begin`/`end` 投回对话管道排队裁决）；`SessionTable` 一把锁多写单读。
 - **生命周期**：`SessionId` 单调发号不复用；`DialogSession` 生死随 `begin`/`end`，在飞任务号即归属索引；数据面块视图走 `block`（用完 `release`）；禁裸 `new/delete`；库类型（json 对象、PCM 缓冲）不出模块边界。
 - **stop()**：在飞会话 `kBroken` 归档 → `cancel` 全部在飞（asr/llm/tts）→ 撤 04 模板 → 注销对话管道；之后门面调用一律拒绝（`live`）。
-- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；主动说话（`say` 语法糖：直通 `synthesize`，不经 LLM——触发源 = 仿生 `kTypeBionicSay` 1050）；语义线索转发（`forward_cue` 1003 → 仿生，随语音命令联动落地）；混音（多源叠加）；严格打断（03/05 播放 flush）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；本地唤醒词（kWordDetect）；播尽才回倾听（411 回执驱动）。
+- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；主动说话（`say` 语法糖：直通 `synthesize`，不经 LLM——触发源 = 仿生 `kTypeBionicSay` 1050）；语义线索转发（`forward_cue` 1003 → 仿生，随语音命令联动落地）；混音（多源叠加）；严格打断（03/05 播放 flush）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；播尽才回倾听（411 回执驱动）。

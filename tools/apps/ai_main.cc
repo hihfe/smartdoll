@@ -43,7 +43,9 @@ int main(int argc, char** argv) {
 
     doll::app::AiOptions opt;
     const doll::app::AiParseResult parsed = doll::app::parse_ai_options(
-        args, std::getenv("DOLL_SHERPA_ASR_TYPE"), std::getenv("DOLL_LLM_API_KEY"), opt);
+        args, std::getenv("DOLL_SHERPA_ASR_TYPE"), std::getenv("DOLL_LLM_API_KEY"), opt,
+        std::getenv("DOLL_WAKE"), std::getenv("DOLL_KWS_DIR"),
+        std::getenv("DOLL_KWS_KEYWORDS"));
     if (parsed.help) {
         doll::app::print_ai_usage();
         return 0;
@@ -60,6 +62,7 @@ int main(int argc, char** argv) {
 
     std::shared_ptr<AsrEngine> asr;
     std::shared_ptr<TtsEngine> tts;
+    std::shared_ptr<KwsEngine> kws;
 
     if (opt.engine == "real") {
         const doll::app::AsrPick asr_pick = doll::app::pick_asr(opt.asr_dir, opt.asr_type);
@@ -92,11 +95,38 @@ int main(int argc, char** argv) {
         tts = ai::mock::make_tts(AudioFormat{16000, 1, 16, 0}, 440.0, 100);
     }
 
+    // 唤醒开关即“必须就位”：real 模式模型/引擎失败直接退出（D3 严格失败）。
+    if (opt.wake == doll::app::WakeMode::kMock) {
+        kws = ai::mock::make_kws("小希", 800);
+    } else if (opt.wake == doll::app::WakeMode::kReal) {
+        if (opt.engine != "real") {
+            std::fprintf(stderr, "doll-ai: --wake 需要 --engine real（或用 --wake-mock）\n");
+            return 1;
+        }
+        const doll::app::KwsPick pick = doll::app::pick_kws(opt.kws_dir, opt.kws_keywords);
+        if (!pick.error.empty()) {
+            std::fprintf(stderr, "doll-ai: %s\n", pick.error.c_str());
+            return 1;
+        }
+        SherpaKwsConfig cfg = pick.cfg;
+        cfg.keywords_threshold = opt.kws_threshold;
+        cfg.keywords_score = opt.kws_score;
+        auto built = ai::make_sherpa_kws(cfg);
+        if (!built) {
+            std::fprintf(stderr, "doll-ai: sherpa KWS unavailable（检查 --kws-dir / "
+                                 "keywords / 动态库）\n");
+            return 1;
+        }
+        kws = *built;
+        doll::trace::markf("ai", "kws_ready", doll::trace::now_ns(), t_boot, "engine=real");
+    }
+
     auto net = net::open_client(*dispatcher, *timer, *ipc);
 
     AiDeps deps;
     deps.asr = asr;
     deps.tts = tts;
+    deps.kws = kws;
     deps.net = net.get();
     deps.llm_endpoint.model = opt.llm_model;
     deps.llm_endpoint.api_key = opt.llm_api_key;

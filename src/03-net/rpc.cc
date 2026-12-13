@@ -3,6 +3,7 @@
 //   请求 {"op":"connect|send_text|send_http|close", ...}
 //   响应 {"ok":true,...} / {"ok":false}
 //   事件回程 {"ev":200|202|203|206|207,"pipe":N,"ts":...,<负载字段>}
+//   200 文本块的原始字节可能切在 UTF-8 中间，用 chunk_b64 承载，避免 JSON dump 抛错。
 // 语义：请求/响应与超时销账全用 02 既有裁决，03 不另立请求表；
 // 03 进程侧 send_http 本地入队即返，事件经 notify 信封回客户端声明的管道。
 
@@ -17,6 +18,18 @@ namespace net {
 namespace {
 
 using json = nlohmann::json;
+
+constexpr char kBase64Alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+int base64_value(char ch) {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+}
 
 std::optional<uint64_t> read_u64(const json& object, const char* key) {
     const auto it = object.find(key);
@@ -129,6 +142,78 @@ std::expected<OutgoingMessage, int32_t> parse_outgoing_message(const json& value
 }
 
 }  // namespace
+
+std::string base64_encode(std::string_view bytes) {
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 3 <= bytes.size()) {
+        const uint32_t value = (uint32_t(uint8_t(bytes[i])) << 16) |
+                               (uint32_t(uint8_t(bytes[i + 1])) << 8) |
+                               uint32_t(uint8_t(bytes[i + 2]));
+        out.push_back(kBase64Alphabet[(value >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(value >> 12) & 0x3f]);
+        out.push_back(kBase64Alphabet[(value >> 6) & 0x3f]);
+        out.push_back(kBase64Alphabet[value & 0x3f]);
+        i += 3;
+    }
+    const size_t rest = bytes.size() - i;
+    if (rest == 1) {
+        const uint32_t value = uint32_t(uint8_t(bytes[i])) << 16;
+        out.push_back(kBase64Alphabet[(value >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(value >> 12) & 0x3f]);
+        out.append("==");
+    } else if (rest == 2) {
+        const uint32_t value = (uint32_t(uint8_t(bytes[i])) << 16) |
+                               (uint32_t(uint8_t(bytes[i + 1])) << 8);
+        out.push_back(kBase64Alphabet[(value >> 18) & 0x3f]);
+        out.push_back(kBase64Alphabet[(value >> 12) & 0x3f]);
+        out.push_back(kBase64Alphabet[(value >> 6) & 0x3f]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::expected<std::string, int32_t> base64_decode(std::string_view text) {
+    if (text.empty()) return std::string{};
+    if (text.size() % 4 != 0)
+        return std::unexpected(int32_t(IpcError::kRejected));
+    std::string out;
+    out.reserve(text.size() / 4 * 3);
+    for (size_t i = 0; i < text.size(); i += 4) {
+        const char c0 = text[i];
+        const char c1 = text[i + 1];
+        const char c2 = text[i + 2];
+        const char c3 = text[i + 3];
+        const int v0 = base64_value(c0);
+        const int v1 = base64_value(c1);
+        if (v0 < 0 || v1 < 0) return std::unexpected(int32_t(IpcError::kRejected));
+
+        const bool pad2 = c2 == '=';
+        const bool pad1 = c3 == '=';
+        if (pad2) {
+            if (!pad1 || i + 4 != text.size())
+                return std::unexpected(int32_t(IpcError::kRejected));
+            out.push_back(char((v0 << 2) | (v1 >> 4)));
+            continue;
+        }
+
+        const int v2 = base64_value(c2);
+        if (v2 < 0) return std::unexpected(int32_t(IpcError::kRejected));
+        out.push_back(char((v0 << 2) | (v1 >> 4)));
+        out.push_back(char(((v1 & 0x0f) << 4) | (v2 >> 2)));
+        if (pad1) {
+            if (i + 4 != text.size())
+                return std::unexpected(int32_t(IpcError::kRejected));
+            continue;
+        }
+
+        const int v3 = base64_value(c3);
+        if (v3 < 0) return std::unexpected(int32_t(IpcError::kRejected));
+        out.push_back(char(((v2 & 0x03) << 6) | v3));
+    }
+    return out;
+}
 
 std::expected<NetRpcCall, int32_t> parse_net_rpc_call(std::string_view body) {
     const json parsed = json::parse(body.begin(), body.end(), nullptr, false);
@@ -265,7 +350,7 @@ std::expected<std::string, int32_t> encode_net_event_envelope(const Event& ev, P
         const auto* text = std::any_cast<NetText>(&ev.payload);
         if (!text) return std::unexpected(int32_t(IpcError::kRejected));
         body["conn"] = text->conn;
-        body["chunk"] = text->chunk;
+        body["chunk_b64"] = base64_encode(text->chunk);
         return body.dump();
     }
     if (ev.type == EventType(kTypeNetHttpHead)) {
@@ -328,10 +413,12 @@ std::expected<Event, int32_t> decode_net_event_envelope(std::string_view envelop
     }
     if (*type == EventType(kTypeNetText)) {
         const auto conn = read_u64(parsed, "conn");
-        const auto chunk = read_str(parsed, "chunk");
-        if (!conn || !chunk) return std::unexpected(int32_t(IpcError::kRejected));
+        const auto chunk_b64 = read_str(parsed, "chunk_b64");
+        if (!conn || !chunk_b64) return std::unexpected(int32_t(IpcError::kRejected));
+        auto chunk = base64_decode(*chunk_b64);
+        if (!chunk) return std::unexpected(chunk.error());
         ev.source = SourceId(*conn);
-        ev.payload = NetText{*conn, *chunk};
+        ev.payload = NetText{*conn, std::move(*chunk)};
         ev.def = &kTypeNetText;
         return ev;
     }

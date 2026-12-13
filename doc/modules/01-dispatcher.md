@@ -2,7 +2,7 @@
 
 > 自底向上第一层：为逻辑调用提供平台。力学件全部用开源库（见 [../tech-stack.md](../tech-stack.md)），本模块只做编排与契约。
 >
-> 事件后端可插拔（已落地）：`Proactor` 内部接口 + `io_uring`（默认，内核 ≥5.1）/ `epoll`（老内核回退）两实现，出生时按 `DOLL_DISP_BACKEND=auto|uring|epoll` 选择（auto 先试 uring 失败退 epoll），结构/契约见 [../epoll-backend.md](../epoll-backend.md)；armv7 老内核板（4.19）交叉构建不链 liburing、只走 epoll。
+> 事件后端可插拔（已落地）：`Proactor` 内部接口 + `io_uring`（默认，内核 ≥5.1）/ `epoll`（老内核回退）两实现，出生时按 `DOLL_DISP_BACKEND=auto|uring|epoll` 选择（auto 先试 uring 失败退 epoll），结构/契约见 [../epoll-backend.md](../epoll-backend.md)；RK3568 板（aarch64 / 内核 4.19）交叉构建不链 liburing、只走 epoll。
 
 ## 职责
 

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | C API 头 | v1.12.14 (Apache-2.0) | `sherpa-onnx/c-api/c-api.h` | `include/sherpa-onnx-c-api.h`（已入库，架构无关） |
 | 动态库（x64） | v1.12.14 linux-x64 shared | GitHub Release `sherpa-onnx-v1.12.14-linux-x64-shared.tar.bz2` | `lib/`（gitignore，本地/目标机放置） |
-| 动态库（armv7） | v1.12.14 linux-arm-gnueabihf shared | GitHub Release `sherpa-onnx-v1.12.14-linux-arm-gnueabihf-shared.tar.bz2` | `lib-armv7/`（gitignore；`--arch armv7` 获取） |
+| 动态库（aarch64） | v1.12.14 linux-aarch64 shared-cpu | GitHub Release `sherpa-onnx-v1.12.14-linux-aarch64-shared-cpu.tar.bz2` | `lib-aarch64/`（gitignore；`--arch aarch64` 获取） |
 
 ## 为什么锁定 v1.12.14
 
@@ -21,22 +21,29 @@ v1.12.14 仍支持 `data_dir` + 文本直入，适配层零额外依赖；升级
 tools/fetch_sherpa.sh              # 只取动态库（约 27MB 压缩包）
 tools/fetch_sherpa.sh --models     # 另取 ASR + 默认中文 TTS（fanchen-C）
 
-# 轻量档一次取齐：ASR zipformer-multi-zh + TTS aishell3（显式 --asr-model/--tts-model 可覆盖）
+# 轻量档一次取齐：ASR zipformer-multi-zh + TTS icefall（显式 --asr-model/--tts-model 可覆盖）
 tools/fetch_sherpa.sh --models --preset lite
 
-# armv7（i.MX6ULL 交叉）动态库 → vendor/sherpa/lib-armv7/（头复用 include/，模型与架构无关）
-tools/fetch_sherpa.sh --arch armv7           # 只取库
-tools/fetch_sherpa.sh --models --preset lite --arch armv7   # 库 + lite 模型
+# aarch64（RK3568 交叉）动态库 → vendor/sherpa/lib-aarch64/（头复用 include/，模型与架构无关）
+tools/fetch_sherpa.sh --arch aarch64           # 只取库
+tools/fetch_sherpa.sh --models --preset lite --arch aarch64   # 库 + lite 模型
 
 # ASR 换模型族（各落独立目录，原 paraformer 目录保留）
 tools/fetch_sherpa.sh --models --asr-model zipformer-multi-zh   # 中文 transducer
 tools/fetch_sherpa.sh --models --asr-model zipformer-zh-en      # 中英 transducer
 tools/fetch_sherpa.sh --models --asr-model all                  # 三种 ASR 全取
 
-# 需要回退候选时再显式指定
+# 需要回退/对比候选时再显式指定
+tools/fetch_sherpa.sh --models --tts-model icefall    # 轻量中文默认（推荐）
 tools/fetch_sherpa.sh --models --tts-model aishell3   # 中文回退，原生 8 kHz
+tools/fetch_sherpa.sh --models --tts-model piper      # 更小更快，但模型卡 Non-commercial
 tools/fetch_sherpa.sh --models --tts-model amy        # 英文回退
-tools/fetch_sherpa.sh --models --tts-model all        # 三个 TTS 全取
+
+# 唤醒词 KWS（可选，与 ASR/TTS 同库；只下 KWS，不动 ASR/TTS 目录）
+tools/fetch_sherpa.sh --kws-model wenetspeech
+# -> vendor/sherpa/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01
+#    词表格式 <tokens> @<文本>，详见 data/kws/README.md
+tools/fetch_sherpa.sh --models --tts-model all        # 四个 TTS 全取
 ```
 
 脚本默认走 `https://gh-proxy.com/` 前缀；直连可用 `GH_PROXY= tools/fetch_sherpa.sh`。
@@ -47,7 +54,8 @@ tools/fetch_sherpa.sh --models --tts-model all        # 三个 TTS 全取
 | 用途 | 模型 | 原生采样率 | 装配要点 | 环境变量 |
 |---|---|---|---|---|
 | ASR | `sherpa-onnx-paraformer-zh-small-2024-03-09` | 16 kHz | `model.int8.onnx` + `tokens.txt` | `DOLL_SHERPA_ASR_DIR` |
-| TTS 默认 | `vits-zh-hf-fanchen-C` | 16 kHz | `vits-zh-hf-fanchen-C.onnx` + `tokens.txt` + `lexicon.txt` + `dict/` | `DOLL_SHERPA_TTS_DIR` |
+| TTS 轻量默认（推荐） | `vits-icefall-zh-aishell3` | 22.05 kHz | `model.onnx` + `tokens.txt` + `lexicon.txt`（`rule.far` 不用） | `DOLL_SHERPA_TTS_DIR` |
+| TTS 质量默认 | `vits-zh-hf-fanchen-C` | 16 kHz | `vits-zh-hf-fanchen-C.onnx` + `tokens.txt` + `lexicon.txt` + `dict/` | `DOLL_SHERPA_TTS_DIR` |
 | TTS 回退 | `vits-zh-aishell3` | 8 kHz | `vits-aishell3.onnx` + `tokens.txt` + `lexicon.txt` | `DOLL_SHERPA_TTS_DIR` |
 | TTS 英文回退 | `vits-piper-en_US-amy-low` | 16 kHz | `en_US-amy-low.onnx` + `tokens.txt` + `espeak-ng-data/` | `DOLL_SHERPA_TTS_DIR` |
 
@@ -89,31 +97,52 @@ build/tests/test_ai_sherpa "[06][sherpa][real][integration]"
   设置 `DOLL_SHERPA_TTS_OUT` 时把 PCM 写成 16k/mono/16bit WAV 供试听。
 - WAV 规格：输入输出统一 16 kHz / 单声道 / 16 bit PCM（见 [../../doc/media.md](../../doc/media.md)）。
 
-## 板端（armv7 / i.MX6ULL，glibc 2.28）
+## 板端（RK3568 / aarch64，glibc 2.35）
 
-官方 armv7 预编译库是在 glibc ≥ 2.29 环境构建的，`.gnu.version_r` 里记录「libm.so.6 需要
-GLIBC_2.29」（只涉及 `exp/log/log2/pow` 四个符号）；目标板 Debian 10 只有 glibc 2.28，直接
-链接/运行都会报该版本节点缺失。处理方式（获取阶段自动执行，幂等）：
-
-1. `tools/fetch_sherpa.sh --arch armv7` 下载后调用 `tools/patch_glibc29.py`，
-   把这条版本需求的 `vna_hash` 与名字改成 `GLIBC_2.4`（buster libm 有该节点，数值差在 ULP 级；
-   文件布局不变，可随时用官方包覆盖回去）；
-2. 交叉构建时给 ai06 补动态 `libgcc`（DSO 的 `__aeabi_*@GCC_3.5`，`-static-libgcc` 不覆盖 DSO）。
+sherpa-onnx v1.12.14 的官方 aarch64 预编译库只要求 **GLIBC_2.17 / GLIBCXX_3.4.19**，
+目标板 Buildroot glibc 2.35、libstdc++ 6.0.28（GLIBCXX 3.4.28）直接满足，
+无需额外改写版本需求，也不需要为 32 位 ARM 的 `__aeabi_*` 补动态 libgcc。
 
 **板上部署**：可执行文件需要能搜到 `libsherpa-onnx-c-api.so`、`libonnxruntime.so`。
-构建树 RUNPATH 已含 `vendor/sherpa/lib-armv7/`；拷到板子后把两个 `.so` 放到同一目录并设
-`LD_LIBRARY_PATH`（或安装到 `/usr/local/lib`）。
+把两个 `.so` 放到同一目录并设 `LD_LIBRARY_PATH`（或安装到 `/usr/local/lib`）。
 
-**板上基准**（T3.3：RTF ≤1.0 / TTS 首块 ≤1.5s / RSS ≤180MB，仅 arm 二进制判 PASS/FAIL）：
+**板上基准**（RTF ≤1.0 / TTS 首块 ≤1.5s / RSS ≤600MB，仅 aarch64 板判 PASS/FAIL）：
 
 ```bash
-# 到板第一步：不加载模型，验证二进制/动态库/libm 版本需求链路
-tools/smoke_armv7.sh
+# 到板第一步：不加载模型，验证二进制/动态库/GLIBC 链路
+tools/smoke_arm64.sh
 
 DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
-DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
-    tools/bench_sherpa.sh          # 自动用 build-arm/tools/doll-asr-bench
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
+    tools/bench_sherpa.sh          # 自动用 build-arm64/tools/doll-asr-bench
 ```
+
+### RK3568 实测（2026-12-11）
+
+板上 4×Cortex-A55 / 2GB，`LD_LIBRARY_PATH=/opt/doll/lib`，模型放 `/opt/doll/models`。
+
+| 项 | 模型 | 配置 | 读数 |
+|---|---|---|---|
+| ASR | `sherpa-onnx-paraformer-zh-small` int8 | 1 线程 | load **26.5s**，RTF **0.174**，RSS **299MB**，识别“你好我是小玩偶” |
+| TTS | `vits-zh-hf-fanchen-C` fp32 | 1 线程 | load **23.4s**，首块 **28.5s**，RSS **401MB** |
+| TTS | `vits-zh-aishell3` int8 | 1 线程 | load **24.2s**，首块 **12.9s**，RSS **168MB** |
+| TTS | `vits-zh-aishell3` int8 | 4 线程 | 首块 **10.4s**，RSS **160MB** |
+| TTS | `vits-icefall-zh-aishell3` | 1 线程 | load **15.3s**，首块 **1.91s**，RSS **126MB** |
+| TTS | `vits-icefall-zh-aishell3` | 4 线程 | 首块 **0.97s**，RSS **126MB** |
+| 完整 real 链路 | paraformer-small + icefall | 4 线程 | ASR 终稿 **0.47s**，TTS 首块 **1.15s**，说完→首播 **1.64s** |
+| （旧对比）完整 real 链路 | paraformer-small + aishell3 int8 | 4 线程 | ASR 终稿 **0.37s**，TTS 首块 **12.4s**，说完→首播 **12.8s** |
+
+**结论**：ASR 已满足交互预算；**`vits-icefall-zh-aishell3` + 4 线程使 TTS 首块 0.97s、说完→首播 1.64s，已进入 1.5s/5s 预算**。
+`fanchen-C`/`aishell3` 仍偏慢，保留作质量对比。`piper` int8 更快，但模型卡为 Non-commercial，商用需换许可。
+
+TTS 线程默认 `min(4, CPU 核数)`；ASR 默认 1。可用环境变量覆盖：
+
+```bash
+DOLL_SHERPA_ASR_THREADS=4 DOLL_SHERPA_TTS_THREADS=4 ...
+```
+
+轻量部署 `vits-icefall-zh-aishell3` 只需 `model.onnx` + `tokens.txt` + `lexicon.txt`（约 32MB）；
+当前适配层不读 `rule.far`。
 
 ## 构建
 

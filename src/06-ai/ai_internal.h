@@ -94,11 +94,23 @@ struct SpeechState {
     uint64_t    expect_seq = 0;     // sequence 对账：跳号 = 丢块
     bool        in_speech = false;  // kSegVad 状态机；kSegUpstream 首拍即置位
     uint64_t    silence_ns = 0;     // 尾静音累计（kSegVad 的整句判定）
+    uint64_t    silence_cut_ns = 300'000'000ull;   // 尾静音切句阈值（env 可调）
+    int32_t     energy_threshold = 300;            // 有声判定阈值（env 可调）
     bool        began = false;       // 本句是否已投 SpeechBegin
     std::vector<uint8_t> seg_buf;   // 当前整句 PCM（归一化后）
     uint64_t    blocks = 0;         // 已消费音频块数（白盒观测）
     uint64_t    segments = 0;       // 已切出的整句数（白盒观测）
     uint64_t    lost = 0;           // 丢块次数（白盒观测）
+};
+
+struct WakeState {                  // 每唤醒流一份（常驻，不随会话开关）
+    TaskId   task = 0;
+    KwsSpec  spec{};
+    PipeId   events = kNoPipe;
+    PeerId   peer = 0;
+    uint64_t cooldown_until_ns = 0;
+    uint64_t blocks = 0;            // 白盒观测
+    uint64_t hits = 0;              // 白盒观测
 };
 
 struct LlmParseState {              // 每 LLM 任务一份：流断句缓冲
@@ -121,7 +133,7 @@ std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte
 std::vector<uint8_t> enhance(std::span<const uint8_t> pcm);   // AEC/AGC/降噪桩位：一期恒等透传
 std::string sanitize_tts_text(std::string_view text);        // 丢掉 TTS 模型不支持的符号（emoji 等）
 
-bool     seg_is_voiced(std::span<const uint8_t> pcm16);
+bool     seg_is_voiced(std::span<const uint8_t> pcm16, int32_t threshold);
 uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_final);
 bool     accept_sequence(SpeechState& state, uint64_t sequence);   // true = 连续；false = 跳号（已作废在攒整句）
     // 返回：0 无变化 / 1 语音开始 / 2 整句结束 / 3 整句超上限强制切句
@@ -135,8 +147,16 @@ struct SpeechInfo {             // 白盒观测
     uint64_t segments;
     uint64_t lost;
 };
+
+struct WakeInfo {               // 白盒观测
+    TaskId   task;
+    uint64_t blocks;
+    uint64_t hits;
+};
 std::optional<SpeechInfo> speech_info(Ai&, uint32_t src);     // 未登记 = nullopt
+std::optional<WakeInfo> wake_info(Ai&, uint32_t src);         // 唤醒流白盒观测
 size_t   stream_count(Ai&);
+size_t   wake_count(Ai&);                                     // 在册唤醒流数
 size_t   task_count(Ai&);                                     // 在飞任务数（白盒观测）
 bool     has_llm_task(Ai&);                                   // 在飞 LLM 任务（白盒观测/测试泵）
 std::string last_llm_body(Ai&);                               // 最近一次 LLM 请求体（白盒观测）
@@ -155,11 +175,12 @@ bool feed_done_scan(std::string& tail, std::string_view text); // SSE [DONE] 跨
 std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta, std::span<const std::byte> pcm);
 
 // ===== 02 RPC：请求解析 / 响应编码 / 事件 notify 信封 =====
-enum class RpcOp : uint8_t { kAsrOpen, kLlm, kTts, kCancel };
+enum class RpcOp : uint8_t { kAsrOpen, kKwsOpen, kLlm, kTts, kCancel };
 
 struct RpcCall {
     RpcOp       op = RpcOp::kCancel;
     AsrSpec     asr{};
+    KwsSpec     kws{};
     LlmRequest  llm{};
     TtsSpec     tts{};
     std::string text;
@@ -174,6 +195,7 @@ std::string encode_rpc_fail();
 
 // 客户端半边：请求编码（纯函数）与响应解析。
 std::string encode_asr_open_request(const AsrSpec&, PipeId events, TaskId hint);
+std::string encode_kws_open_request(const KwsSpec&, PipeId events, TaskId hint);
 std::string encode_llm_request_call(const LlmRequest&, PipeId events, uint64_t timeout_ns,
                                     TaskId hint);
 std::string encode_tts_request(const TtsSpec&, std::string_view text, PipeId events,

@@ -5,7 +5,7 @@
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
 ![Build](https://img.shields.io/badge/build-CMake-064F8C)
-![Tests](https://img.shields.io/badge/tests-348%20total-brightgreen)
+![Tests](https://img.shields.io/badge/tests-447%20total-brightgreen)
 
 ## 项目简介
 
@@ -68,7 +68,7 @@ flowchart LR
 | M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
 | M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 HTTP 客户端 + 终端线格式/分帧已落地；hub 终端事件接线待接 |
 | M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | ✅ 流式 + 事务 + 事件型 watch；watch_edge / 真机壳待二期 |
-| M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选） |
+| M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选）+ 唤醒词 KWS |
 | M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
 | M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
 | M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
@@ -99,7 +99,7 @@ flowchart LR
 │   ├── mech/                # 机制 / 并发 / 时序测试
 │   └── common/              # 夹具与假 PCM 设备
 ├── doc/                     # 架构、选型、策略、测试规范与模块设计
-├── data/                    # 测试/冒烟 WAV 夹具（hello.wav）
+├── data/                    # 测试/冒烟 WAV 夹具（hello.wav）与 KWS 词表（kws/）
 ├── tools/                   # WAV 壳、多进程入口、LLM 本地反代与依赖拉取脚本
 ├── vendor/                  # 无外网环境的底座依赖落点
 └── CMakeLists.txt
@@ -118,6 +118,8 @@ flowchart LR
 ```bash
 sudo apt update
 sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev
+# aarch64 交叉工具链首次构建（自建 GCC 13.3）另需：
+sudo apt install -y libgmp-dev libmpfr-dev libmpc-dev
 ```
 
 ### 构建
@@ -137,7 +139,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **424 个 CTest 条目**（含每目标 epoll 整跑，见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、多进程 mock/real e2e、并发与超时收尾。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
+当前共 **447 个 CTest 条目**（含每目标 epoll 整跑，见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -156,10 +158,54 @@ ctest --test-dir build -R e2e_dialog_llm_wire --output-on-failure
 
 # 真 LLM 冒烟（默认同时跑真 sherpa；DOLL_E2E_ENGINE=mock 可只验证 LLM）
 DOLL_LLM_URL=http://127.0.0.1:8080/v1/chat/completions \
-DOLL_LLM_MODEL=deepseek-chat \
+DOLL_LLM_MODEL=deepseek-flash \
 DOLL_LLM_API_KEY=sk-... \
 ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
 ```
+
+板上真声卡（RK809）默认仍走 WAV 壳；要出声/收音加 ALSA 参数：
+
+```bash
+# 只把播放换到声卡：ASR 仍读 WAV，TTS 从耳机/喇叭出
+./build/tools/doll-hub --in data/hello.wav --out /tmp/unused.wav \
+    --engine real --pcm-out default --turns 1 --once
+
+# 采集和播放都走声卡（全双工）
+./build/tools/doll-hub --in data/hello.wav --out /tmp/reply.wav \
+    --engine real --alsa --turns 1 --once
+
+# 耳机/喇叭回声大时关 barge-in，避免 TTS 被自己的声音打断
+./build/tools/doll-hub --in data/hello.wav --out /tmp/reply.wav \
+    --engine real --alsa --no-barge-in --turns 1 --once
+
+# 指定 PCM/声卡：--pcm-in hw:0,0 --pcm-out hw:0,0
+```
+
+`doll-stio` 启动时会尝试设置 RK809 的 mixer：`Playback Path`（默认 `HP`）、
+`Capture MIC Path`（默认 `Main Mic`），并把 `Master` 播放音量拉到最大，
+并默认给播放 PCM 加 8 倍软件增益（`DOLL_ALSA_GAIN`，默认 8.0，设 1.0 为不放大）。
+可用 env 覆盖：`DOLL_ALSA_CARD`（默认 `hw:0`）、`DOLL_ALSA_PLAYBACK_PATH`、
+`DOLL_ALSA_CAPTURE_PATH`。
+USB 声卡通常没有这些 board 控件，设置失败会静默跳过。
+
+耳机麦克风/耳机出声：`DOLL_ALSA_PLAYBACK_PATH=HP`，
+`DOLL_ALSA_CAPTURE_PATH='Hands Free Mic'`。RK809 的 `hw:0,0` 采集只接受 2 声道起，
+直接 `arecord` 调试请用 `-D default`（plug 插件会做单声道转换），不要用 `hw:0,0 -c 1`。
+
+板端语音自测脚本（真引擎、真模型、本地 Caddy 反代均为默认）：
+
+```bash
+# 源码树
+tools/board_voice_test.sh --turns 1 --output hp --mic headset
+
+# 板端已放置同一脚本
+/opt/doll/board_voice_test.sh --turns 1 --output hp --mic headset
+/opt/doll/board_voice_test.sh --turns 1 --output spk --mic headset
+/opt/doll/board_voice_test.sh --check          # 只检查环境，不启动
+```
+
+`--output` 支持 `hp` / `spk` / `both` / `hp-no-mic`，`--mic` 支持 `headset` / `main`；
+其他参数（模型、反代、真引擎）不用传。
 
 `doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-net`（03 HTTP 客户端）、
 `doll-ai`（06 ASR/TTS/LLM 报文语义）、`doll-dialog`（biz-dialog）四个子进程；
@@ -181,32 +227,80 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 进程退出）写入日志文件，四进程共用一个文件、行不撕裂；不设则零输出，详见
 [doc/log.md](doc/log.md)。
 
+### 唤醒词（可选）
+
+唤醒流常驻 06 AI 进程，空闲时麦克风只跑 KWS；命中后对话进程才 `asr_open` 开会话，之后的 ASR→LLM→TTS 链路不变。
+
+```bash
+# 拉取中文 KWS 模型（与 ASR/TTS 同库）
+tools/fetch_sherpa.sh --kws-model wenetspeech
+
+# 真机：唤醒开启即必须就位（模型缺失 → doll-ai 直接退出）
+DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
+./build/tools/doll-hub --in data/hello.wav --out out/wake.wav \
+    --engine real --wake \
+    --asr-dir vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
+    --tts-dir vendor/sherpa/models/vits-icefall-zh-aishell3 \
+    --kws-dir vendor/sherpa/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01 \
+    --kws-keywords data/kws/keywords.txt \
+    --turns 1 --once
+```
+
+- 词表格式与所用模型 `tokens.txt` 对齐（`<tokens> @<显示文本>`），示例见 `data/kws/README.md`。
+- `--wake-mock` 用脚本 KWS 跑 e2e（无需模型）：`ctest -R e2e_dialog_wake_mock`。
+- 调参：`--kws-threshold`、`--kws-score`、`--kws-cooldown-ms`、`DOLL_KWS_THREADS`。
+- 基准：`./build/tools/doll-kws-bench --kws-dir <dir> --keywords <file> data/hello.wav`。
+
 ### 真 LLM（本地反代 + 03 HTTP 客户端）
 
 TLS 由本地反代终结，03/06 只对 `http://127.0.0.1:8080` 说明文 HTTP。DeepSeek 示例：
 
 ```bash
-# 方式 A：Caddy
-DOLL_LLM_API_KEY=sk-... caddy run --adapter caddyfile --config doc/llm-proxy-deepseek.caddy
+# 终端 A：起反代（Caddy 统一注入 Authorization；需要 vendor/caddy 或 PATH 里的 caddy）
+DOLL_LLM_API_KEY=sk-... tools/caddy/run_llm_proxy.sh
 
-# 方式 B：没有 Caddy 时，用仓库自带的最小反代（Python 标准库，无第三方依赖）
-python3 tools/llm_proxy.py            # 127.0.0.1:8080 -> https://api.deepseek.com
-
-# 跑一轮真 LLM（真回复通常较长，采集回卷间隔调到 30s，避免 WAV 壳回卷触发 barge-in）
-DOLL_LLM_API_KEY=sk-... ./build/tools/doll-hub \
+# 终端 B：跑一轮真 LLM（不要在 hub 环境里再放 key）
+# 真回复通常较长，采集回卷间隔调到 30s，避免 WAV 壳回卷触发 barge-in
+./build/tools/doll-hub \
     --in data/hello.wav --out out/reply.wav --engine real --turns 1 --once \
     --capture-gap-ms 30000 \
     --llm-url http://127.0.0.1:8080/v1/chat/completions \
-    --llm-model deepseek-chat
+    --llm-model deepseek-flash
 ```
 
-`DOLL_LLM_API_KEY` 由 06 填入 `Authorization`，经 03 发给本地反代；反代只终结 TLS 并
-转发，不保存 key。DeepSeek 兼容 OpenAI 的 `/v1/chat/completions` 与 SSE；服务端实际
-模型名以其响应中的 `model` 为准。已有 OpenAI 反代配置见 `doc/llm-proxy.caddy`，只需换
-`reverse_proxy` 上游与 `--llm-model`。
+反代只终结 TLS 并转发；`Authorization` 由反代注入，03/06 只对 `127.0.0.1` 说明文 HTTP。
+DeepSeek 兼容 OpenAI 的 `/v1/chat/completions` 与 SSE；服务端实际模型名以其响应中的
+`model` 为准。换上游用 `DOLL_LLM_UPSTREAM` / `DOLL_LLM_UPSTREAM_HOST`，换模型用
+`--llm-model`；配置唯一入口是 `tools/caddy/Caddyfile`。
+
+板端不保证现成反代运行时，用仓库的 Caddy 静态包；反代只监听回环、统一注入 key，
+并随程序带 CA 根证书：
+
+```bash
+tools/fetch_caddy.sh --arch aarch64
+tools/package_llm_proxy.sh --arch aarch64
+# 按 out/llm-proxy-board/README.md 安装到 /opt/doll/llm-proxy
+
+# 板端：key 只给反代；doll-hub 不要带 DOLL_LLM_API_KEY
+set -a; . /etc/doll-llm-proxy.env; set +a
+/opt/doll/llm-proxy/bin/run_llm_proxy.sh
+
+export LD_LIBRARY_PATH=/opt/doll/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+./doll-hub --in data/hello.wav --out out/reply.wav --engine real --turns 1 --once \
+    --llm-url http://127.0.0.1:8080/v1/chat/completions --llm-model deepseek-flash
+```
+
+`doll-hub` 会把完整 `environ` 透传给子进程，所以 key 不能放在 hub 的环境里；反代
+注入后 06 不需要 `DOLL_LLM_API_KEY`。Caddy 配置必须保留 `flush_interval -1`
+（SSE 禁缓冲）与 `Accept-Encoding: identity`。反代回归：
+
+```bash
+ctest --test-dir build -R e2e_llm_proxy_caddy --output-on-failure
+```
 
 真 LLM 冒烟可走 CTest；不给 `DOLL_LLM_URL` 而给 `DOLL_LLM_UPSTREAM` 时，脚本会自己
-拉起上面的最小反代并在结束时清理：
+拉起 `tools/caddy/run_llm_proxy.sh`（需要 Caddy 与 `DOLL_LLM_API_KEY`）并在结束时清理：
 
 ```bash
 DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-paraformer-zh-small-2024-03-09 \
@@ -239,45 +333,53 @@ ctest --test-dir build -R test_ai_sherpa --output-on-failure
 
 `DOLL_SHERPA_TTS_OUT` 可选，设置后把 TTS 结果写成 16k/mono/16bit WAV 供试听；ASR 输入
 默认用 `data/hello.wav`，也可用 `DOLL_SHERPA_ASR_WAV` 指定。中文 TTS 回退候选
-`vits-zh-aishell3`（原生 8 kHz）与英文回退 `vits-piper-en_US-amy-low` 用
-`tools/fetch_sherpa.sh --models --tts-model aishell3|amy` 获取。
+轻量中文默认 `vits-icefall-zh-aishell3`（22.05 kHz，32MB）用
+`tools/fetch_sherpa.sh --models --tts-model icefall` 获取；回退 `vits-zh-aishell3`（原生 8 kHz）与
+英文回退 `vits-piper-en_US-amy-low` 用 `--tts-model aishell3|amy`。
 
 ASR 换模型族不需要改代码：`doll-ai` 按目录内容自动识别（三件套 → transducer，
 `model*.onnx` → paraformer），也可用 `--asr-type` 或 `DOLL_SHERPA_ASR_TYPE` 强制。
 各模型落独立目录，原 paraformer 目录保留，切回只需指回旧目录：
 
 ```bash
-tools/fetch_sherpa.sh --models --preset lite                   # 轻量档：zipformer-multi-zh + aishell3
+tools/fetch_sherpa.sh --models --preset lite                   # 轻量档：zipformer-multi-zh + icefall
 DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
-DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
 DOLL_SHERPA_TTS_OUT=/tmp/doll-reply.wav \
 ctest --test-dir build -R test_ai_sherpa --output-on-failure
 ```
 
-i.MX6ULL（armv7 / glibc 2.28）交叉：
+RK3568（aarch64 / glibc 2.35）交叉：
 
 ```bash
-tools/fetch_sherpa.sh --arch armv7                             # 动态库 → vendor/sherpa/lib-armv7/
+tools/fetch_sherpa.sh --arch aarch64                           # 动态库 → vendor/sherpa/lib-aarch64/
 tools/fetch_sherpa.sh --models --preset lite                   # 模型与架构无关，可复用
-tools/build_armv7.sh build                                     # 产物 build-arm/tools/
+tools/build_arm64.sh all                                       # sysroot + binutils + GCC 13 + 构建 → build-arm64/
 
-# 到板第一步：不加载模型，验证二进制/动态库/libm 版本需求链路
-tools/smoke_armv7.sh
+# 到板第一步：不加载模型，验证二进制/动态库/GLIBC 链路
+tools/smoke_arm64.sh
 
-# 板上基准：RTF / 峰值 RSS / 模型加载耗时 / TTS 首块（T3.3 预算，仅 arm 二进制判 PASS/FAIL）
+# 板上基准：RTF / 峰值 RSS / 模型加载耗时 / TTS 首块
 DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
-DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
+DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
     tools/bench_sherpa.sh
 ```
 
-> 板端模型加载慢（单核 A7 上 ASR/TTS 各约 45–60s），跑全链 `doll-hub --engine real` 时需放大
-> 两个默认 30s 等待：`DOLL_DLG_READY_TIMEOUT_MS=180000`（等 asr_open 建流回执）与
-> `DOLL_AI_RPC_TIMEOUT_MS=180000`（asr_open RPC 超时）。
-
-> 官方 armv7 预编译库要求 glibc ≥2.29；`tools/fetch_sherpa.sh --arch armv7` 获取时会自动把
-> libm 版本需求改写为 buster 的 `GLIBC_2.4`（`tools/patch_glibc29.py`，见
-> [vendor/sherpa/README.md](vendor/sherpa/README.md#板端armv7--imx6ullglibc-228)）。
-> 部署时把 `libsherpa-onnx-c-api.so`、`libonnxruntime.so` 一并带上。
+> 目标板 RK3568（4×Cortex-A55 / 2GB / Buildroot glibc 2.35 / 内核 4.19）。
+> 内核 4.19 无 io_uring，交叉构建不链 liburing，01 自动走 epoll。
+> 工具链是自建 GCC 13.3 + binutils 2.42 + Debian bullseye arm64 sysroot（glibc 2.31），
+> 二进制静态链 libstdc++/libgcc，max GLIBC ≤ 2.31，板上 2.35 可直接运行。
+> **不要**直接使用 Ubuntu 24.04 的 `g++-13-aarch64-linux-gnu`：其预编译 libstdc++ 按 glibc 2.39
+> 构建，会引入 `GLIBC_2.36/2.38` 符号，板上 2.35 无法装载。
+>
+> aarch64 官方 sherpa 库只要求 GLIBC_2.17 / GLIBCXX_3.4.19，板上 glibc/libstdc++ 满足，
+> 无需额外改写版本需求。部署时把 `libsherpa-onnx-c-api.so`、`libonnxruntime.so`
+> 与模型一并放到板上，并设 `LD_LIBRARY_PATH` 指向这些 `.so` 所在目录。
+>
+> RK3568 实测：ASR `paraformer-small` int8 **RTF 0.174**；TTS `vits-icefall-zh-aishell3` 首块
+> **1.91s（1 线程）/ 0.97s（4 线程）**，完整 real 链路 ASR 终稿 **0.47s**、TTS 首块 **1.15s**、
+> 说完→首播 **1.64s**，已进入 1.5s/5s 预算。TTS 线程默认 `min(4, CPU 核数)`，ASR 默认 1；
+> 可用 `DOLL_SHERPA_ASR_THREADS` / `DOLL_SHERPA_TTS_THREADS` 覆盖。
 
 未放动态库时 CMake 自动编译桩工厂（返回 `kEngine`），既有测试不受影响；真机用例在未设置
 上述环境变量时 SKIP。版本锁定、模型目录布局与手工冒烟命令见 [vendor/sherpa/README.md](vendor/sherpa/README.md)。
@@ -335,6 +437,7 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-zh-aishell3 \
 - [ ] 03 hub 终端事件接线（201/语音块到 M2）
 - [ ] 07 仿生设备服务 + biz-bionic 行为调度
 - [x] 对话分支 biz-dialog 四步流水线（WAV 本地路 + 多轮 + barge-in）
+- [x] 唤醒词：sherpa KWS 常驻流 + 515 → 空闲开会话（mock/真机可选）
 - [x] 主进程拉起与等待（hub 星型转发 + 多进程 mock/real e2e）
 - [ ] 主进程崩溃重启 / SCM_RIGHTS 重连
 - [ ] 真机接入：ALSA 声卡、硬件 BOM（sherpa-onnx 已可选接入）

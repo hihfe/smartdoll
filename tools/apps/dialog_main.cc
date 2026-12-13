@@ -25,6 +25,13 @@ struct Options {
     std::string sock;
     uint32_t turns = 2;
     uint32_t timeout_ms = 60'000;
+    bool     wake = false;
+    bool     no_barge = false;
+    uint32_t wake_src = 1001;
+    std::string wake_keywords;
+    float    wake_threshold = 0.25f;
+    float    wake_score = 1.0f;
+    uint32_t wake_cooldown_ms = 1500;
 };
 
 struct Tally {
@@ -43,6 +50,15 @@ bool parse_u32(const char* text, uint32_t& out) {
     return true;
 }
 
+bool parse_float(const char* text, float& out) {
+    if (text == nullptr || *text == '\0') return false;
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0') return false;
+    out = value;
+    return true;
+}
+
 bool parse_args(int argc, char** argv, Options& opt) {
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -52,6 +68,20 @@ bool parse_args(int argc, char** argv, Options& opt) {
             if (!parse_u32(argv[++i], opt.turns)) return false;
         } else if (std::strcmp(arg, "--timeout-ms") == 0 && i + 1 < argc) {
             if (!parse_u32(argv[++i], opt.timeout_ms)) return false;
+        } else if (std::strcmp(arg, "--wake") == 0) {
+            opt.wake = true;
+        } else if (std::strcmp(arg, "--no-barge-in") == 0) {
+            opt.no_barge = true;
+        } else if (std::strcmp(arg, "--wake-keywords") == 0 && i + 1 < argc) {
+            opt.wake_keywords = argv[++i];
+        } else if (std::strcmp(arg, "--wake-src") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opt.wake_src)) return false;
+        } else if (std::strcmp(arg, "--wake-threshold") == 0 && i + 1 < argc) {
+            if (!parse_float(argv[++i], opt.wake_threshold)) return false;
+        } else if (std::strcmp(arg, "--wake-score") == 0 && i + 1 < argc) {
+            if (!parse_float(argv[++i], opt.wake_score)) return false;
+        } else if (std::strcmp(arg, "--wake-cooldown-ms") == 0 && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opt.wake_cooldown_ms)) return false;
         } else {
             std::fprintf(stderr, "doll-dialog: unknown argument %s\n", arg);
             return false;
@@ -60,7 +90,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
     return !opt.sock.empty() && opt.turns > 0;
 }
 
-DialogSpec make_spec() {
+DialogSpec make_spec(const Options& opt);
+Route make_route();
+
+DialogSpec make_spec(const Options& opt) {
     DialogSpec spec;
     spec.persona = "小希";
     spec.max_history = 8;
@@ -68,6 +101,17 @@ DialogSpec make_spec() {
     spec.idle_ns = 60'000'000'000ull;
     spec.watch_ns = 5'000'000'000ull;
     spec.sentence_max = 60;
+    spec.barge_in = !opt.no_barge;
+    if (opt.wake) {
+        spec.wake_src = opt.wake_src;
+        spec.wake_keywords = opt.wake_keywords;
+        if (spec.wake_keywords.empty() && spec.wake_keywords_buf.empty())
+            spec.wake_keywords_buf = "x :x";   // mock/占位；真机路径由 --wake-keywords 给出
+        spec.wake_threshold = opt.wake_threshold;
+        spec.wake_score = opt.wake_score;
+        spec.wake_cooldown_ms = opt.wake_cooldown_ms;
+        spec.wake_route = make_route();
+    }
     return spec;
 }
 
@@ -112,7 +156,7 @@ int main(int argc, char** argv) {
         tally.cv.notify_all();
     });
 
-    auto dialog = dlg::create(*dispatcher, *timer, *ipc, make_spec(), obs);
+    auto dialog = dlg::create(*dispatcher, *timer, *ipc, make_spec(opt), obs);
     auto ai = ai::open_client(*dispatcher, *timer, *ipc, dlg::inbox(*dialog));
 
     PeerId hub = 0;
@@ -128,19 +172,31 @@ int main(int argc, char** argv) {
 
     std::thread loop([&] { disp::run(*dispatcher); });
 
-    const SessionId session = dlg::begin(*dialog, make_route());
-    if (session == 0) {
-        std::fprintf(stderr, "doll-dialog: begin failed\n");
-        disp::stop(*dispatcher);
-        loop.join();
-        return 1;
+    SessionId session = 0;
+    if (opt.wake) {
+        if (!dlg::start_wake(*dialog)) {
+            std::fprintf(stderr, "doll-dialog: start_wake failed\n");
+            dlg::stop(*dialog);
+            ai::stop(*ai);
+            disp::stop(*dispatcher);
+            loop.join();
+            return 1;
+        }
+    } else {
+        session = dlg::begin(*dialog, make_route());
+        if (session == 0) {
+            std::fprintf(stderr, "doll-dialog: begin failed\n");
+            disp::stop(*dispatcher);
+            loop.join();
+            return 1;
+        }
+        if (doll::trace::enabled())
+            std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
     }
-    if (doll::trace::enabled())
-        std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
 
-    // 异步桩：等 asr_open 的 502 建流回执后再放 05 采集，避免开头音频被丢。
-    // 真机模型加载可能很慢（i.MX6ULL 单核约 50s/引擎），等待上限可由环境变量放大（默认 30s）。
-    uint32_t ready_timeout_ms = 30'000;
+    // 异步桩：等建流回执后再放 05 采集，避免开头音频被丢。
+    // 真机模型首次加载可能较慢；等待上限可由环境变量放大（默认 60s）。
+    uint32_t ready_timeout_ms = 60'000;
     if (const char* env = std::getenv("DOLL_DLG_READY_TIMEOUT_MS")) {
         const auto value = std::strtoul(env, nullptr, 10);
         if (value > 0) ready_timeout_ms = static_cast<uint32_t>(value);
@@ -149,15 +205,22 @@ int main(int argc, char** argv) {
         std::chrono::steady_clock::now() + std::chrono::milliseconds(ready_timeout_ms);
     bool asr_ready = false;
     while (std::chrono::steady_clock::now() < ready_deadline) {
-        const auto info = dlg::info(*dialog, session);
-        if (info && info->asr_ready) {
-            asr_ready = true;
-            break;
+        if (opt.wake) {
+            if (dlg::wake_ready(*dialog)) {
+                asr_ready = true;
+                break;
+            }
+        } else {
+            const auto info = dlg::info(*dialog, session);
+            if (info && info->asr_ready) {
+                asr_ready = true;
+                break;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (!asr_ready) {
-        std::fprintf(stderr, "doll-dialog: asr_open not ready\n");
+        std::fprintf(stderr, "doll-dialog: %s not ready\n", opt.wake ? "wake" : "asr_open");
         dlg::stop(*dialog);
         ai::stop(*ai);
         disp::stop(*dispatcher);
@@ -178,9 +241,24 @@ int main(int argc, char** argv) {
         // 真 LLM 回复会被切成多句串行合成；等 TTS 队列排空再收尾，不能只等 10s。
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (std::chrono::steady_clock::now() < deadline) {
-            const auto info = dlg::info(*dialog, session);
-            if (!info || info->state == kDlgListening || info->state == kDlgIdle) break;
+            if (!dlg::busy(*dialog)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // TTS 队列空只代表 PCM 已上环；411 回执静默后才停 05，避免尾音被截。
+        const auto drain_start = std::chrono::steady_clock::now();
+        const auto drain_deadline = drain_start + std::chrono::seconds(10);
+        auto last_acks = dlg::playback_acks(*dialog);
+        auto last_progress = drain_start;
+        while (std::chrono::steady_clock::now() < drain_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto now = std::chrono::steady_clock::now();
+            const auto acks = dlg::playback_acks(*dialog);
+            if (acks != last_acks) {
+                last_acks = acks;
+                last_progress = now;
+            } else if (now - last_progress > std::chrono::milliseconds(500)) {
+                break;
+            }
         }
     }
 
@@ -192,7 +270,7 @@ int main(int argc, char** argv) {
     ipc::notify(*ipc, hub, std::move(bye));
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    dlg::end(*dialog, session, int32_t(DlgErr::kOk));
+    if (!opt.wake) dlg::end(*dialog, session, int32_t(DlgErr::kOk));
     dlg::stop(*dialog);
     ai::stop(*ai);
     disp::stop(*dispatcher);

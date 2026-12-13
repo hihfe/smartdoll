@@ -46,7 +46,8 @@ constexpr uint8_t kHttpStream = 3;   // 连接形：HTTP/1.1 客户端（明文�
 
 struct NetText {              // kTypeNetText 负载
     ConnId      conn;
-    std::string chunk;        // UTF-8 文本段：按到达切段，断句归 06（按行/SSE 自己拼）
+    std::string chunk;        // 原始文本字节段：可能切在 UTF-8 中间；02 RPC 用 base64 承载，
+                              // 06 按行/SSE 自己拼完整后再解析
 };
 
 // ===== 终端消息契约（voice 不入消息事件，走数据面） =====

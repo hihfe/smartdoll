@@ -37,6 +37,8 @@ struct Options {
     std::string sock;
     std::string in = "data/hello.wav";
     std::string out = "out/reply.wav";
+    std::string pcm_in;
+    std::string pcm_out;
     std::string engine = "mock";
     std::string reply = "你好，我是小希。";
     std::string asr_dir;
@@ -48,6 +50,15 @@ struct Options {
     uint16_t terminal_port = 0;
     uint32_t period_ms = 20;
     uint32_t capture_gap_ms = 5000;
+    bool     wake = false;
+    bool     wake_mock = false;
+    bool     no_barge = false;
+    std::string kws_dir;
+    std::string kws_keywords;
+    float    kws_threshold = 0.25f;
+    float    kws_score = 1.0f;
+    uint32_t kws_cooldown_ms = 1500;
+    uint32_t wake_src = 1001;
 };
 
 struct ChildSlot {
@@ -63,7 +74,11 @@ void print_usage() {
                  "usage: doll-hub --in <wav> --out <wav> [--engine mock|real] "
                  "[--reply <text>] [--turns N] [--sock <uds>] [--timeout S]\n"
                  "               [--asr-dir <dir>] [--tts-dir <dir>] [--period-ms N]\n"
+                 "               [--alsa] [--pcm-in <dev>] [--pcm-out <dev>] [--no-barge-in]\n"
                  "               [--llm-url <url>] [--llm-model <name>] [--terminal-port <port>]\n"
+                 "               [--wake [--wake-mock]] [--kws-dir <dir>] [--kws-keywords <file>]\n"
+                 "               [--kws-threshold <f>] [--kws-score <f>] [--kws-cooldown-ms N]\n"
+                 "               [--wake-src N]\n"
                  "env:  DOLL_LLM_API_KEY（透传给 doll-ai；反代注入时可缺省）\n");
 }
 
@@ -73,6 +88,15 @@ bool parse_u32(const char* text, uint32_t& out) {
     const unsigned long value = std::strtoul(text, &end, 10);
     if (end == text || *end != '\0') return false;
     out = uint32_t(value);
+    return true;
+}
+
+bool parse_float(const char* text, float& out) {
+    if (text == nullptr || *text == '\0') return false;
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0') return false;
+    out = value;
     return true;
 }
 
@@ -94,6 +118,17 @@ bool parse_args(int argc, char** argv, Options& opt) {
             const char* v = next(arg);
             if (!v) return false;
             opt.out = v;
+        } else if (std::strcmp(arg, "--alsa") == 0) {
+            opt.pcm_in = opt.pcm_in.empty() ? "default" : opt.pcm_in;
+            opt.pcm_out = opt.pcm_out.empty() ? "default" : opt.pcm_out;
+        } else if (std::strcmp(arg, "--pcm-in") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.pcm_in = v;
+        } else if (std::strcmp(arg, "--pcm-out") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.pcm_out = v;
         } else if (std::strcmp(arg, "--engine") == 0) {
             const char* v = next(arg);
             if (!v) return false;
@@ -139,6 +174,33 @@ bool parse_args(int argc, char** argv, Options& opt) {
         } else if (std::strcmp(arg, "--capture-gap-ms") == 0) {
             const char* v = next(arg);
             if (!v || !parse_u32(v, opt.capture_gap_ms)) return false;
+        } else if (std::strcmp(arg, "--wake") == 0) {
+            opt.wake = true;
+        } else if (std::strcmp(arg, "--no-barge-in") == 0) {
+            opt.no_barge = true;
+        } else if (std::strcmp(arg, "--wake-mock") == 0) {
+            opt.wake = true;
+            opt.wake_mock = true;
+        } else if (std::strcmp(arg, "--kws-dir") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.kws_dir = v;
+        } else if (std::strcmp(arg, "--kws-keywords") == 0) {
+            const char* v = next(arg);
+            if (!v) return false;
+            opt.kws_keywords = v;
+        } else if (std::strcmp(arg, "--kws-threshold") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_float(v, opt.kws_threshold)) return false;
+        } else if (std::strcmp(arg, "--kws-score") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_float(v, opt.kws_score)) return false;
+        } else if (std::strcmp(arg, "--kws-cooldown-ms") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.kws_cooldown_ms)) return false;
+        } else if (std::strcmp(arg, "--wake-src") == 0) {
+            const char* v = next(arg);
+            if (!v || !parse_u32(v, opt.wake_src)) return false;
         } else if (std::strcmp(arg, "--once") == 0) {
             // 兼容验收命令：本实现本就单次运行后退出。
         } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
@@ -289,11 +351,20 @@ int main(int argc, char** argv) {
     };
 
     std::map<uint8_t, ChildSlot> children;
-    children[relay::kRoleStio] = ChildSlot{
-        bin("DOLL_STIO_BIN", "doll-stio"),
-        {"--sock", opt.sock, "--in", opt.in, "--out", opt.out, "--period-ms",
-         std::to_string(opt.period_ms), "--gap-ms", std::to_string(opt.capture_gap_ms)},
-        std::nullopt, std::nullopt, -1};
+    std::vector<std::string> stio_args{
+        "--sock", opt.sock, "--in", opt.in, "--out", opt.out, "--period-ms",
+        std::to_string(opt.period_ms), "--gap-ms", std::to_string(opt.capture_gap_ms)};
+    if (!opt.pcm_in.empty()) {
+        stio_args.push_back("--pcm-in");
+        stio_args.push_back(opt.pcm_in);
+    }
+    if (!opt.pcm_out.empty()) {
+        stio_args.push_back("--pcm-out");
+        stio_args.push_back(opt.pcm_out);
+    }
+    children[relay::kRoleStio] =
+        ChildSlot{bin("DOLL_STIO_BIN", "doll-stio"), std::move(stio_args), std::nullopt,
+                  std::nullopt, -1};
     std::vector<std::string> ai_args{"--sock", opt.sock, "--engine", opt.engine};
     if (!opt.asr_dir.empty()) {
         ai_args.push_back("--asr-dir");
@@ -311,6 +382,20 @@ int main(int argc, char** argv) {
         ai_args.push_back("--llm-model");
         ai_args.push_back(opt.llm_model);
     }
+    if (opt.wake) ai_args.push_back("--wake");
+    if (opt.wake_mock) ai_args.push_back("--wake-mock");
+    if (!opt.kws_dir.empty()) {
+        ai_args.push_back("--kws-dir");
+        ai_args.push_back(opt.kws_dir);
+    }
+    if (!opt.kws_keywords.empty()) {
+        ai_args.push_back("--kws-keywords");
+        ai_args.push_back(opt.kws_keywords);
+    }
+    ai_args.push_back("--kws-threshold");
+    ai_args.push_back(std::to_string(opt.kws_threshold));
+    ai_args.push_back("--kws-score");
+    ai_args.push_back(std::to_string(opt.kws_score));
     if (opt.llm_url.empty()) ai_args.push_back("--llm-mock");
     children[relay::kRoleAi] =
         ChildSlot{bin("DOLL_AI_BIN", "doll-ai"), ai_args, std::nullopt, std::nullopt, -1};
@@ -327,11 +412,27 @@ int main(int argc, char** argv) {
     }
     children[relay::kRoleNet] =
         ChildSlot{bin("DOLL_NET_BIN", "doll-net"), net_args, std::nullopt, std::nullopt, -1};
-    children[relay::kRoleDlg] = ChildSlot{
-        bin("DOLL_DLG_BIN", "doll-dialog"),
-        {"--sock", opt.sock, "--turns", std::to_string(opt.turns), "--timeout-ms",
-         std::to_string(opt.timeout_s * 1000u)},
-        std::nullopt, std::nullopt, -1};
+    std::vector<std::string> dlg_args{"--sock", opt.sock, "--turns",
+                                      std::to_string(opt.turns), "--timeout-ms",
+                                      std::to_string(opt.timeout_s * 1000u)};
+    if (opt.no_barge) dlg_args.push_back("--no-barge-in");
+    if (opt.wake) {
+        dlg_args.push_back("--wake");
+        if (!opt.kws_keywords.empty()) {
+            dlg_args.push_back("--wake-keywords");
+            dlg_args.push_back(opt.kws_keywords);
+        }
+        dlg_args.push_back("--wake-threshold");
+        dlg_args.push_back(std::to_string(opt.kws_threshold));
+        dlg_args.push_back("--wake-score");
+        dlg_args.push_back(std::to_string(opt.kws_score));
+        dlg_args.push_back("--wake-cooldown-ms");
+        dlg_args.push_back(std::to_string(opt.kws_cooldown_ms));
+        dlg_args.push_back("--wake-src");
+        dlg_args.push_back(std::to_string(opt.wake_src));
+    }
+    children[relay::kRoleDlg] =
+        ChildSlot{bin("DOLL_DLG_BIN", "doll-dialog"), dlg_args, std::nullopt, std::nullopt, -1};
 
     ipc::listen(*ipc, opt.sock, router.inbox());
     router.set_bound_hook([&](uint8_t role, PeerId peer) {

@@ -1,11 +1,12 @@
 build/
+build-arm64/
 .cache/
 compile_commands.json
 vendor/sherpa/lib/
-vendor/sherpa/lib-armv7/
+vendor/sherpa/lib-aarch64/
 vendor/sherpa/models/
+vendor/caddy/
 out/
 Testing/
 build-asan/
-sysroot/
-build-arm/
+sysroot-aarch64/

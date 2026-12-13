@@ -98,6 +98,42 @@ std::expected<RpcCall, int32_t> parse_asr_open_call(const Json& parsed) {
     return call;
 }
 
+std::expected<RpcCall, int32_t> parse_kws_open_call(const Json& parsed) {
+    RpcCall call;
+    call.op = RpcOp::kKwsOpen;
+    const auto src = read_u32(parsed, "src");
+    const auto events = read_u32(parsed, "events");
+    const auto fmt = parsed.find("fmt");
+    if (!src || *src == 0 || !events || *events == 0)
+        return std::unexpected(int32_t(AiErr::kRejected));
+    if (fmt == parsed.end() || !fmt->is_object())
+        return std::unexpected(int32_t(AiErr::kRejected));
+    const auto format = parse_format(*fmt);
+    if (!format) return std::unexpected(int32_t(AiErr::kRejected));
+    call.kws.src = *src;
+    call.kws.fmt = *format;
+    call.kws.keywords = read_str(parsed, "keywords").value_or("");
+    call.kws.keywords_buf = read_str(parsed, "keywords_buf").value_or("");
+    if (call.kws.keywords.empty() && call.kws.keywords_buf.empty())
+        return std::unexpected(int32_t(AiErr::kRejected));
+    const auto threshold = parsed.find("threshold");
+    if (threshold != parsed.end()) {
+        if (!threshold->is_number()) return std::unexpected(int32_t(AiErr::kRejected));
+        call.kws.threshold = threshold->get<float>();
+        if (!std::isfinite(call.kws.threshold)) return std::unexpected(int32_t(AiErr::kRejected));
+    }
+    const auto score = parsed.find("score");
+    if (score != parsed.end()) {
+        if (!score->is_number()) return std::unexpected(int32_t(AiErr::kRejected));
+        call.kws.score = score->get<float>();
+        if (!std::isfinite(call.kws.score)) return std::unexpected(int32_t(AiErr::kRejected));
+    }
+    call.kws.cooldown_ms = read_u32(parsed, "cooldown_ms").value_or(1500);
+    call.events = *events;
+    call.hint = read_u64(parsed, "hint").value_or(0);
+    return call;
+}
+
 std::expected<RpcCall, int32_t> parse_llm_call(const Json& parsed) {
     RpcCall call;
     call.op = RpcOp::kLlm;
@@ -153,6 +189,7 @@ const EventDef* event_def_of(EventType type) {
         case kTypeSpeechEnd:    return &kTypeSpeechEnd;
         case kTypeAsrFinal:     return &kTypeAsrFinal;
         case kTypeAsrPartial:   return &kTypeAsrPartial;
+        case kTypeWakeHit:      return &kTypeWakeHit;
         case kTypeLlmDelta:     return &kTypeLlmDelta;
         case kTypeLlmDone:      return &kTypeLlmDone;
         case kTypeTtsBegin:     return &kTypeTtsBegin;
@@ -180,6 +217,13 @@ std::expected<void, int32_t> fill_event_payload(Json& body, const Event& ev) {
         body["seg_seq"] = result->seg_seq;
         body["text"] = result->text;
         body["confidence"] = result->confidence;
+        return {};
+    }
+    if (ev.type == kTypeWakeHit) {
+        const auto* hit = std::any_cast<WakeHit>(&ev.payload);
+        if (!hit) return std::unexpected(int32_t(AiErr::kBadStream));
+        body["keyword"] = hit->keyword;
+        body["score"] = hit->score;
         return {};
     }
     if (ev.type == kTypeLlmDelta) {
@@ -242,6 +286,15 @@ std::expected<std::any, int32_t> decode_event_payload(EventType type, const Json
         }
         return std::any(AsrResult{*task, *seg_seq, *text, score, timestamp_ns});
     }
+    if (type == kTypeWakeHit) {
+        const auto keyword = read_str(parsed, "keyword");
+        if (!keyword) return std::unexpected(int32_t(AiErr::kBadStream));
+        float score = 0.0f;
+        if (const auto it = parsed.find("score"); it != parsed.end() && it->is_number())
+            score = it->get<float>();
+        if (!std::isfinite(score)) return std::unexpected(int32_t(AiErr::kBadStream));
+        return std::any(WakeHit{*keyword, score, timestamp_ns});
+    }
     if (type == kTypeLlmDelta) {
         const auto task = read_u64(parsed, "task");
         const auto text = read_str(parsed, "text");
@@ -287,6 +340,7 @@ std::expected<RpcCall, int32_t> parse_rpc_call(std::string_view request_body) {
     if (!op) return std::unexpected(int32_t(AiErr::kRejected));
     std::expected<RpcCall, int32_t> call = std::unexpected(int32_t(AiErr::kRejected));
     if (*op == "asr_open") call = parse_asr_open_call(parsed);
+    else if (*op == "kws_open") call = parse_kws_open_call(parsed);
     else if (*op == "llm") call = parse_llm_call(parsed);
     else if (*op == "tts") call = parse_tts_call(parsed);
     else if (*op == "cancel") call = parse_cancel_call(parsed);

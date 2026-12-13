@@ -15,6 +15,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <alsa/asoundlib.h>
+
 #include <climits>
 #include <condition_variable>
 #include <cstdio>
@@ -58,6 +60,8 @@ struct Options {
     std::string sock;
     std::string in;
     std::string out;
+    std::string pcm_in;      // 非空 = 采集走 ALSA PCM；空 = 走 WAV 壳
+    std::string pcm_out;     // 非空 = 播放走 ALSA PCM；空 = 走 WAV 壳
     int period_ms = kDefaultPeriodMs;
     int gap_ms = 5000;                 // 采集回卷前的静音时长（demo 多轮）
 };
@@ -86,7 +90,8 @@ struct Runtime {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: doll-stio --sock <uds> --in <wav> --out <wav> "
+                 "usage: doll-stio --sock <uds> "
+                 "(--in <wav> --out <wav> | --alsa | --pcm-in <dev> | --pcm-out <dev>) "
                  "[--period-ms <ms>] [--gap-ms <ms>]\n");
     return 2;
 }
@@ -100,6 +105,13 @@ bool parse_args(int argc, char** argv, Options* out) {
             out->in = argv[++i];
         } else if (std::strcmp(arg, "--out") == 0 && i + 1 < argc) {
             out->out = argv[++i];
+        } else if (std::strcmp(arg, "--alsa") == 0) {
+            out->pcm_in = out->pcm_in.empty() ? "default" : out->pcm_in;
+            out->pcm_out = out->pcm_out.empty() ? "default" : out->pcm_out;
+        } else if (std::strcmp(arg, "--pcm-in") == 0 && i + 1 < argc) {
+            out->pcm_in = argv[++i];
+        } else if (std::strcmp(arg, "--pcm-out") == 0 && i + 1 < argc) {
+            out->pcm_out = argv[++i];
         } else if (std::strcmp(arg, "--period-ms") == 0 && i + 1 < argc) {
             errno = 0;
             char* end = nullptr;
@@ -117,7 +129,10 @@ bool parse_args(int argc, char** argv, Options* out) {
             return false;
         }
     }
-    return !out->sock.empty() && !out->in.empty() && !out->out.empty();
+    if (out->sock.empty()) return false;
+    if (out->pcm_in.empty() && out->in.empty()) return false;
+    if (out->pcm_out.empty() && out->out.empty()) return false;
+    return true;
 }
 
 bool env_fd(const char* name, int* out) {
@@ -139,8 +154,82 @@ AudioFormat stream_format(uint32_t period_frames) {
     return AudioFormat{kSampleRate, kChannels, kBits, period_frames};
 }
 
-void handle_notify(Runtime& rt, const Event& ev, const std::string& in_path,
-                   const std::string& out_path, uint32_t period_frames, uint32_t gap_ms) {
+const char* env_or(const char* name, const char* fallback) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? value : fallback;
+}
+
+bool set_mixer_enum(const char* card, const char* control, const char* value) {
+    snd_mixer_t* mixer = nullptr;
+    if (snd_mixer_open(&mixer, 0) < 0) return false;
+    bool ok = false;
+    if (snd_mixer_attach(mixer, card) == 0 &&
+        snd_mixer_selem_register(mixer, nullptr, nullptr) == 0 &&
+        snd_mixer_load(mixer) == 0) {
+        snd_mixer_selem_id_t* id = nullptr;
+        snd_mixer_selem_id_alloca(&id);
+        snd_mixer_selem_id_set_name(id, control);
+        snd_mixer_selem_id_set_index(id, 0);
+        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id)) {
+            int chosen = -1;
+            const int count = snd_mixer_selem_get_enum_items(elem);
+            for (int i = 0; i < count; ++i) {
+                char item[64] = {};
+                if (snd_mixer_selem_get_enum_item_name(elem, unsigned(i), sizeof(item), item) ==
+                        0 &&
+                    std::strcmp(item, value) == 0) {
+                    chosen = i;
+                    break;
+                }
+            }
+            if (chosen >= 0) {
+                ok = snd_mixer_selem_set_enum_item(elem, SND_MIXER_SCHN_FRONT_LEFT,
+                                                   unsigned(chosen)) == 0;
+            }
+        }
+    }
+    snd_mixer_close(mixer);
+    return ok;
+}
+
+bool set_mixer_playback_max(const char* card, const char* control) {
+    snd_mixer_t* mixer = nullptr;
+    if (snd_mixer_open(&mixer, 0) < 0) return false;
+    bool ok = false;
+    if (snd_mixer_attach(mixer, card) == 0 &&
+        snd_mixer_selem_register(mixer, nullptr, nullptr) == 0 &&
+        snd_mixer_load(mixer) == 0) {
+        snd_mixer_selem_id_t* id = nullptr;
+        snd_mixer_selem_id_alloca(&id);
+        snd_mixer_selem_id_set_name(id, control);
+        snd_mixer_selem_id_set_index(id, 0);
+        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id);
+            elem != nullptr && snd_mixer_selem_has_playback_volume(elem)) {
+            long min = 0;
+            long max = 0;
+            if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) == 0)
+                ok = snd_mixer_selem_set_playback_volume_all(elem, max) == 0;
+        }
+    }
+    snd_mixer_close(mixer);
+    return ok;
+}
+
+void setup_alsa_mixer(const Options& opt) {
+    const char* card = env_or("DOLL_ALSA_CARD", "hw:0");
+    if (!opt.pcm_out.empty()) {
+        (void)set_mixer_enum(card, "Playback Path",
+                             env_or("DOLL_ALSA_PLAYBACK_PATH", "HP"));
+        (void)set_mixer_playback_max(card, "Master");
+    }
+    if (!opt.pcm_in.empty()) {
+        (void)set_mixer_enum(card, "Capture MIC Path",
+                             env_or("DOLL_ALSA_CAPTURE_PATH", "Main Mic"));
+    }
+}
+
+void handle_notify(Runtime& rt, const Event& ev, const Options& opt,
+                   uint32_t period_frames) {
     const auto* view = std::any_cast<IpcMessageView>(&ev.payload);
     if (!view) return;
 
@@ -163,10 +252,20 @@ void handle_notify(Runtime& rt, const Event& ev, const std::string& in_path,
         std::lock_guard lk(rt.mu);
         if (rt.running || rt.stop) return;
 
-        auto factory = doll::audio::make_wav_factory(in_path, out_path, gap_ms);
+        setup_alsa_mixer(opt);
+        auto wav_factory =
+            doll::audio::make_wav_factory(opt.in, opt.out, uint32_t(opt.gap_ms));
+        auto alsa_factory = stio::default_pcm_factory();
+        PcmFactory factory = [wav_factory, alsa_factory, &opt](const StreamSpec& spec) {
+            const bool use_alsa =
+                spec.dir == kCapture ? !opt.pcm_in.empty() : !opt.pcm_out.empty();
+            return use_alsa ? alsa_factory(spec) : wav_factory(spec);
+        };
         const AudioFormat fmt = stream_format(period_frames);
-        const StreamSpec capture{kCapture, in_path, fmt};
-        const StreamSpec playback{kPlayback, out_path, fmt};
+        const std::string capture_pcm = opt.pcm_in.empty() ? opt.in : opt.pcm_in;
+        const std::string playback_pcm = opt.pcm_out.empty() ? opt.out : opt.pcm_out;
+        const StreamSpec capture{kCapture, capture_pcm, fmt};
+        const StreamSpec playback{kPlayback, playback_pcm, fmt};
 
         const DeviceId cap = stio::attach(*rt.io, capture, rt.events, rt.hub, factory);
         const DeviceId play = stio::attach(*rt.io, playback, rt.events, rt.hub, factory);
@@ -185,10 +284,9 @@ void handle_notify(Runtime& rt, const Event& ev, const std::string& in_path,
     }
 }
 
-void on_event(Runtime& rt, const Event& ev, const std::string& in_path,
-              const std::string& out_path, uint32_t period_frames, uint32_t gap_ms) {
+void on_event(Runtime& rt, const Event& ev, const Options& opt, uint32_t period_frames) {
     if (ev.type == kTypeIpcNotify) {
-        handle_notify(rt, ev, in_path, out_path, period_frames, gap_ms);
+        handle_notify(rt, ev, opt, period_frames);
         return;
     }
     if (ev.type == kTypeIpcBroken) {
@@ -239,9 +337,8 @@ int main(int argc, char** argv) {
 
     rt.io = stio::create(*dispatcher, *ipc_ep);
     const uint32_t period_frames = period_frames_of(opt.period_ms);
-    rt.events = disp::open_pipe(*dispatcher, [&rt, in = opt.in, out = opt.out, period_frames,
-                                              gap_ms = uint32_t(opt.gap_ms)](const Event& ev) {
-        on_event(rt, ev, in, out, period_frames, gap_ms);
+    rt.events = disp::open_pipe(*dispatcher, [&rt, &opt, period_frames](const Event& ev) {
+        on_event(rt, ev, opt, period_frames);
     });
 
     PeerId hub = 0;

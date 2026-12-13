@@ -1,0 +1,84 @@
+#!/bin/sh
+# 示例 Buildroot init 脚本：安装到 /etc/init.d/S99doll-llm-proxy。
+# 反代包默认落 /opt/doll/llm-proxy；环境文件默认 /etc/doll-llm-proxy.env。
+# 注意：doll-hub 启动时不要带 DOLL_LLM_API_KEY；key 只给本服务。
+
+DAEMON="${DOLL_LLM_PROXY_DAEMON:-/opt/doll/llm-proxy/bin/run_llm_proxy.sh}"
+ENV_FILE="${DOLL_LLM_PROXY_ENV:-/etc/doll-llm-proxy.env}"
+PIDFILE="${DOLL_LLM_PROXY_PIDFILE:-/var/run/doll-llm-proxy.pid}"
+LOGFILE="${DOLL_LLM_PROXY_LOG:-/var/log/doll-llm-proxy.log}"
+
+running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+start() {
+    if running; then
+        echo "doll-llm-proxy already running ($(cat "$PIDFILE"))"
+        return 0
+    fi
+    [ -x "$DAEMON" ] || {
+        echo "doll-llm-proxy: daemon not executable: $DAEMON" >&2
+        return 1
+    }
+    if [ -r "$ENV_FILE" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$ENV_FILE"
+        set +a
+    else
+        echo "doll-llm-proxy: env file missing: $ENV_FILE" >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$LOGFILE")"
+    nohup "$DAEMON" >>"$LOGFILE" 2>&1 &
+    echo $! >"$PIDFILE"
+    sleep 1
+    if ! running; then
+        echo "doll-llm-proxy: failed to start; see $LOGFILE" >&2
+        rm -f "$PIDFILE"
+        return 1
+    fi
+    echo "doll-llm-proxy started ($(cat "$PIDFILE"))"
+}
+
+stop() {
+    if ! running; then
+        rm -f "$PIDFILE"
+        echo "doll-llm-proxy not running"
+        return 0
+    fi
+    pid="$(cat "$PIDFILE")"
+    kill -TERM "$pid" 2>/dev/null || true
+    n=0
+    while [ "$n" -lt 5 ] && kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        n=$((n + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+    echo "doll-llm-proxy stopped"
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) stop; start ;;
+    status)
+        if running; then
+            echo "doll-llm-proxy running ($(cat "$PIDFILE"))"
+        else
+            echo "doll-llm-proxy stopped"
+            exit 1
+        fi
+        ;;
+    *)
+        echo "usage: $0 {start|stop|restart|reload|status}" >&2
+        exit 1
+        ;;
+esac

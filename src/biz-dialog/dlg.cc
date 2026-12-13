@@ -69,12 +69,14 @@ struct DialogSession {
     uint32_t    mic_seq = 0;
     bool        turn_active = false;
     bool        llm_done = false;
+    uint64_t    asr_guard_until = 0;   // TTS 结束后的回声保护窗
     TurnTiming  timing;
 };
 
 DialogSession* find_by_id(Dialog&, SessionId);
 DialogSession* find_by_task(Dialog&, TaskId);
 void end_internal(Dialog&, SessionId, int32_t);
+SessionId begin_locked(Dialog&, const Route&);   // 调用方已持 g.mu
 
 }  // namespace
 
@@ -188,6 +190,9 @@ public:
     DialogSpec  spec;
     std::map<SessionId, DialogSession> sessions;
     SessionId   next_id = 1;
+    TaskId      kws = 0;          // 常驻唤醒流任务（0 = 未开）
+    bool        kws_ready = false;
+    uint32_t    wake_seq = 0;     // 唤醒流块序号（KWS 不校验，仅占位）
     std::atomic<bool> live{true};
     std::mutex  mu;
     std::atomic<uint64_t> drops{0};
@@ -351,6 +356,22 @@ std::vector<std::byte> asr_block(Dialog& g, DialogSession& s,
     return tag_payload(g, relay::kRoleAi, body);
 }
 
+// 上行：空闲麦克风 → 唤醒流（src = wake_src，与 asr_src 分流）。
+std::vector<std::byte> wake_block(Dialog& g, std::span<const std::byte> pcm) {
+    VoiceBlockHeader header{};
+    header.peer = g.spec.wake_src;
+    header.meta.sample_rate = g.spec.wake_route.fmt.sample_rate;
+    header.meta.channels = g.spec.wake_route.fmt.channels;
+    header.meta.bits_per_sample = g.spec.wake_route.fmt.bits_per_sample;
+    header.meta.sequence = g.wake_seq;
+    header.meta.is_final = 0;
+    header.pcm_len = uint32_t(pcm.size());
+    std::vector<std::byte> body(sizeof(header) + pcm.size());
+    std::memcpy(body.data(), &header, sizeof header);
+    if (!pcm.empty()) std::memcpy(body.data() + sizeof(header), pcm.data(), pcm.size());
+    return tag_payload(g, relay::kRoleAi, body);
+}
+
 bool looks_like_voice(std::span<const std::byte> payload) {
     if (payload.size() < sizeof(VoiceBlockHeader)) return false;
     VoiceBlockHeader header{};
@@ -432,6 +453,7 @@ void begin_turn(Dialog& g, DialogSession& s, std::string heard) {
 }
 
 void barge_in(Dialog& g, DialogSession& s) {
+    if (!s.spec.barge_in) return;
     if (s.state != kDlgThinking && s.state != kDlgSpeaking) return;
     archive_turn(g, s, int32_t(DlgErr::kInterrupted));
     cancel_task(g, s.llm);
@@ -480,11 +502,17 @@ void on_data_block(Dialog& g, const Event& ev) {
             write_to_hub(g, out);
         }
     } else {
-        for (auto& [id, session] : g.sessions) {
-            (void)id;
-            if (!session.asr_ready || session.asr == 0) continue;
-            const auto out = asr_block(g, session, payload);
-            if (write_to_hub(g, out)) ++session.mic_seq;   // 写成功才推进 seq，丢拍不造跳号
+        // 空闲（无会话）且唤醒已开：麦克风转 KWS；有会话：转 ASR（未建流则丢弃）。
+        if (g.sessions.empty() && g.kws != 0) {
+            const auto out = wake_block(g, payload);
+            if (write_to_hub(g, out)) ++g.wake_seq;
+        } else {
+            for (auto& [id, session] : g.sessions) {
+                (void)id;
+                if (!session.asr_ready || session.asr == 0) continue;
+                const auto out = asr_block(g, session, payload);
+                if (write_to_hub(g, out)) ++session.mic_seq;   // 写成功才推进 seq，丢拍不造跳号
+            }
         }
     }
     ipc::release(g.ipc, view);
@@ -492,20 +520,37 @@ void on_data_block(Dialog& g, const Event& ev) {
 
 void on_asr_open_ack(Dialog& g, const Event& ev) {
     const TaskId task = std::any_cast<TaskId>(ev.payload);
+    if (task == g.kws) {
+        g.kws_ready = true;
+        return;
+    }
     DialogSession* s = find_by_task(g, task);
     if (s != nullptr && s->asr == task) {
         s->asr_ready = true;
-        // 建流完成才起空闲钟：真机模型加载慢（单核板可达分钟级）不应被判空闲超时。
+        // 建流完成才起空闲钟：真机模型加载慢（可达分钟级）不应被判空闲超时。
         arm_idle(g, *s);
     }
+}
+
+void on_wake_hit(Dialog& g, const Event& ev) {
+    const auto& hit = std::any_cast<const WakeHit&>(ev.payload);
+    if (!g.kws_ready || !g.sessions.empty()) return;   // 会话内不再唤醒
+    const SessionId id = begin_locked(g, g.spec.wake_route);
+    if (id != 0 && doll::trace::enabled())
+        doll::trace::markf("dlg", "wake_hit", doll::trace::now_ns(), hit.t_ns,
+                           "keyword=%s score=%.3f", hit.keyword.c_str(), hit.score);
 }
 
 void on_asr_final(Dialog& g, const Event& ev) {
     const auto& result = std::any_cast<const AsrResult&>(ev.payload);
     DialogSession* s = find_by_task(g, result.task);
     if (s == nullptr || s->asr != result.task) return;
+    if (clock_ns() < s->asr_guard_until) return;
     if (result.text.empty()) return;
-    if (s->state == kDlgSpeaking || s->state == kDlgThinking) barge_in(g, *s);
+    if (s->state == kDlgSpeaking || s->state == kDlgThinking) {
+        if (!s->spec.barge_in) return;
+        barge_in(g, *s);
+    }
     begin_turn(g, *s, result.text);
 }
 
@@ -579,6 +624,7 @@ void on_tts_done(Dialog& g, const Event& ev) {
     s->tts.erase(task);
     if (!s->tts.empty()) return;
     s->timing.tts_done = doll::trace::now_ns();
+    s->asr_guard_until = s->spec.barge_in ? 0 : clock_ns() + 500'000'000ull;
     if (doll::trace::enabled()) {
         const uint64_t since =
             s->timing.has_tts_pcm ? s->timing.tts_pcm : s->timing.tts_begin;
@@ -599,6 +645,13 @@ void on_tts_done(Dialog& g, const Event& ev) {
 void on_ai_error(Dialog& g, const Event& ev) {
     const auto& error = std::any_cast<const AiErrorInfo&>(ev.payload);
     if (error.task == 0) return;   // 建单失败：门面返回 0 的路径已处置
+    if (g.kws != 0 && error.task == g.kws) {   // 唤醒流故障：关唤醒，保留显式会话能力
+        g.kws = 0;
+        g.kws_ready = false;
+        doll::log::markf("dlg", "wake_disabled", "task=%llu err=%d",
+                         (unsigned long long)error.task, int(error.err));
+        return;
+    }
     for (auto& [id, s] : g.sessions) {
         (void)id;
         if (s.asr == error.task) {
@@ -626,8 +679,13 @@ void on_speech_begin(Dialog& g, const Event& ev) {
     const auto& seg = std::any_cast<const SpeechSeg&>(ev.payload);
     DialogSession* s = find_by_task(g, seg.task);
     if (s == nullptr) return;
-    if (s->state == kDlgThinking || s->state == kDlgSpeaking) barge_in(g, *s);
-    else disarm(g, s->idle);
+    if (clock_ns() < s->asr_guard_until) return;
+    if (s->state == kDlgThinking || s->state == kDlgSpeaking) {
+        if (!s->spec.barge_in) return;
+        barge_in(g, *s);
+    } else {
+        disarm(g, s->idle);
+    }
     s->timing = TurnTiming{};
     s->timing.turn = s->turn_seq;
     s->timing.speech_begin = doll::trace::now_ns();
@@ -714,6 +772,8 @@ Dialog::~Dialog() {
 void Dialog::shutdown() {
     if (!live.exchange(false, std::memory_order_acq_rel)) return;
     std::lock_guard lk(mu);
+    cancel_task(*this, kws);
+    kws_ready = false;
     for (auto& [id, s] : sessions) {
         (void)id;
         if (s.turn_active) archive_turn(*this, s, int32_t(DlgErr::kBroken));
@@ -737,6 +797,7 @@ void Dialog::on_event(const Event& ev) {
         {kTypeSpeechBegin,        [&](const Event& e) { on_speech_begin(*this, e); }},
         {kTypeSpeechEnd,          [&](const Event& e) { on_speech_end(*this, e); }},
         {kTypeAiOpenAck,          [&](const Event& e) { on_asr_open_ack(*this, e); }},
+        {kTypeWakeHit,            [&](const Event& e) { on_wake_hit(*this, e); }},
         {kTypeAsrFinal,           [&](const Event& e) { on_asr_final(*this, e); }},
         {kTypeLlmDelta,           [&](const Event& e) { on_llm_delta(*this, e); }},
         {kTypeLlmDone,            [&](const Event& e) { on_llm_done(*this, e); }},
@@ -804,6 +865,7 @@ namespace {
 
 uint32_t pick_asr_src(const Dialog& g, uint32_t base, SessionId id) {
     const auto used = [&](uint32_t value) {
+        if (g.spec.wake_src != 0 && value == g.spec.wake_src) return true;
         for (const auto& [other, s] : g.sessions) {
             (void)other;
             if (s.asr_src == value) return true;
@@ -817,10 +879,7 @@ uint32_t pick_asr_src(const Dialog& g, uint32_t base, SessionId id) {
     return candidate;
 }
 
-}  // namespace
-
-SessionId begin(Dialog& g, const Route& route) {
-    std::lock_guard lk(g.mu);
+SessionId begin_locked(Dialog& g, const Route& route) {
     if (!g.live.load(std::memory_order_acquire) || g.ai == nullptr) return 0;
 
     DialogSession s;
@@ -848,6 +907,32 @@ SessionId begin(Dialog& g, const Route& route) {
     return s.id;
 }
 
+}  // namespace
+
+SessionId begin(Dialog& g, const Route& route) {
+    std::lock_guard lk(g.mu);
+    return begin_locked(g, route);
+}
+
+bool start_wake(Dialog& g) {
+    std::lock_guard lk(g.mu);
+    if (!g.live.load(std::memory_order_acquire) || g.ai == nullptr || g.spec.wake_src == 0)
+        return false;
+    if (g.kws != 0) return true;
+
+    KwsSpec spec{};
+    spec.src = g.spec.wake_src;
+    spec.fmt = g.spec.wake_route.fmt;
+    spec.keywords = g.spec.wake_keywords;
+    spec.keywords_buf = g.spec.wake_keywords_buf;
+    spec.threshold = g.spec.wake_threshold;
+    spec.score = g.spec.wake_score;
+    spec.cooldown_ms = g.spec.wake_cooldown_ms;
+    g.kws = ai::kws_open(*g.ai, spec, g.inbox);
+    if (!ai::is_client(*g.ai)) g.kws_ready = true;   // 进程内本体同步建流
+    return g.kws != 0;
+}
+
 void end(Dialog& g, SessionId id, int32_t why) {
     std::lock_guard lk(g.mu);
     if (!g.live.load(std::memory_order_acquire)) return;
@@ -863,7 +948,21 @@ std::optional<DialogInfo> info(Dialog& g, SessionId id) {
     DialogSession* s = find_by_id(g, id);
     if (s == nullptr) return std::nullopt;
     return DialogInfo{s->state, s->turn_seq, s->history.size(), s->asr, s->llm, s->tts.size(),
-                      s->turn_active, s->asr_ready, s->asr_src};
+                      s->turn_active, s->asr_ready, s->asr_src, g.kws, g.kws_ready};
+}
+
+bool wake_ready(Dialog& g) {
+    std::lock_guard lk(g.mu);
+    return g.kws != 0 && g.kws_ready;
+}
+
+bool busy(Dialog& g) {
+    std::lock_guard lk(g.mu);
+    for (const auto& [id, s] : g.sessions) {
+        (void)id;
+        if (s.state == kDlgThinking || s.state == kDlgSpeaking || !s.tts.empty()) return true;
+    }
+    return false;
 }
 
 size_t session_count(Dialog& g) {

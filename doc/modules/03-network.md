@@ -59,7 +59,7 @@ constexpr uint8_t kHttpStream = 3;   // 连接形：HTTP/1.1 客户端（明文�
 
 struct NetText {              // kTypeNetText 负载
     ConnId      conn;
-    std::string chunk;        // UTF-8 文本段：按到达切段，断句归 06（按行/SSE 自己拼）
+    std::string chunk;        // 原始文本字节段：可能切在 UTF-8 中间；02 RPC 以 chunk_b64 承载，06 按行/SSE 拼完整再解析
 };
 
 // VoiceMeta 引自 media.h（共享语音契约唯一定义处），本模块只搬运不解释，不重复定义。
@@ -266,7 +266,7 @@ void drop_conn(Net&, ConnId, int32_t why);   // kTypeNetDown + 摘账关连接�
 | `close_conn` | `request` | `{"op":"close","conn":7}` | 响应 `{"ok":true}` |
 | `send_message` | `request` | `{"op":"send_message","target":…,"msg":{…}}` | 响应 `{"ok":true}` / `{"ok":false,"err":…}` |
 | `send_voice` | 02 数据面 | 块 = `NetVoiceBlock`（`ipc::write_data`） | 环满 `false`；03 收 `kTypeIpcDataReady` 自取，不经请求 |
-| 事件回程 | `notify` | 信封 `{"ev":200,"pipe":42,…负载字段}` | 桩层翻号段事件 `post` 到声明的管道 |
+| 事件回程 | `notify` | 信封 `{"ev":200,"pipe":42,…负载字段}`；文本块用 `chunk_b64` 承载原始字节 | 桩层翻号段事件 `post` 到声明的管道 |
 | 语音回程 | 02 数据面 | 块 = `NetVoiceBlock`（03 → 客户端） | 客户端收 02 的 `kTypeIpcDataReady`（`DataBlockView` 直达），用完 `ipc::release` |
 
 ### 终端入站流水线（帧 → 事件 / 语音环）

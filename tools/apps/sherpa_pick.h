@@ -19,8 +19,16 @@ struct TtsPick {
     std::string     error;
 };
 
+struct KwsPick {
+    SherpaKwsConfig cfg;
+    std::string     error;
+};
+
 // model_type：auto（空同义）/ paraformer / transducer / zipformer_ctc。
 AsrPick pick_asr(const std::string& dir, const std::string& model_type);
 TtsPick pick_tts(const std::string& dir);
+// keywords_file 空 = 取目录内 keywords.txt；keywords_buf 非空 = 内联词表（优先）。
+KwsPick pick_kws(const std::string& dir, const std::string& keywords_file,
+                 const std::string& keywords_buf = "");
 
 }  // namespace doll::app

@@ -1,0 +1,39 @@
+# 板端 LLM 反代：只监听回环，明文 HTTP 入、HTTPS/SSE 出。
+# 由 run_llm_proxy.sh 注入环境后启动；不要直接把本文件当宿主机通用配置用。
+#
+# 必填环境：
+#   DOLL_LLM_API_KEY      由反代注入 Authorization；doll-ai 不应再拿到这个 key
+#   DOLL_LLM_CA_FILE      上游根证书包（默认板端系统 CA）
+# 可选环境：
+#   DOLL_LLM_PROXY_LISTEN 默认 127.0.0.1:8080
+#   DOLL_LLM_UPSTREAM     默认 https://api.deepseek.com
+#   DOLL_LLM_UPSTREAM_HOST 默认从 upstream 推导；Host/SNI 用
+{
+	admin off
+	auto_https off
+}
+
+http://{$DOLL_LLM_PROXY_LISTEN:127.0.0.1:8080} {
+	# 站点地址里的 host 只做路由匹配；bind 才是监听面。板端必须只听回环。
+	bind 127.0.0.1
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle {
+		reverse_proxy {$DOLL_LLM_UPSTREAM:https://api.deepseek.com} {
+			header_up Host {$DOLL_LLM_UPSTREAM_HOST:api.deepseek.com}
+			header_up Authorization "Bearer {env.DOLL_LLM_API_KEY}"
+			header_up Accept-Encoding identity
+
+			# SSE：禁缓冲，首增量必须立刻透传；否则 06 的首 token 计时会失真。
+			flush_interval -1
+
+			transport http {
+				tls_server_name {$DOLL_LLM_UPSTREAM_HOST:api.deepseek.com}
+				tls_trust_pool file {$DOLL_LLM_CA_FILE:/etc/ssl/certs/ca-certificates.crt}
+			}
+		}
+	}
+}

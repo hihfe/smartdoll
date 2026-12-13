@@ -185,6 +185,17 @@ std::expected<std::string, int32_t> extract_json_string(std::string_view obj, st
     return std::unexpected(error_code(int32_t(AiErr::kBadStream)));
 }
 
+bool json_value_is_null(std::string_view obj, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    const size_t at = obj.find(needle);
+    if (at == std::string_view::npos) return false;
+    size_t pos = obj.find(':', at + needle.size());
+    if (pos == std::string_view::npos) return false;
+    ++pos;
+    while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == '\t')) ++pos;
+    return obj.substr(pos, 4) == "null";
+}
+
 }  // namespace
 
 // ===== TaskTable =====
@@ -362,7 +373,7 @@ std::string sanitize_tts_text(std::string_view text) {
     return out;
 }
 
-bool seg_is_voiced(std::span<const uint8_t> pcm16) {
+bool seg_is_voiced(std::span<const uint8_t> pcm16, int32_t threshold) {
     if (pcm16.size() < 2) return false;
     const size_t samples = pcm16.size() / 2;
     int64_t sum = 0;
@@ -370,7 +381,7 @@ bool seg_is_voiced(std::span<const uint8_t> pcm16) {
         const int32_t value = read_i16(pcm16.data() + i * 2);
         sum += value < 0 ? -int64_t(value) : int64_t(value);
     }
-    return sum / int64_t(samples) > kVadEnergyThreshold;
+    return sum / int64_t(samples) > threshold;
 }
 
 uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_final) {
@@ -400,7 +411,7 @@ uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_fi
         return 0;
     }
 
-    const bool voiced = seg_is_voiced(pcm16);
+    const bool voiced = seg_is_voiced(pcm16, state.energy_threshold);
     if (!state.in_speech && !voiced) return 0;   // 句前静音不入缓冲
     if (!pcm16.empty() && state.seg_buf.size() + pcm16.size() > kSegMaxPcmBytes)
         return 3;
@@ -419,7 +430,7 @@ uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_fi
         return 0;
     }
     state.silence_ns += block_ns;
-    if (state.silence_ns >= kVadSilenceCutNs || is_final) {
+    if (state.silence_ns >= state.silence_cut_ns || is_final) {
         state.in_speech = false;
         state.silence_ns = 0;
         return 2;
@@ -521,7 +532,12 @@ std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState& st
         const size_t content_at = view.find("\"content\"");
         if (content_at == std::string_view::npos) continue;   // usage / finish 行：无增量
         auto text = extract_json_string(view, "content");
-        if (!text) return std::unexpected(text.error());
+        if (!text) {
+            // 思考型模型先以 content:null 流 reasoning_content；空正文不是坏流，
+            // 跳过继续等后续正文增量。
+            if (json_value_is_null(view, "content")) continue;
+            return std::unexpected(text.error());
+        }
         deltas.push_back(LlmDelta{0, std::move(*text), 0});
         ++state.deltas;
     }
@@ -737,6 +753,7 @@ public:
         wait_runs();
         deps.asr.reset();   // 代跑归零后才拆引擎：在飞任务不再可能解引用
         deps.tts.reset();
+        deps.kws.reset();
         if (inbox != kNoPipe) disp::close_pipe(d, inbox);
     }
 
@@ -768,6 +785,10 @@ public:
             streams.clear();
         }
         {
+            std::lock_guard lk(wakes_mu);
+            wakes.clear();
+        }
+        {
             std::lock_guard lk(llm_mu);
             llm_parses.clear();
         }
@@ -796,6 +817,14 @@ public:
         }
     }
 
+    void erase_wake_by_task(TaskId task) {
+        std::lock_guard lk(wakes_mu);
+        for (auto it = wakes.begin(); it != wakes.end();) {
+            if (it->second.task == task) it = wakes.erase(it);
+            else ++it;
+        }
+    }
+
     void erase_parse(TaskId task) {
         std::lock_guard lk(llm_mu);
         llm_parses.erase(task);
@@ -814,11 +843,15 @@ public:
     std::mutex streams_mu;
     std::map<uint32_t, SpeechState> streams;
 
+    std::mutex wakes_mu;
+    std::map<uint32_t, WakeState> wakes;
+
     std::mutex llm_mu;
     std::map<TaskId, LlmParseState> llm_parses;
 
     std::mutex asr_mu;      // 同引擎串行（防推理交错）
     std::mutex tts_mu;
+    std::mutex kws_mu;      // 单解码流：唤醒推理串行
     EngineGate asr_gate;
     EngineGate tts_gate;
     ConnId     llm_conn = 0;
@@ -1035,9 +1068,100 @@ bool try_consume_audio(Ai& ai, uint32_t src, const VoiceMeta& meta,
     return true;
 }
 
+struct WakeFrameResult {
+    TaskId   task = 0;
+    PeerId   peer = 0;
+    PipeId   events = kNoPipe;
+    uint64_t now = 0;
+    std::optional<WakeHit> hit;
+    int32_t  error = 0;
+};
+
+// 锁内（调用方持 wakes_mu）：归一化 + 逐拍推理 + 冷却判定；只产出结果，不投递。
+// pre-roll 若要做，在返回 hit 前把环形缓冲回放进 ASR 流，仍只改这一处。
+std::optional<WakeFrameResult> feed_wake_locked(Ai& ai, uint32_t src, const VoiceMeta& meta,
+                                                std::span<const std::byte> pcm) {
+    const auto it = ai.wakes.find(src);
+    if (it == ai.wakes.end()) return std::nullopt;
+    WakeState& state = it->second;
+
+    WakeFrameResult result;
+    result.task = state.task;
+    result.peer = state.peer;
+    result.events = state.events;
+    result.now = clock_ns();
+    ++state.blocks;
+
+    auto normalized = normalize(pcm, meta, kModelAudioFormat);
+    if (!normalized) {
+        result.error = normalized.error();
+        return result;
+    }
+    if (!ai.deps.kws) {
+        result.error = int32_t(AiErr::kEngine);
+        return result;
+    }
+
+    std::lock_guard engine_lk(ai.kws_mu);
+    auto hit = ai.deps.kws->accept(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(normalized->data()),
+                                   normalized->size()),
+        kModelAudioFormat);
+    if (!hit) {
+        result.error = hit.error();
+        return result;
+    }
+    if (!*hit) return result;
+
+    if (result.now >= state.cooldown_until_ns) {
+        state.cooldown_until_ns = result.now + uint64_t(state.spec.cooldown_ms) * 1'000'000ull;
+        ++state.hits;
+        result.hit = WakeHit{(*hit)->keyword, (*hit)->score, result.now};
+    }
+    ai.deps.kws->reset();
+    return result;
+}
+
+// 锁外：按结果投递 515 / 错误，并收口故障唤醒流。
+void deliver_wake_result(Ai& ai, const WakeFrameResult& result) {
+    if (result.error != 0) {
+        ai.erase_wake_by_task(result.task);
+        (void)ai.tasks.take(result.task);
+        if (ai.deps.kws) {
+            std::lock_guard lk(ai.kws_mu);
+            ai.deps.kws->reset();
+        }
+        deliver(ai, result.peer, result.events,
+                make_ai_error_event(result.task, result.error, "kws failed", result.events,
+                                    result.now));
+        return;
+    }
+    if (result.hit)
+        deliver(ai, result.peer, result.events,
+                Event{kTypeWakeHit, 0, result.events, result.now, *result.hit, &kTypeWakeHit});
+}
+
+bool try_feed_wake(Ai& ai, uint32_t src, const VoiceMeta& meta,
+                   std::span<const std::byte> pcm) {
+    std::optional<WakeFrameResult> result;
+    {
+        std::lock_guard lk(ai.wakes_mu);
+        result = feed_wake_locked(ai, src, meta, pcm);
+    }
+    if (!result) return false;
+    deliver_wake_result(ai, *result);
+    return true;
+}
+
+bool consume_audio(Ai& ai, uint32_t src, const VoiceMeta& meta,
+                   std::span<const std::byte> pcm) {
+    if (try_feed_wake(ai, src, meta, pcm)) return true;
+    return try_consume_audio(ai, src, meta, pcm);
+}
+
 void on_audio_feed(Ai& ai, const Event& ev) {
     const auto& feed = std::any_cast<const AudioFeed&>(ev.payload);
-    try_consume_audio(ai, feed.src, feed.meta, feed.pcm);
+    consume_audio(ai, feed.src, feed.meta, feed.pcm);
 }
 
 struct VoiceFrame {
@@ -1064,7 +1188,7 @@ void on_ipc_data(Ai& ai, const Event& ev) {
     DataBlockView copy = view;
     bool consumed = false;
     if (const auto frame = parse_voice_block(copy))
-        consumed = try_consume_audio(ai, frame->src, frame->meta, frame->pcm);
+        consumed = consume_audio(ai, frame->src, frame->meta, frame->pcm);
     if (!consumed) ai.data_drops.fetch_add(1, std::memory_order_relaxed);
     ipc::release(ai.ipc, copy);
 }
@@ -1297,6 +1421,18 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
                 state.spec = spec;
                 state.events = event_pipe;
                 state.peer = remote_peer;
+                if (const char* env = std::getenv("DOLL_VAD_SILENCE_MS")) {
+                    char* end = nullptr;
+                    const unsigned long long ms = std::strtoull(env, &end, 10);
+                    if (end != env && *end == '\0' && ms > 0)
+                        state.silence_cut_ns = ms * 1'000'000ull;
+                }
+                if (const char* env = std::getenv("DOLL_VAD_ENERGY")) {
+                    char* end = nullptr;
+                    const long value = std::strtol(env, &end, 10);
+                    if (end != env && *end == '\0')
+                        state.energy_threshold = int32_t(value);
+                }
                 inserted = ai.streams.emplace(spec.src, std::move(state)).second;
             }
         }
@@ -1304,6 +1440,50 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
             ai.tasks.take(task);
             start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kRejected),
                           "src busy");
+            return 0;
+        }
+        return task;
+    });
+}
+
+TaskId start_kws(Ai& ai, const KwsSpec& spec, PipeId event_pipe, PeerId remote_peer,
+                 TaskId hint = 0) {
+    return with(live(ai), [&]() -> TaskId {
+        if (!ai.deps.kws) {
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kEngine),
+                          "kws unavailable");
+            return 0;
+        }
+        const TaskId task = ai.tasks.add_with_id(hint, kTaskKws, event_pipe, spec.src,
+                                                 remote_peer);
+        if (task == 0) {           // hint 冲突：不登记流
+            start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
+                          "task hint busy");
+            return 0;
+        }
+        bool inserted = false;
+        {
+            std::lock_guard lk(ai.wakes_mu);
+            // 单唤醒流：KwsEngine 只有一个在线解码流；后到者拒绝。src 不得与 ASR 流复用。
+            bool src_busy = false;
+            {
+                std::lock_guard slk(ai.streams_mu);
+                src_busy = ai.streams.contains(spec.src);
+            }
+            inserted = ai.wakes.empty() && !src_busy;
+            if (inserted) {
+                WakeState state;
+                state.task = task;
+                state.spec = spec;
+                state.events = event_pipe;
+                state.peer = remote_peer;
+                inserted = ai.wakes.emplace(spec.src, std::move(state)).second;
+            }
+        }
+        if (!inserted) {           // 并发/重复唤醒流：回滚账本
+            ai.tasks.take(task);
+            start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kRejected),
+                          "wake stream busy");
             return 0;
         }
         return task;
@@ -1439,6 +1619,10 @@ RpcOutcome dispatch_rpc_call(Ai& ai, const RpcCall& call, PeerId requester) {
             const TaskId task = start_asr(ai, call.asr, call.events, requester, call.hint);
             return {task != 0, task};
         }
+        case RpcOp::kKwsOpen: {
+            const TaskId task = start_kws(ai, call.kws, call.events, requester, call.hint);
+            return {task != 0, task};
+        }
         case RpcOp::kLlm: {
             const TaskId task =
                 start_llm(ai, call.llm, call.events, requester, call.timeout_ns, call.hint);
@@ -1535,8 +1719,8 @@ TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
     if (client_of(ai)) {
         const TaskId task = client_next_task(ai);
         if (task == 0) return 0;
-        // 建流 RPC 超时：真机模型加载慢（单核板可达分钟级）时由 env 放大（默认 30s）。
-        uint64_t timeout_ns = 30'000'000'000ull;
+        // 建流 RPC 超时：真机模型加载慢（可达分钟级）时由 env 放大（默认 60s）。
+        uint64_t timeout_ns = 60'000'000'000ull;
         if (const char* env = std::getenv("DOLL_AI_RPC_TIMEOUT_MS")) {
             const auto ms = std::strtoull(env, nullptr, 10);
             if (ms > 0) timeout_ns = ms * 1'000'000ull;
@@ -1547,6 +1731,24 @@ TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
                    : 0;
     }
     return start_asr(ai, spec, events, 0);
+}
+
+TaskId kws_open(Ai& ai, const KwsSpec& spec, PipeId events) {
+    if (client_of(ai)) {
+        const TaskId task = client_next_task(ai);
+        if (task == 0) return 0;
+        // 建流 RPC 超时：KWS 模型首次装载可能较慢，与 asr_open 同口径。
+        uint64_t timeout_ns = 60'000'000'000ull;
+        if (const char* env = std::getenv("DOLL_AI_RPC_TIMEOUT_MS")) {
+            const auto ms = std::strtoull(env, nullptr, 10);
+            if (ms > 0) timeout_ns = ms * 1'000'000ull;
+        }
+        return client_send(ai, RpcOp::kKwsOpen, task, events,
+                           encode_kws_open_request(spec, events, task), timeout_ns)
+                   ? task
+                   : 0;
+    }
+    return start_kws(ai, spec, events, 0);
 }
 
 TaskId llm_request(Ai& ai, const LlmRequest& request, PipeId events, uint64_t timeout_ns) {
@@ -1581,6 +1783,13 @@ bool cancel(Ai& ai, TaskId task) {
         if (!entry) return false;
         if (entry->th) tmr::cancel(ai.timer, entry->th);
         if (entry->kind == kTaskAsr) ai.erase_stream_by_task(task);
+        if (entry->kind == kTaskKws) {
+            ai.erase_wake_by_task(task);
+            if (ai.deps.kws) {
+                std::lock_guard lk(ai.kws_mu);
+                ai.deps.kws->reset();
+            }
+        }
         if (entry->kind == kTaskLlm) {
             ai.erase_parse(task);
             close_llm_conn(ai);
@@ -1605,6 +1814,18 @@ std::optional<SpeechInfo> speech_info(Ai& ai, uint32_t src) {
 size_t stream_count(Ai& ai) {
     std::lock_guard lk(ai.streams_mu);
     return ai.streams.size();
+}
+
+std::optional<WakeInfo> wake_info(Ai& ai, uint32_t src) {
+    std::lock_guard lk(ai.wakes_mu);
+    const auto it = ai.wakes.find(src);
+    if (it == ai.wakes.end()) return std::nullopt;
+    return WakeInfo{it->second.task, it->second.blocks, it->second.hits};
+}
+
+size_t wake_count(Ai& ai) {
+    std::lock_guard lk(ai.wakes_mu);
+    return ai.wakes.size();
 }
 
 size_t task_count(Ai& ai) { return ai.tasks.size(); }

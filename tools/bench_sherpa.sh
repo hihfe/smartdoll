@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# 板上 ASR/TTS 基准（plan-asr-tts-lite T3.2 / T3.3）：
+# 板上 ASR/TTS 基准（RK3568 / aarch64）：
 #   一条命令出表——模型加载耗时、每条 WAV 的解码耗时与 RTF、TTS 首块/总耗时、峰值 RSS，
-#   并按 T3.3 默认预算判定 PASS/FAIL（RTF ≤ 1.0，TTS 首块 ≤ 1500ms，RSS ≤ 180MB）。
-#   T3.3 预算只在 arm 板上判定（D7：公开数据只作初筛，以板上实测为准）；
-#   x64 开发机只出读数，不判 PASS/FAIL。
+#   并按默认预算判定 PASS/FAIL（RTF ≤ 1.0，TTS 首块 ≤ 1500ms，RSS ≤ 600MB）。
+#   预算只在 aarch64 板上判定；x64 开发机只出读数，不判 PASS/FAIL。
 #
 # 用法：
 #   tools/bench_sherpa.sh [--asr-dir <dir>] [--asr-type auto|paraformer|transducer|zipformer_ctc]
 #                         [--tts-dir <dir>] [--tts-text <text>]
 #                         [--bin <doll-asr-bench>] [--wav-dir <dir>] [wav...]
 #
-#   --bin 缺省自动找 build-arm/tools 或 build/tools 下的 doll-asr-bench。
+#   --bin 缺省自动找 build-arm64/tools 或 build/tools 下的 doll-asr-bench。
 #   --wav-dir 缺省 tools/test_wavs/，无该目录时退回 data/（至少 hello.wav）。
 #   env：DOLL_SHERPA_ASR_DIR / DOLL_SHERPA_ASR_TYPE / DOLL_SHERPA_TTS_DIR（与 doll-ai 同款兜底），
-#        RTF_MAX（默认 1.0）、TTS_FIRST_MAX_MS（默认 1500）、RSS_MAX_MB（默认 180）可覆写预算。
+#        RTF_MAX（默认 1.0）、TTS_FIRST_MAX_MS（默认 1500）、RSS_MAX_MB（默认 600）可覆写预算。
+#        DOLL_SHERPA_ASR_THREADS / DOLL_SHERPA_TTS_THREADS（ASR 默认 1；TTS 默认 min(4, 核数)）。
+#   注：RK3568 实测 icefall TTS 首块 1.91s（1 线程）/ 0.97s（4 线程），已进 1.5s 预算。
 #
 # 板上示例：
 #   DOLL_SHERPA_ASR_DIR=vendor/sherpa/models/sherpa-onnx-zipformer-multi-zh-hans-2023-9-2 \
@@ -30,7 +31,7 @@ TTS_DIR="${DOLL_SHERPA_TTS_DIR:-}"
 TTS_TEXT="你好"
 RTF_MAX="${RTF_MAX:-1.0}"
 TTS_FIRST_MAX_MS="${TTS_FIRST_MAX_MS:-1500}"
-RSS_MAX_MB="${RSS_MAX_MB:-180}"
+RSS_MAX_MB="${RSS_MAX_MB:-600}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -57,10 +58,10 @@ if [[ ! -d "$ASR_DIR" ]]; then
 fi
 
 if [[ -z "$BIN" ]]; then
-    # 按宿主架构选：arm 板优先 build-arm，x64 开发机优先 build（ARM 二进制在 x64 上不可执行）。
+    # 按宿主架构选：aarch64 板优先 build-arm64，x64 开发机优先 build。
     case "$(uname -m)" in
-        arm*) CANDS=("$ROOT/build-arm/tools/doll-asr-bench" "$ROOT/build/tools/doll-asr-bench") ;;
-        *)    CANDS=("$ROOT/build/tools/doll-asr-bench" "$ROOT/build-arm/tools/doll-asr-bench") ;;
+        aarch64|arm*) CANDS=("$ROOT/build-arm64/tools/doll-asr-bench" "$ROOT/build/tools/doll-asr-bench") ;;
+        *)            CANDS=("$ROOT/build/tools/doll-asr-bench" "$ROOT/build-arm64/tools/doll-asr-bench") ;;
     esac
     for cand in "${CANDS[@]}"; do
         if [[ -x "$cand" ]]; then BIN="$cand"; break; fi
@@ -143,37 +144,36 @@ MAX_RTF="$(printf '%s\n' "$OUT" | awk -F'[= ]' '$1 == "wav" {
 TTS_FIRST="$(tbl tts_first_block_ms)"
 TTS_TOTAL="$(tbl tts_total_ms)"
 
-# T3.3 预算只对 arm 板生效（D7：以板上实测为准）；x64 开发机只出读数。
-ARCH_DESC="$(file -L "$BIN" 2>/dev/null || true)"
-if [[ "$ARCH_DESC" != *ARM* ]]; then
-    printf '读数已出（x64 开发机，不做 T3.3 判定；板上用 build-arm 的二进制重跑）\n'
+# 预算只对 aarch64 板生效（以板上实测为准）；x64 开发机只出读数。
+if [[ "$(uname -m)" != "aarch64" && "$(uname -m)" != arm* ]]; then
+    printf '读数已出（x64 开发机，不做判定；板上用 build-arm64 的二进制重跑）\n'
     exit 0
 fi
 
 rc=0
 if (( HAS_ASR )); then
     if awk -v v="$MAX_RTF" -v lim="$RTF_MAX" 'BEGIN { exit !(v <= lim) }'; then
-        printf 'PASS  RTF 最大 %.3f ≤ %s（T3.3 ①：目标 ≤0.7）\n' "$MAX_RTF" "$RTF_MAX"
+        printf 'PASS  RTF 最大 %.3f ≤ %s（预算①：目标 ≤0.7）\n' "$MAX_RTF" "$RTF_MAX"
     else
-        printf 'FAIL  RTF 最大 %.3f > %s（T3.3 ①）\n' "$MAX_RTF" "$RTF_MAX"
+        printf 'FAIL  RTF 最大 %.3f > %s（预算①）\n' "$MAX_RTF" "$RTF_MAX"
         rc=1
     fi
 fi
 if [[ -n "$TTS_FIRST" ]]; then
     if (( TTS_FIRST <= TTS_FIRST_MAX_MS )); then
-        printf 'PASS  TTS 首块 %d ms ≤ %d ms（T3.3 ②；整段 %s ms）\n' \
+        printf 'PASS  TTS 首块 %d ms ≤ %d ms（预算②；整段 %s ms）\n' \
             "$TTS_FIRST" "$TTS_FIRST_MAX_MS" "$TTS_TOTAL"
     else
-        printf 'FAIL  TTS 首块 %d ms > %d ms（T3.3 ②；整段 %s ms）\n' \
+        printf 'FAIL  TTS 首块 %d ms > %d ms（预算②；整段 %s ms）\n' \
             "$TTS_FIRST" "$TTS_FIRST_MAX_MS" "$TTS_TOTAL"
         rc=1
     fi
 fi
 RSS_MB=$((RSS_KB / 1024))
 if (( RSS_MB <= RSS_MAX_MB )); then
-    printf 'PASS  峰值 RSS %d MB ≤ %d MB（T3.3 ③）\n' "$RSS_MB" "$RSS_MAX_MB"
+    printf 'PASS  峰值 RSS %d MB ≤ %d MB（预算③）\n' "$RSS_MB" "$RSS_MAX_MB"
 else
-    printf 'FAIL  峰值 RSS %d MB > %d MB（T3.3 ③）\n' "$RSS_MB" "$RSS_MAX_MB"
+    printf 'FAIL  峰值 RSS %d MB > %d MB（预算③）\n' "$RSS_MB" "$RSS_MAX_MB"
     rc=1
 fi
 exit "$rc"

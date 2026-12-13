@@ -41,8 +41,12 @@ struct DialogInfo {
     bool     turn_active = false;
     bool     asr_ready = false;
     uint32_t asr_src = 0;
+    TaskId   kws = 0;          // 常驻唤醒流任务
+    bool     kws_ready = false;
 };
 std::optional<DialogInfo> info(Dialog&, SessionId);
+bool     wake_ready(Dialog&);   // 唤醒流已建（kws_open 回执到）
+bool     busy(Dialog&);         // 仍有思考/说话/TTS 在飞
 size_t   session_count(Dialog&);
 uint64_t data_drops(Dialog&);       // 环满/无 hub 丢弃计数
 uint64_t blocks_forwarded(Dialog&); // 成功写环的块数

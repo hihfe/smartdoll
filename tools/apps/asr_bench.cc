@@ -1,4 +1,4 @@
-// ===== asr_bench.cc：ASR 单点基准（plan-asr-tts-lite T3.2 的测量内核） =====
+// ===== asr_bench.cc：ASR 单点基准（模型加载 / 每条 WAV RTF / 峰值 RSS） =====
 // 只做测量，不接 01/02/04 链路：模型加载耗时 / 每条 WAV 的解码耗时与 RTF /
 // 进程峰值 RSS（VmHWM）。脚本 tools/bench_sherpa.sh 负责找模型、喂 WAV 与判定 T3.3 预算。
 // 输入 WAV 必须 16k/mono/16bit PCM（doc/media.md）；不合规格直接报错，不做重采样。

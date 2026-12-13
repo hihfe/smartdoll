@@ -1,6 +1,6 @@
 # 技术选型
 
-> 智能玩偶项目（Ubuntu24，C++24 + Lua）的开源库选型记录。
+> 智能玩偶项目（Ubuntu 24.04，C++23 + Lua）的开源库选型记录。
 > 模块设计文档（`doc/modules/*`）引用本文档，不重复选型。
 > 原则：底座力学件（事件源、队列、线程池、定时器）全部用开源库，自研代码只做编排与业务。
 
@@ -8,7 +8,7 @@
 
 | 模块 | 选型 | 协议 | 形态 | 说明 |
 |---|---|---|---|---|
-| io_uring 事件源 | **liburing**（可选） | MIT | 动态库 | 异步完成事件（CQE）来源，架构图中的 `事件后端`；**可插后端**——liburing 缺失/老内核（<5.1，如目标板 4.19）自动回退 epoll（01 `Proactor`，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），armv7 交叉构建不链此库 |
+| io_uring 事件源 | **liburing**（可选） | MIT | 动态库 | 异步完成事件（CQE）来源，架构图中的 `事件后端`；**可插后端**——liburing 缺失/老内核（<5.1，如目标板 RK3568 的 4.19）自动回退 epoll（01 `Proactor`，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），aarch64 交叉构建不链此库 |
 | 无锁队列（queue / 管道） | **moodycamel::ConcurrentQueue** | BSD-2 / CC0 | header-only | 多生产者多消费者无锁队列，事实标准 |
 | 线程池 | **BS::thread_pool** | MIT | header-only | 消费管道任务，极简任务队列 + 工作线程模型 |
 | 定时器（时间堆） | **Boost.Heap** | BSL-1.0 | header-only | `d_ary_heap` + 句柄，支持到期项删除/更新；到期唤醒用 timerfd 设时 + 常驻读申请单与事件循环集成 |
@@ -18,7 +18,7 @@
 | 定时唤醒 | timerfd | — | 原生 | 04 按堆顶 `timerfd_settime` 设时，01 常驻读申请单，到期读完成进统一收货口 |
 | 设备 IO（I2C/SPI/GPIO） | **libperiphery** | MIT | 动态库 | 专为 Linux 外设设计的干净 C 库 |
 | 音频采集 / 播放 | **ALSA**（备选 miniaudio） | LGPL / MIT-0 | 动态库 / header-only | Ubuntu24 默认 PipeWire，底层兼容 ALSA |
-| ASR / TTS | **sherpa-onnx** | Apache-2.0 | 动态库 | 本地推理，一站式语音识别 + 合成，C++ API；锁定 v1.12.14（v2 起 VITS 文本音素化需外置，见 vendor/sherpa/README.md）；模型族（paraformer/transducer/ctc）与 TTS 档位按目录装配、旧模型保留可切回。**板级档位（i.MX6ULL）**：lite = zipformer-multi-zh int8 + aishell3 int8（回退 paraformer-small int8 / fanchen-C）；armv7 库 `tools/fetch_sherpa.sh --arch armv7` → `vendor/sherpa/lib-armv7/`；官方 armv7 库的 GLIBC_2.29 版本需求由获取脚本自动改写为 `GLIBC_2.4` 以适配 buster 2.28（`tools/patch_glibc29.py`）；板上基准 `tools/bench_sherpa.sh`（T3.3 预算） |
+| ASR / TTS / KWS | **sherpa-onnx** | Apache-2.0 | 动态库 | 本地推理，一站式语音识别 + 合成 + 唤醒词；锁定 v1.12.14（v2 起 VITS 文本音素化需外置，见 vendor/sherpa/README.md）；模型族（paraformer/transducer/ctc）与 TTS 档位按目录装配、旧模型保留可切回；KWS 用 `kws-zipformer-wenetspeech-3.3M`（`tools/fetch_sherpa.sh --kws-model`），逐拍 RTF 与命中序列由 `doll-kws-bench` 量。**板级档位（RK3568 / aarch64）**：lite = zipformer-multi-zh int8 + **vits-icefall-zh-aishell3**（TTS 首块 0.97s/4 线程；回退 paraformer-small int8 / aishell3 / fanchen-C）；aarch64 库 `tools/fetch_sherpa.sh --arch aarch64` → `vendor/sherpa/lib-aarch64/`；官方库只要求 GLIBC_2.17 / GLIBCXX_3.4.19，板上 glibc 2.35 直接可跑；板上基准 `tools/bench_sherpa.sh` |
 | LLM 对接 | 原生 socket + **nlohmann/json** | MIT | header-only | 协议简单，不引重库 |
 | Lua 绑定 | **sol2** | MIT | header-only | C++24 与 Lua 互调 |
 | 测试 | **Catch2** | BSL-1.0 | 静态库 | 单元测试 |

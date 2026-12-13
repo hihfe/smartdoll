@@ -260,6 +260,10 @@ std::expected<NetRpcResponse, int32_t> parse_net_rpc_response(std::string_view b
 std::expected<std::string, int32_t> encode_net_event_envelope(const Event&, PipeId);
 std::expected<Event, int32_t> decode_net_event_envelope(std::string_view body);
 
+// 文本流块可能切在 UTF-8 中间；JSON 信封用 base64 承载原始字节。
+std::string base64_encode(std::string_view bytes);
+std::expected<std::string, int32_t> base64_decode(std::string_view text);
+
 // ===== 客户端桩编排（net.cc） =====
 void on_client_rpc_event(Net&, const Event&);   // 02 response（桩自己的 inbox）
 void client_fail_all(Net&, int32_t why);
