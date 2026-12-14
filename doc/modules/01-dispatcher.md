@@ -385,7 +385,7 @@ flowchart LR
 // 启动（应用层只见各模块头文件：契约 + 门面，不见类；各门面分属不同进程，跨进程处经 02，此处按事件流连贯展示）
 auto d = disp::create();            auto timer = tmr::create(*d);
 auto ip = ipc::create(*d, *timer);  auto io = txio::create(*d, *timer, *ip);   // 05 事务侧门面
-auto body = bio::create(*d, *timer, *ip);                                      // 07 服务宿主（触摸/呼吸/体温/动作）
+auto body = bio::create(*d, *timer, *ip);                                      // 07 服务宿主（触摸/呼吸/体温/动作/心跳）
 txio::watch（*io, 触摸传感器，0, 每 10ms, 触摸管道）;   // 05 门面：读数以 kTypeSensorSample 投管道（GPIO 边沿型换 `txio::watch_edge`，事件 = `kTypeDeviceEvent`）
 tmr::every(*timer, 每 500ms, Event{.type = 呼吸 tick, .pipe = 仿生管道});   // 04 门面，到期原样投递，仿生收到的就是这条
 disp::run(*d);

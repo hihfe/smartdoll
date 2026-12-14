@@ -1,6 +1,6 @@
-# 测试规则全文
+# 测试规则全文（十条）
 
-本文件是 code-testing 的规则来源。`SKILL.md` 只保留决策必需内容；写测试与审查测试时按本文件逐条执行。
+本文件是 doll-dev 的测试规则来源，`SKILL.md` 只保留决策必需内容。写测试、审测试、判 style-gate 时按本文件逐条执行；结构仍按 `doc/testing.md` 的三段式（`struct Fx` + `build_`/`run_`/`expect_` 具名 lambda）。
 
 ## 核心优先级
 

@@ -28,7 +28,7 @@ metadata:
 
 边界：
 - 只管模块划分、依赖方向、抽象层次与决策依据。
-- 不管函数命名与粒度（归 code-style-audit），不管测试内容（归 code-testing）。
+- 不管函数命名与粒度（归 code-style-audit），不管测试内容（归 doll-dev）。
 - 不替用户拍板取舍；不自动改代码。
 </knowledge>
 
@@ -52,7 +52,7 @@ metadata:
 - 权限：默认只读；用户确认后才修改已列问题。
 - 非目标：不做实现细节审查、测试质量审查、性能调优。
 - 依赖：`references/rules.md`（十条架构规则全文与示例）。
-- 相关技能：`.opencode/skills/code-style-audit/SKILL.md`、`.opencode/skills/code-testing/SKILL.md`。
+- 相关技能：`.opencode/skills/code-style-audit/SKILL.md`、`.opencode/skills/doll-dev/SKILL.md`。
 
 ## AOP 切面
 
@@ -157,7 +157,7 @@ metadata:
 
 - `references/rules.md`：十条架构规则全文与示例。
 - `.opencode/skills/code-style-audit/SKILL.md`：函数与命名风格。
-- `.opencode/skills/code-testing/SKILL.md`：测试内容与质量。
+- `.opencode/skills/doll-dev/SKILL.md`：实现与测试质量。
 - `tests/README.md`：回归与压力用例评估协议。
 </note>
 

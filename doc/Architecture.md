@@ -11,6 +11,8 @@
     - 触摸反馈
     - 体温
     - 呼吸
+    - 动作
+    - 心跳
 
 ## 设计
 
@@ -26,7 +28,7 @@ flowchart TD
     subgraph PROC["进程（事件源）"]
         direction LR
         NET["网络 03"]
-        DEV["设备 IO 05（拆两进程）<br/>流式 IO：音频·扬声器<br/>事务 IO：传感器·动作·触摸<br/>延时 IO(I2C/SPI) 线程代跑"]
+        DEV["设备 IO 05（拆两进程）<br/>流式 IO：音频·扬声器<br/>事务 IO：传感器·动作·触摸·振动<br/>延时 IO(I2C/SPI) 线程代跑"]
         AI["AI 06"]
         subgraph TALK["对话分支（业务层·独立进程）"]
             T1["① 音频 → 转文字"] --> T2["② 文字 → Socket（LLM）"]
@@ -34,7 +36,7 @@ flowchart TD
             T3 --> T4["④ 语音 → 扬声器"]
         end
         subgraph BIOG["仿生分支（业务层·独立进程）"]
-            BIO["07 设备服务<br/>触摸·呼吸·体温·动作"]
+            BIO["07 设备服务<br/>触摸·呼吸·体温·动作·心跳"]
             BB["biz-bionic 行为调度<br/>触摸决策 · 模式切换 · 对话联动"]
         end
     end
@@ -62,7 +64,7 @@ flowchart TD
 
 图注：
 
-- **进程**：主进程是**纯中枢**（Proactor：02 星型转发 + 进程监护，不跑业务），控制网络、设备 IO、AI、对话、仿生等子进程——**每个子进程自带一套 01+02+04**（独立事件循环、时间堆、IPC 端点）。设备 IO 拆**流式 IO**（音频、扬声器）与**事务 IO**（传感器、动作、触摸）两个进程，边界按时延预算与内核阻塞特性划（判据见 [modules/05-device-io.md](modules/05-device-io.md)）。其中延时 IO（I2C、SPI）由线程代跑、完成后回流事件，防止内核阻塞。**业务层两分支各一独立进程**：对话分支 = biz-dialog（[modules/biz-dialog.md](modules/biz-dialog.md)）；仿生分支 = 07 设备服务宿主（触摸/呼吸/体温/动作四类服务）+ biz-bionic 行为调度同进程（[modules/07-bionic.md](modules/07-bionic.md)、[modules/biz-bionic.md](modules/biz-bionic.md)）。
+- **进程**：主进程是**纯中枢**（Proactor：02 星型转发 + 进程监护，不跑业务），控制网络、设备 IO、AI、对话、仿生等子进程——**每个子进程自带一套 01+02+04**（独立事件循环、时间堆、IPC 端点）。设备 IO 拆**流式 IO**（音频、扬声器）与**事务 IO**（传感器、动作、触摸、振动）两个进程，边界按时延预算与内核阻塞特性划（判据见 [modules/05-device-io.md](modules/05-device-io.md)）。其中延时 IO（I2C、SPI）由线程代跑、完成后回流事件，防止内核阻塞。**业务层两分支各一独立进程**：对话分支 = biz-dialog（[modules/biz-dialog.md](modules/biz-dialog.md)）；仿生分支 = 07 设备服务宿主（触摸/呼吸/体温/动作/心跳五类服务）+ biz-bionic 行为调度同进程（[modules/07-bionic.md](modules/07-bionic.md)、[modules/biz-bionic.md](modules/biz-bionic.md)）。
 - **定时**：时间堆是进程内原语（04 持有时间堆与定时语义），各进程 04 按堆顶 `timerfd_settime` 设时、到期读完成进事件循环，不设独立定时器进程。
 - **事件汇聚**：各子进程的异步完成事件统一经 `事件后端`（01 `Proactor`：io_uring 默认，老内核板回退 epoll，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），经 `queue` 排队。
 - **分发**：`分发器` 从队列取出事件，写入管道（队列），由 `线程池` 消费执行，避免阻塞事件循环。
@@ -109,6 +111,7 @@ flowchart TD
 1. 触摸 → 不同部位，不同微动
 2. 持续呼吸
 3. 体温
+4. 心跳（每拍一次振动，速率随模式/对话状态）
 
 > 由**独立仿生进程**运行（业务层·仿生分支）：07 服务监听和投递事件，biz-bionic 同进程决策（**每次反射都经行为层**）；与对话分支经 02 事件联动（1000/1003 入、1050/1051 出）。
 
@@ -125,7 +128,7 @@ flowchart TD
 | M1 子进程 | 05 设备 IO（Device IO·流式 IO + 事务 IO 两进程） | [modules/05-device-io.md](modules/05-device-io.md) | 流式 IO 进程、事务 IO 进程 | ✅ |
 | M1 子进程 | 06 AI（ASR/TTS/LLM 对接） | [modules/06-ai.md](modules/06-ai.md) | AI 进程 | ✅ |
 | M2 业务层 | 对话分支（biz-dialog·对话编排与决策） | [modules/biz-dialog.md](modules/biz-dialog.md) | 对话进程 | ✅ |
-| M2 业务层 | 07 设备服务（Bionic·触摸/呼吸/体温/动作服务） | [modules/07-bionic.md](modules/07-bionic.md) | **仿生进程** | ✅ |
+| M2 业务层 | 07 设备服务（Bionic·触摸/呼吸/体温/动作/心跳服务） | [modules/07-bionic.md](modules/07-bionic.md) | **仿生进程** | ✅ |
 | M2 业务层 | 仿生行为（biz-bionic·行为调度与触发） | [modules/biz-bionic.md](modules/biz-bionic.md) | **仿生进程**（与 07 同属一个进程：两模块、一进程） | ✅ |
 
 > **部署约定**：表按**模块**拆行（一模块一文档），按**部署列**看进程——**07 与 biz-bionic 两行同属仿生进程**。业务层两路分支、**各一独立进程**（对话分支 = biz-dialog 一个模块一个进程；仿生分支 = 07 + biz-bionic 两个模块一个进程），主进程为**纯中枢**（02 星型转发 + 进程监护，不跑业务）；模块边界与号段不因同进程而合并。跨进程联动一律事件（1000/1003 入、1050–1099 出，经中枢中转，见 [modules/biz-bionic.md](modules/biz-bionic.md)）。

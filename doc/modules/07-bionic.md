@@ -1,20 +1,21 @@
 # 07 仿生进程（Bionic）
 
-> 自底向上第四层（M2 业务层·仿生分支，与 [biz-dialog](./biz-dialog.md) 同层、**各一独立进程**）：仿生域，一份文档、一个进程——**各仿生设备服务的唯一归属**：触摸服务、呼吸服务、体温服务、动作服务；**独立仿生进程 = 07 壳 + biz-bionic 行为脑（同进程部署）**：07 答"**能做什么、怎么做**"（服务 = 动词表 + 设备绑定），"**什么时候做什么**"归 biz-bionic（M2 行为调度，号段 1050–1099，见 [biz-bionic.md](./biz-bionic.md)）——触摸决策与行为触发都在行为层，**每次反射都经行为层决策**，调度最纯粹；同进程只省跨进程弹射，模块边界（契约、号段）不合并，与对话分支的联动一律经 02 事件（1000/1003 入、1050–1099 出）。统一服务契约（`start`/`stop`/`configure`/`trigger` + 事件上报）与号段 600–699 在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)，设备归 [05](./05-device-io.md)；策略行见 [../policy.md](../policy.md)，机械性切面见 [../with.md](../with.md)。
+> 自底向上第四层（M2 业务层·仿生分支，与 [biz-dialog](./biz-dialog.md) 同层、**各一独立进程**）：仿生域，一份文档、一个进程——**各仿生设备服务的唯一归属**：触摸服务、呼吸服务、体温服务、动作服务、心跳服务；**独立仿生进程 = 07 壳 + biz-bionic 行为脑（同进程部署）**：07 答"**能做什么、怎么做**"（服务 = 动词表 + 设备绑定），"**什么时候做什么**"归 biz-bionic（M2 行为调度，号段 1050–1099，见 [biz-bionic.md](./biz-bionic.md)）——触摸决策与行为触发都在行为层，**每次反射都经行为层决策**，调度最纯粹；同进程只省跨进程弹射，模块边界（契约、号段）不合并，与对话分支的联动一律经 02 事件（1000/1003 入、1050–1099 出）。统一服务契约（`start`/`stop`/`configure`/`trigger` + 事件上报）与号段 600–699 在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)，设备归 [05](./05-device-io.md)；策略行见 [../policy.md](../policy.md)，机械性切面见 [../with.md](../with.md)。
 
 ## 职责
 
-把四类仿生设备包成服务，向上交统一的服务契约：
+把五类仿生设备包成服务，向上交统一的服务契约：
 
-1. **定义契约**：`SvcId`/`SvcReq`/`SvcResult`、号段 600–699 事件与负载（`TouchPoint`、`TempReport`、`SvcStateInfo`/`SvcErrorInfo`）与 `bio::` 门面自由函数；调度层只见契约与门面，不见设备句柄、不见类。
+1. **定义契约**：`SvcId`/`SvcReq`/`SvcResult`、号段 600–699 事件与负载（`TouchPoint`、`TempReport`、`SvcStateInfo`/`SvcErrorInfo`；690 心跳节拍无负载）与 `bio::` 门面自由函数；调度层只见契约与门面，不见设备句柄、不见类。
 2. **触摸服务**：触摸/按键等事件型设备（05 订阅形）→ 边沿抖动滤波/合并（05 划归业务）→ 归一化触摸点 → `kTypeTouch` 投行为层。只答"摸了哪里"，不答"摸了之后干嘛"。
 3. **呼吸服务**：04 呼吸节拍（`tmr::every`，fixed-rate + 跳积压）→ 呼吸曲线求值 → `txio::command` 驱动呼吸执行器；曲线表与幅度是服务数据。
 4. **体温服务**：05 周期订阅体温计读数 → 物理量换算（05 划归业务）→ 迟滞闭环 → 加热片开关；换算后温度以 `kTypeTempReport` 上报。
 5. **动作服务**：动作库（具名动作 → 步序 `ActuatorCommand`）+ 执行驱动：查库 → 逐步下发 → 回执推进；动作含义的"库与执行"在此，"选哪个动作"归 biz-bionic（只按名字引用）。
-6. **统一服务契约**：四服务同一形（`start`/`stop`/`configure`/`trigger` + 事件上报），动词即行（查表执行，不写分支）；调度侧代码只写一份。
-7. **服务自保**：设备生死收 05 `kTypeDeviceDead` 波及即服务降级（`kTypeSvcState`）并在飞单结案；服务状态与错误以事件上报；新增事件一律出行（`EventDef` 声明即注册，见 [../policy.md](../policy.md)）。
+6. **心跳服务**：04 每拍唤醒（`tmr::every`，一期间隔 = 60e9/bpm）→ 速率表查行 → 每拍一条 `txio::command`（`action` = 节律行 effect，`arg` = amp×scale）驱动专用振动马达；波形由马达驱动生成（一期硬件，二期再定软件/硬件），节律表是服务数据。
+7. **统一服务契约**：五服务同一形（`start`/`stop`/`configure`/`trigger` + 事件上报），动词即行（查表执行，不写分支）；调度侧代码只写一份。
+8. **服务自保**：设备生死收 05 `kTypeDeviceDead` 波及即服务降级（`kTypeSvcState`）并在飞单结案；服务状态与错误以事件上报；新增事件一律出行（`EventDef` 声明即注册，见 [../policy.md](../policy.md)）。
 
-**不负责**：行为调度与触摸决策（[biz-bionic](./biz-bionic.md)：什么时候做什么、摸了之后干嘛——**同进程部署，但契约与号段分家**：1000/1003/1050/1051 归行为层，07 不产生不消费）、对话编排与联动策略（biz-dialog 与 biz-bionic——`kTypeDlgState` 由行为层消费，07 模块不感知对话）；设备字节、ioctl 代跑与看门狗机制本体（05）；IPC 协议语义（02）、事件循环与投递（01）、定时机制本体（04）；语音转换（06）；"选哪条曲线、选哪个动作"的调度决策（biz-bionic 按名字引用，库表住本模块）。
+**不负责**：行为调度与触摸决策（[biz-bionic](./biz-bionic.md)：什么时候做什么、摸了之后干嘛——**同进程部署，但契约与号段分家**：1000/1003/1050/1051 归行为层，07 不产生不消费）、对话编排与联动策略（biz-dialog 与 biz-bionic——`kTypeDlgState` 由行为层消费，07 模块不感知对话）；设备字节、ioctl 代跑与看门狗机制本体（05）；IPC 协议语义（02）、事件循环与投递（01）、定时机制本体（04）；语音转换（06）；"选哪条曲线、选哪个动作、哪个心率"的调度决策（biz-bionic 按名字引用，库表住本模块）。
 
 ## 内部构成
 
@@ -26,6 +27,7 @@
 | 呼吸服务 | 这一拍呼吸到哪？ | 呼吸执行器（事务型） | 04 节拍唤醒 → 曲线求值（纯函数）→ `txio::command` |
 | 体温服务 | 现在多暖、要不要加热？ | 体温计 + 加热片（事务型） | 05 周期读数 → 换算 + 迟滞闭环（纯函数）→ `txio::command` |
 | 动作服务 | 这个动作怎么动？ | 微动马达/舵机（事务型） | 动作库查步序（纯函数）→ 逐 `txio::command` + 回执推进 |
+| 心跳服务 | 心跳多快？ | 专用振动马达（事务型；带波形引擎可选） | 04 每拍唤醒 → 速率表查行 → 每拍 `txio::command`（action=effect，arg=amp×scale） |
 
 查表、求值都是轻量纯逻辑，inbox 线程直跑（同 06 语音前端），不代跑——阻塞都在 05 进程里代跑。
 
@@ -39,8 +41,9 @@
 | 呼吸 `kSvcBreath` | `scale`（幅度/频率微调） | `curve`（args: 曲线名）、`pause`、`resume` | 呼吸曲线表（名字 → 波形参数） |
 | 体温 `kSvcTemp` | `target`（目标温度/迟滞窗） | `heat_on` / `heat_off` | 换算系数（一行） |
 | 动作 `kSvcMotion` | `scale`（速度/力度缩放） | `play`（args: 动作名）、`halt` | 动作库（名字 → 步序 `ActuatorCommand` 序列） |
+| 心跳 `kSvcHeart` | `scale`（幅度缩放） | `rate`（args: 速率名）、`pause`、`resume` | 心跳节律表（名字 → bpm/amp/effect） |
 
-上表即服务动词的文档形：动词是行、查表执行——查无落空即 `kNoSuchVerb`/`kNoSuchAsset`，不写 `if` 分支；新增能力 = 加动词行，统一契约不变。瞬时动词（`curve`/`pause`/`resume`/`halt`/`heat_*`）完成即回执；过程动词（`play`）末步结案回执。
+上表即服务动词的文档形：动词是行、查表执行——查无落空即 `kNoSuchVerb`/`kNoSuchAsset`，不写 `if` 分支；新增能力 = 加动词行，统一契约不变。瞬时动词（`curve`/`rate`/`pause`/`resume`/`halt`/`heat_*`）完成即回执；过程动词（`play`）末步结案回执。
 
 ## 数据结构
 
@@ -49,7 +52,7 @@
 ```cpp
 // ===== bio.h：契约类型 + 门面（应用层唯一可见面） =====
 
-// 07 号段 600–699：600–609 公共、610–639 触摸、640–669 呼吸、670–689 体温、690–699 动作（预留）。
+// 07 号段 600–699：600–609 公共、610–639 触摸、640–669 呼吸、670–689 体温、690–699 心跳（690 内部节拍；动作完成走 602，无独立子段）。
 // biz-bionic 同进程部署：四操作进程内直调本体、五类事件进程内直投行为管道（不经 02）；
 // 与对话分支的联动经 02 notify（1000/1003 入、1050–1099 出，契约见 biz-bionic.md）。
 // 事件定义 = 策略行（policy.h，声明即注册）：满时策略随声明出生，不写分支。
@@ -62,13 +65,15 @@ inline constexpr EventDef kTypeTouch      {610, kBio, Qos::kBlock};     // 触�
 inline constexpr EventDef kTypeBreathTick {640, kBio, Qos::kDropCount}; // 04 用户事件模板（呼吸节拍）：只投 07 自己的服务管道——业务看不到它
 
 inline constexpr EventDef kTypeTempReport {670, kBio, Qos::kBlock};     // 温度上报（负载 = TempReport）：换算后温度，观测/联动依据
+inline constexpr EventDef kTypeHeartTick  {690, kBio, Qos::kDropCount}; // 心跳节拍（每拍一次）：只投 07 自己的服务管道——业务看不到它
 
-using SvcId = uint32_t;   // 服务编号：四服务固定值（不是发号），0 = 无效
+using SvcId = uint32_t;   // 服务编号：五服务固定值（不是发号），0 = 无效
 
 constexpr uint8_t kSvcTouch  = 1;   // 触摸服务
 constexpr uint8_t kSvcBreath = 2;   // 呼吸服务
 constexpr uint8_t kSvcTemp   = 3;   // 体温服务
 constexpr uint8_t kSvcMotion = 4;   // 动作服务
+constexpr uint8_t kSvcHeart  = 5;   // 心跳服务
 
 constexpr uint8_t kSvcDown     = 0;   // SvcStateInfo.state：停用
 constexpr uint8_t kSvcUp       = 1;   // 启用
@@ -139,9 +144,9 @@ class Bio;                  // 资源聚合体（定义在实现文件）：应�
 namespace bio {
 
 // ---- 仿生进程内（07 本体，启动时装配；biz-bionic 同进程直调） ----
-std::unique_ptr<Bio> create(Dispatcher&, Timer&, Ipc&);   // 资源出生（RAII）+ 四服务装配（各挂 05 订阅/04 节拍）
+std::unique_ptr<Bio> create(Dispatcher&, Timer&, Ipc&);   // 资源出生（RAII）+ 五服务装配（各挂 05 订阅/04 节拍）
 void serve(Bio&);            // 登记 RPC 处理器（预留：暂无跨进程客户端，交互走事件）
-void stop(Bio&);             // 资源死：停四服务 → 在飞 trigger kCancelled 结案 → 注销 02 挂接
+void stop(Bio&);             // 资源死：停五服务 → 在飞 trigger kCancelled 结案 → 注销 02 挂接
 
 // ---- 统一服务契约：四操作同一形，服务由 SvcId 指名——调度侧代码只写一份（调用方 = biz-bionic，同进程） ----
 bool start(Bio&, SvcId, PipeId events);      // 服务启用：挂 05 订阅/04 节拍，事件投 events（进程内直投）
@@ -182,6 +187,13 @@ struct MotionState {         // 动作服务状态
     double   scale = 1.0;        // 速度/力度缩放（scale 动词下发）
 };
 
+struct HeartState {          // 心跳服务状态
+    uint32_t row = 0;        // 当前节律（心跳节律表行号）
+    double   scale = 1.0;    // 幅度缩放（scale 动词下发）
+    bool     paused = false; // 逻辑暂停态：rate 暂停中只改行；resume 重锚
+    TimerHandle beat;        // 04 自跑节拍句柄（组号 = kSvcHeart；一期间隔 = 60e9/bpm，二期渲染可改）
+};
+
 struct SvcEntry {            // 服务档案，SvcTable：SvcId → SvcEntry
     SvcId    id;
     uint8_t  state = kSvcDown;
@@ -205,6 +217,13 @@ struct Move {                // 动作库行：名字 → 步序
     std::string name;        // "wink_ear" / "pat"……biz-bionic 按名字引用
     std::vector<MoveStep> steps;
 };
+
+struct HeartRateRow {        // 心跳节律表行（服务数据）：名字 → 节律
+    std::string name;        // "calm" / "sleepy" / "excited" / "scared"……biz-bionic 按名字引用
+    uint32_t    bpm;         // 每分钟拍数
+    double      amp;         // 幅度（0..1）
+    uint32_t    effect;      // 驱动波形库行号；0 = 默认（裸马达单脉冲，带引擎可映射 lub-dub）
+};
 ```
 
 ```cpp
@@ -215,15 +234,17 @@ class Bio {
 public:
     PipeId      inbox;      // 07 收件管道：02 转发的 05 事件 / 04 节拍 / RPC 分派
     Dispatcher& d;          // 01：投递走它
-    Timer&      timer;      // 04：呼吸节拍（every）与组
+    Timer&      timer;      // 04：呼吸/心跳节拍（every）与组
     Ipc&        ipc;        // 02：控制面 RPC + 事件收发
     SvcTable    services;   // 服务档案
     TouchState  touch;
     BreathState breath;
     TempState   temp;
     MotionState motion;
+    HeartState  heart;
     std::map<std::string, BreathCurve> curves;   // 呼吸曲线表（服务数据）
     std::map<std::string, Move>        moves;    // 动作库（服务数据）
+    std::map<std::string, HeartRateRow> rates;   // 心跳节律表（服务数据）
 };
 ```
 
@@ -238,6 +259,8 @@ double breath_curve(const BreathCurve&, double scale, uint64_t now_ns);         
 double temp_convert(double raw);                                                       // 原始读数 → 摄氏（换算系数一行）
 bool   hysteresis(double now_c, double target_c, double window_c, bool heating);       // 迟滞闭环判定
 std::expected<const Move*, int32_t> lookup_move(const MotionState&, const SvcReq&);    // 动作库查步序
+uint64_t heart_period_ns(uint32_t bpm);                                                // BPM → 周期（60e9 / bpm）
+std::optional<HeartRateRow> lookup_rate(const Bio&, const SvcReq&);                    // 心跳节律表查行
 Event  to_event(const TouchPoint&, PipeId, uint64_t now_ns);
 Event  to_event(const TempReport&, PipeId, uint64_t now_ns);
 
@@ -247,9 +270,11 @@ void on_rpc(Bio&, const Event&);            // 02 kTypeIpcRequest：svc_* 分派
 void on_touch(Bio&, const Event&);          // 05 触摸事件（452/450）→ 滤波/归一化 → kTypeTouch
 void on_breath_tick(Bio&, const Event&);    // 04 节拍（640）→ 曲线求值 → txio::command
 void on_temp_sample(Bio&, const Event&);    // 05 读数（450）→ 换算 + 迟滞闭环 → 加热 command + kTypeTempReport
+void on_heart_tick(Bio&, const Event&);     // 04 每拍（690）→ 查速率表 → txio::command（action=effect，arg=amp×scale）
 void on_actuator_done(Bio&, const Event&);  // 05 回执（451）→ 推进动作步序 / kTypeSvcDone 结案
 void on_device_dead(Bio&, const Event&);    // 05 kTypeDeviceDead（403）→ 服务降级 + 在飞单 kDead 结案
 void on_svc_cmd(Bio&, const SvcReq&, bool is_trigger);   // 动词表查行执行（configure/trigger 同形）
+void on_heart_rate(Bio&, const SvcReq&);        // rate 动词：查表改行 → 未暂停则取消重挂；暂停中只改行
 void run_step(Bio&, size_t);                // 动作步序推进：查库下发一步（末步结案 kTypeSvcDone）
 }
 ```
@@ -262,7 +287,7 @@ void run_step(Bio&, size_t);                // 动作步序推进：查库下发
 
 | 操作 | 调用方 | 调用线程 | 语义 |
 |---|---|---|---|
-| `create(Dispatcher&, Timer&, Ipc&)` | 仿生进程装配 | 启动时 | 资源出生（RAII）：造 07 本体并装配四服务 |
+| `create(Dispatcher&, Timer&, Ipc&)` | 仿生进程装配 | 启动时 | 资源出生（RAII）：造 07 本体并装配五服务 |
 | `serve(Bio&)` | 仿生进程装配 | 启动时 | 登记 RPC 处理器（预留：暂无跨进程客户端，交互走事件） |
 | `start(Bio&, SvcId, events)` | biz-bionic | 任意线程（同进程） | 服务启用：经 05 门面挂订阅/04 挂节拍，事件投 `events`（进程内直投）；回执 600（`kSvcUp`） |
 | `stop(Bio&, SvcId)` | biz-bionic | 任意线程（同进程） | 服务停用：撤订阅/节拍（`txio::cancel` / `tmr::cancel_group`），在飞单 `kCancelled` 结案；回执 600（`kSvcDown`） |
@@ -324,6 +349,23 @@ sequenceDiagram
 
 呼吸是常态自跑（07 内闭环），调度只在模式切换时惊动：`curve`/`pause`/`resume` 动词落到 04 的组语义（`pause_group`/`resume_group`，组号 = `kSvcBreath`），整组暂停/恢复不逐档撤（见 [04](./04-timer.md)「组语义」）。
 
+### 心跳循环（节拍 → 速率表 → 器件）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T04 as 04 时间堆
+    participant HR as 07 心跳服务
+    participant D05 as 05 事务进程
+
+    T04->>HR: kTypeHeartTick（tmr::every，一期间隔 = 60e9/bpm）
+    Note over HR: 速率表查行 → 组 ActuatorCommand（action=effect，arg=amp×scale）
+    HR->>D05: txio::command（心跳效果，波形由驱动生成）
+    D05-->>HR: kTypeActuatorDone（对账/观测）
+```
+
+心跳是常态自跑（07 内闭环），调度只在模式切换时惊动：`rate` 动词查节律表改行，未暂停则取消重挂；`pause` 用 `pause_group` 置逻辑暂停，`resume` 按当前节律取消重挂（重锚，应用暂停期间的 `rate` 变更）。`paused` 是唯一逻辑裁决源，04 组暂停只是机制——`resume` 不用 `resume_group`，避免机制态与逻辑态分叉。一期波形由马达驱动生成（裸马达 = 单脉冲，带波形引擎 = lub-dub），二期再判软件渲染或硬件波形；`kTypeHeartTick` 的间隔随实现而变（一期每拍，二期可为渲染 tick），事件号不变。
+
 ### 与 01/02/04 的对接
 
 | 来源 | 事件 | 07 怎么处理 |
@@ -334,11 +376,12 @@ sequenceDiagram
 | 02（05 桩转发） | `kTypeActuatorDone`（451） | `on_actuator_done`：步序推进 / `kTypeSvcDone` 结案 |
 | 02（05 桩转发） | `kTypeDeviceDead`（403） | `on_device_dead`：服务降级 `kTypeSvcState(kSvcDegraded)` + 在飞单 `kDead` 结案 |
 | 04 | `kTypeBreathTick`（640，呼吸节拍） | `on_breath_tick`：曲线求值 → `txio::command` |
-| 01 | —（不代跑） | 曲线求值/查表是轻量纯逻辑，inbox 线程直跑；设备阻塞代跑在 05 进程 |
+| 04 | `kTypeHeartTick`（690，心跳节拍） | `on_heart_tick`：查速率表 → `txio::command`（每拍一条） |
+| 01 | —（不代跑） | 曲线求值/查表/心率查表是轻量纯逻辑，inbox 线程直跑；设备阻塞代跑在 05 进程 |
 
 05 的事件负载与 [05](./05-device-io.md) 契约同形（`DeviceEventInfo`/`SensorSample`/`ActuatorResult`/`DeviceDeadInfo`），经 02 转发后由 05 桩还原成 05 号段事件进 `inbox`，`with(ev, …)` 按 `type` + `source`（`DeviceId`）归服务。
 
-**寻址约定（SourceId ↔ PeerId）**：07 是 02 的子进程端，`PeerId` 即 07 域的 `SourceId`（主进程 = 唯一对端）；05 事件的 `source` = `DeviceId`（透传，07 按它归服务），合成事件 `source` 填 0（与 02/03/06 同规则）；部位/曲线名/动作名是 07 域内语义，跨进程只传名字/编号，不传句柄。
+**寻址约定（SourceId ↔ PeerId）**：07 是 02 的子进程端，`PeerId` 即 07 域的 `SourceId`（主进程 = 唯一对端）；05 事件的 `source` = `DeviceId`（透传，07 按它归服务），合成事件 `source` 填 0（与 02/03/06 同规则）；部位/曲线名/动作名/心率名是 07 域内语义，跨进程只传名字/编号，不传句柄。
 
 ### 例子：摸头 → 耳朵动（反射一轮）
 
@@ -349,6 +392,9 @@ bio::start(*body, kSvcTouch,  行为管道);                      // kTypeTouch 
 bio::start(*body, kSvcMotion, 行为管道);
 bio::trigger(*body, SvcReq{.svc = kSvcBreath, .verb = "curve",
                            .args = R"({"curve":"calm"})"});  // 开呼吸（常态自跑）
+bio::start(*body, kSvcHeart,  行为管道);                      // 心跳常态自跑（回执进行为管道，节拍在 07 内部）
+bio::trigger(*body, SvcReq{.svc = kSvcHeart, .verb = "rate",
+                           .args = R"({"name":"calm"})"});    // 选静息节律
 
 // 行为管道消费者（biz-bionic，同进程）：决策摸头 → 耳朵动（行为决策表住 biz-bionic）
 void bionic::on_touch(Bionic& bb, TouchPoint t) {
@@ -363,6 +409,7 @@ void bionic::on_touch(Bionic& bb, TouchPoint t) {
 | 2 | `trigger` 到（行为决策回） | 动作服务：查动作库 → 步序下发 | —（受理回执） |
 | 3 | 05 动作回执 | 步序推进 | 末步 `kTypeSvcDone` |
 | 4 | 04 呼吸节拍到期 | 呼吸服务：曲线求值 → `txio::command` | —（自跑，不逐拍惊动调度） |
+| 5 | 04 心跳节拍到期 | 心跳服务：查速率表 → `txio::command`（action=effect，arg=amp×scale） | —（自跑，不逐拍惊动调度） |
 
 ### 例子：体温（常态自跑，调度只给目标）
 
@@ -381,11 +428,11 @@ bio::configure(*body, SvcReq{.svc = kSvcTemp, .verb = "target",
 
 - **风格**：沿用 01 约定——外壳函数式、类退居资源聚合体：门面 = `bio` 自由函数（头文件），内脏分纯/编排住 `bio`（实现文件，不跨模块直调）；类只做资源聚合体与库薄壳，原语就是门面函数；契约/账本是纯结构体，不带方法。
 - **门面准入**：新操作先问能否用既有门面组合实现——能则写成门面语法糖（参数适配、无新不变量），不能才新增门面原语；门面只增原语，不增类方法（演进防火墙）。
-- **统一服务契约**：服务 = 动词表 + 设备绑定——调度只认 `SvcId` + 动词 + 参数（JSON）；`start`/`stop`/`configure`/`trigger` 四操作四服务同一形，调度侧代码只写一份；新增服务能力 = 加动词行，契约不变。
+- **统一服务契约**：服务 = 动词表 + 设备绑定——调度只认 `SvcId` + 动词 + 参数（JSON）；`start`/`stop`/`configure`/`trigger` 四操作五服务同一形，调度侧代码只写一份；新增服务能力 = 加动词行，契约不变。
 - **动词即行**：动词表是行不是分支——查表落空 = `kNoSuchVerb`/`kNoSuchAsset`，编排代码里长出按服务/动词选处置的 `if` 即违规（同 [../policy.md](../policy.md) 准入）；`configure`/`trigger` 同走 `on_svc_cmd` 一条查表路，只在回执时机上分瞬时/过程。
-- **库表归属**：触摸点映射表、呼吸曲线表、动作库 = 服务数据（07 内政，改表不改代码）；biz-bionic 只按名字/编号引用，触发消息不带参数细节。
+- **库表归属**：触摸点映射表、呼吸曲线表、动作库、心跳节律表 = 服务数据（07 内政，改表不改代码）；biz-bionic 只按名字/编号引用，触发消息不带参数细节。
 - **机械性切面**：与业务无关且重复的机械动作一律 `with（切面…, 本体）` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`、`rpc` 桩壳（预留：恢复客户端半边时启用）、在飞 trigger 对账 `ticket`/`settle`、inbox 分流 `with(ev, …)`；"迟到必丢弃计数""stop 后一律拒绝"等顺序条款由切面吸收；新增机械动作先过切面准入（工厂 + 参数审查）。
-- **号段**：07 占 600–699——600–609 公共（600 状态 / 601 错误 / 602 回执）、610–639 触摸（610）、640–669 呼吸（640 内部节拍）、670–689 体温（670）、690–699 动作（预留，完成走 602）；内部事件只投 07 自己的服务管道——同进程也不进行为管道（biz-bionic 只见 600/601/602/610/670）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
+- **号段**：07 占 600–699——600–609 公共（600 状态 / 601 错误 / 602 回执）、610–639 触摸（610）、640–669 呼吸（640 内部节拍）、670–689 体温（670）、690–699 心跳（690 内部节拍；动作完成走 602，无独立子段）；内部事件只投 07 自己的服务管道——同进程也不进行为管道（biz-bionic 只见 600/601/602/610/670）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
 - **背压**：不写分支、写行——满时策略 = 契约块的 `EventDef` 行（下表即行的文档形）：
 
 | 行 | 策略 | 为什么 |
@@ -394,13 +441,15 @@ bio::configure(*body, SvcReq{.svc = kSvcTemp, .verb = "target",
 | 610 触摸 | `kBlock` 关键阻塞 | 低频反射依据，丢 = 摸了没反应 |
 | 670 温度上报 | `kBlock` 关键阻塞 | 秒级低频，联动依据不丢也堵不住 |
 | 640 呼吸节拍（内部） | `kDropCount` 丢弃并计数 | 节拍可丢：相位按墙上时钟求值自愈，丢拍只少一次唤醒（与 04 跳积压同精神） |
+| 690 心跳节拍（内部） | `kDropCount` 丢弃并计数 | 每拍独立可丢：丢一拍只少一次脉动，下一拍照常（无相位累计） |
 
 - **触摸反射**：每次反射都经 biz-bionic 决策（07 不自作主张）——触摸服务只答"摸了哪里"（滤波/合并/归一化），动作服务只答"这个动作怎么动"（查库执行），"摸了之后干嘛"的决策在行为层一处收口；**不兜底**：biz-bionic 未装配/已 stop 时触摸只上报不动作（一期），兜底反射表见「优化预留」。
-- **节拍自愈**：呼吸曲线相位按 `clock_ns()` 对曲线周期取模求值，不按拍数累计——丢拍、卡顿、跳积压都只少一次唤醒，不累积漂移（04 fixed-rate 的对偶）；模式切换 = 04 组整组调度（`pause_group`/`resume_group`，组号 = `kSvcBreath`）。
+- **节拍自愈**：呼吸曲线相位按 `clock_ns()` 对曲线周期取模求值，不按拍数累计——丢拍、卡顿、跳积压都只少一次唤醒，不累积漂移（04 fixed-rate 的对偶）；模式切换 = 04 组整组调度（`pause_group`/`resume_group`，组号 = `kSvcBreath`）。心跳按拍独立、不做相位累计：`rate` 变更取消重挂，`pause` 用 `pause_group` 置逻辑暂停，`resume` 按当前节律取消重挂（重锚，组号 = `kSvcHeart`），丢拍只少一次脉动。
 - **动作执行**：一单在飞（并发 `trigger` 返 `kBusy`）；步序逐单下发、回执推进，末步结案 `kTypeSvcDone`；新 `trigger` 到达时当前动作 `kCancelled` 结案换新（反射覆盖语义），排队形预留；执行语义在此定死，"选哪个动作"归 biz-bionic。
+- **心跳执行**：每拍独立一条 `txio::command`（action=effect，arg=amp×scale），不设一单在飞、不进 `kBusy`；`rate` 变更取消重挂（暂停中只改行），`pause` 用 `pause_group`、`resume` 取消重锚，丢拍只少一次脉动；一期波形住驱动（裸马达 = 单脉冲，带引擎 = lub-dub），二期再判软件/硬件。
 - **错误**：不写分支——设备错误住 05 的 `ErrPolicy` 行（`kPeriphOpFail` 翻 `ActuatorResult.status` / `kPeriphDead` 置死，见 [../policy.md](../policy.md)），07 不新增错误源行；服务级原因（`SvcErr`）翻进 `SvcResult.status`/`SvcErrorInfo.err`（同 06 `AiErr` 形）；设备死 = 服务降级（`kTypeSvcState(kSvcDegraded)`）+ 在飞单 `kDead` 结案，恢复只走服务重启（`stop`/`start`）或进程重启（主进程拉起），不做原地自愈（同 05 置死语义）。
 - **超时**：不写"挂不挂"的分支——07 自己不挂看门狗，设备生死由 05 看门狗兜底（超时即 `kTypeDeviceDead` 波及结案，`kSvcTrigger` 的 `OpPolicy` 行 = 无超时，见 [../policy.md](../policy.md)）；biz-bionic 同进程直调无 RPC 往返（联动事件 1000/1003/1050/1051 全 notify 单向，无超时行）。
-- **线程安全**：门面任意线程可调（biz-bionic 同进程直调，客户端桩半边预留）；`inbox` 消费单线程裁决（服务状态、曲线相位、动作步序、闭环判定都在 inbox 线程）；`SvcTable` 一把锁多写单读（调用线程登记、inbox 消费线程销账）；曲线/动作库查表只读，改表走停服再起。
-- **生命周期**：`SvcId` 四服务固定值（不是发号）；trigger `seq` 单调发号不复用（天然无 ABA）；在飞单生死走 `ticket`/`settle`；禁裸 `new/delete`；05 设备句柄、04 堆句柄不出各自模块边界，07 只见 `DeviceId`/`TimerHandle`/名字。
-- **stop()**：停四服务（撤订阅/节拍）→ 在飞 trigger `kCancelled` 结案 → 注销 02 挂接；之后门面调用一律拒绝（`live`）。
-- **优化预留**：客户端桩半边恢复（主进程远程观测/控制服务，与 06 桩壳同构）；兜底反射表（biz-bionic 未装配时 07 按表本地反射，表由行为层下发）；子进程直连（02）：05 ↔ 07 免主进程转发，反射路径再省两跳；动作库/曲线表 Lua 化（sol2 热改表，见 [../tech-stack.md](../tech-stack.md)）；流式侧联动（声效走 05 流式，同经主进程转发）；多点手势（合并窗口扩展为手势识别）；排队形动作（串行队列替代打断换新）。
+- **线程安全**：门面任意线程可调（biz-bionic 同进程直调，客户端桩半边预留）；`inbox` 消费单线程裁决（服务状态、曲线相位、动作步序、心跳节律、闭环判定都在 inbox 线程）；`SvcTable` 一把锁多写单读（调用线程登记、inbox 消费线程销账）；曲线/动作库/节律表查表只读，改表走停服再起。
+- **生命周期**：`SvcId` 五服务固定值（不是发号）；trigger `seq` 单调发号不复用（天然无 ABA）；在飞单生死走 `ticket`/`settle`；禁裸 `new/delete`；05 设备句柄、04 堆句柄不出各自模块边界，07 只见 `DeviceId`/`TimerHandle`/名字。
+- **stop()**：停五服务（撤订阅/节拍）→ 在飞 trigger `kCancelled` 结案 → 注销 02 挂接；之后门面调用一律拒绝（`live`）。
+- **优化预留**：客户端桩半边恢复（主进程远程观测/控制服务，与 06 桩壳同构）；兜底反射表（biz-bionic 未装配时 07 按表本地反射，表由行为层下发）；子进程直连（02）：05 ↔ 07 免主进程转发，反射路径再省两跳；动作库/曲线表 Lua 化（sol2 热改表，见 [../tech-stack.md](../tech-stack.md)）；流式侧联动（声效走 05 流式，同经主进程转发）；多点手势（合并窗口扩展为手势识别）；排队形动作（串行队列替代打断换新）；心跳波形生成位置（一期驱动，二期再判软件/硬件）。

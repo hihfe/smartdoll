@@ -27,7 +27,7 @@ metadata:
 
 边界：
 - 不管模块划分、依赖方向、抽象层次（归 architecture-analysis）。
-- 不管测试内容与质量（归 code-testing）。
+- 不管测试内容与质量（归 doll-dev）。
 - 不自动修改代码；只改用户确认过的问题。
 - 不把格式化差异、个人偏好列为必须改。
 </knowledge>
@@ -51,7 +51,7 @@ metadata:
 - 权限：默认只读；apply=true 且用户确认后才修改已列问题。
 - 非目标：不做架构评审、测试评审、性能优化、格式化。
 - 依赖：目标代码可读；`git diff` 可用；不要求构建或运行测试。
-- 相关技能：`.opencode/skills/architecture-analysis/SKILL.md`、`.opencode/skills/code-testing/SKILL.md`。
+- 相关技能：`.opencode/skills/architecture-analysis/SKILL.md`、`.opencode/skills/doll-dev/SKILL.md`。
 
 ## AOP 切面
 
@@ -193,7 +193,7 @@ apply=true 时，等用户确认后只改已列问题，改完汇总；apply=fal
 ## 参考文件
 
 - `.opencode/skills/architecture-analysis/SKILL.md`：模块划分与依赖方向细则。
-- `.opencode/skills/code-testing/SKILL.md`：测试内容与质量细则。
+- `.opencode/skills/doll-dev/SKILL.md`：实现与测试细则（含测试十条）。
 - `tests/README.md`：回归与压力用例评估协议。
 </note>
 

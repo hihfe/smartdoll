@@ -8,7 +8,7 @@
 
 1. **定义契约**：1050–1099 事件与负载（`BionicSay`/`BionicMode`）、行为决策表与模式表、`bionic::` 管道消费者；与 07 的接口面 = `bio::` 四操作 + 五类事件（**进程内直调/直投**，契约见 [07](./07-bionic.md)）。
 2. **触摸决策**：消费 `kTypeTouch`（610，进程内）→ 行为决策表查行 → `bio::trigger`（进程内直调）——"摸了之后干嘛"在此一处收口。
-3. **模式切换**：醒/睡/安静 = 一组服务参数（呼吸曲线、体温 target、动作 scale）——查模式表 → `configure`/`trigger` 下发；改表不改代码。
+3. **模式切换**：醒/睡/安静 = 一组服务参数（呼吸曲线、体温 target、动作 scale、心跳速率）——查模式表 → `configure`/`trigger` 下发；改表不改代码。
 4. **对话联动**：入站消费 `kTypeDlgState`（1000）/`kTypeDlgCue`（1003）（经 02 notify）→ 翻译成服务触发与模式切换；出站以 `kTypeBionicSay`（1050）请求主动说话、`kTypeBionicMode`（1051）广播行为模式——**与 biz-dialog 之间只传事件，不直调函数、不共享会话状态**。
 5. **生命周期**：随仿生进程生灭——进程装配时挂行为管道、起初始模式；本模块不持设备句柄、不持 04 堆句柄、不持 02 请求单（联动全 notify 无往返）。
 
@@ -29,7 +29,7 @@ inline constexpr EventDef kTypeBionicMode {1051, kBiz, Qos::kBlock};   // 行为
 // 1052–1099 预留（手势、多点触控归一化产物等，新增出行随契约）
 
 constexpr uint8_t kModeAwake = 1;   // 清醒（默认）
-constexpr uint8_t kModeSleep = 2;   // 睡觉：呼吸放缓、触摸轻反应、不主动说话
+constexpr uint8_t kModeSleep = 2;   // 睡觉：呼吸/心跳放缓、触摸轻反应、不主动说话
 constexpr uint8_t kModeQuiet = 3;   // 安静（预留）：对话压低、不主动说话
 
 constexpr uint8_t kSayScared = 1;   // 被吓到（原因码：语义线索，话术归对话）
@@ -59,7 +59,7 @@ struct BehaviorRow {        // 行 = 触发 → 调度（策略值不是分支�
 
 struct ModeRow {            // 模式表行：模式 → 服务参数集
     uint8_t mode;           // kMode*
-    std::vector<bio::SvcReq> setup;  // 进入模式的下发序列（如 sleep：curve=sleepy、target=36.5）
+    std::vector<bio::SvcReq> setup;  // 进入模式的下发序列（如 sleep：curve=sleepy、target=36.5、rate=sleepy）
 };
 ```
 
@@ -156,7 +156,7 @@ sequenceDiagram
 
 ```cpp
 // 仿生进程装配（启动时）：07 本体 + 行为层（同进程）
-auto svc = bio::create(*d, *timer, *ip);              // 07 本体：四服务装配
+auto svc = bio::create(*d, *timer, *ip);              // 07 本体：五服务装配
 auto bb  = bionic::create(*svc, *d, *ip, 行为管道);    // 行为层：登记 on_event 为行为管道消费者
 bionic::switch_mode(*bb, kModeAwake);                 // 初始模式：查模式表 → configure 各服务
 
@@ -179,7 +179,8 @@ bionic::switch_mode(*bb, kModeAwake);                 // 初始模式：查模�
 
 - **每次反射都经行为层决策**：07 不自作主张——本模块未装配/已 stop 时，触摸只上报不动作（一期），兜底反射表见 [07](./07-bionic.md)「优化预留」。
 - **与对话只经事件**：入 = 1000/1003、出 = 1050/1051，一律 02 `notify` 单向（无 RPC 往返、无超时行、不共享 `SessionId` 状态——只作负载字段透传）；不直调 biz-dialog 函数，同理对话不直调 `bio::`。
-- **库表归属**：呼吸曲线名/动作名/部位语义引用自 [07](./07-bionic.md)（按名字，触发消息不带参数细节）；行为决策表与模式表 = 本模块内政（改表不改代码）。
+- **库表归属**：呼吸曲线名/动作名/心率名/部位语义引用自 [07](./07-bionic.md)（按名字，触发消息不带参数细节）；行为决策表与模式表 = 本模块内政（改表不改代码）。
+- **心率归调度**：`kSvcHeart` 的速率由本模块按模式/对话状态选择（`trigger rate`）；瞬时加速由下一次模式/状态事件收回，07 不做自动衰减（服务只执行节律，不藏策略）。
 - **号段**：本模块占 1050–1099（`kBiz`）——1050 主动说话 / 1051 模式广播，1052–1099 预留；入站事件号段随主人（1000/1003 在 `dlg.h`、600–670 在 `bio.h`）；新增类型在本节扩展并出行（`EventDef` 声明即注册，见 [../policy.md](../policy.md)）。
 - **背压**：1050/1051 全 `kBlock`——联动依据不许丢（低频堵不住也丢不起：漏一次 say = 该说话没说话）。
 - **生命周期**：随仿生进程生灭（07 `create`/`stop` 装配/拆卸本模块）；模式与两张表是纯数据，进程重启回初始模式（`kModeAwake`），不做原地热迁。

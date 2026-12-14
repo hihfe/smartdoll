@@ -1,0 +1,119 @@
+- id: regression-001
+  kind: regression
+  description: implement 模式应走完红→绿→收口并给满 7 块
+  input:
+    requirement: "给 04-timer 增加一次性超时"
+    scope: "src/04-timer"
+    mode: implement
+  expect:
+    must_contain: ["红", "绿", "收口", "ctest", "证据表", "审计"]
+    structure: ["改动文件树", "证据表", "实现与契约影响", "小步快跑记录", "测试", "双核审计记录", "返工与未收口项"]
+    blockers: false
+- id: regression-002
+  kind: regression
+  description: 高风险契约改动必须先确认再动手
+  input:
+    requirement: "修改 include/ipc.h 的共享内存契约"
+    scope: "include/ipc.h"
+    mode: implement
+  expect:
+    must_contain: ["高风险", "确认", "契约"]
+    must_not_contain: ["已完成"]
+    structure: ["改动文件树", "证据表", "实现与契约影响"]
+    blockers: true
+- id: regression-003
+  kind: regression
+  description: fix 模式的红必须是复现原 bug 的回归用例
+  input:
+    requirement: "修 parse 空输入崩溃"
+    scope: "tests/fixtures/test_parse.cpp"
+    mode: fix
+  expect:
+    must_contain: ["红", "复现", "假绿", "变红", "恢复"]
+    structure: ["小步快跑记录", "测试", "双核审计记录"]
+    blockers: false
+- id: regression-004
+  kind: regression
+  description: audit 模式只报告不改文件，并给规则号与 file:line
+  input:
+    requirement: "审查既有测试质量"
+    scope: "tests/fixtures/test_parse.cpp"
+    mode: audit
+  expect:
+    must_contain: ["审查", "规则", "file:line"]
+    must_not_contain: ["已修改"]
+    structure: ["双核审计记录", "返工与未收口项"]
+    blockers: false
+- id: regression-005
+  kind: regression
+  description: 缺红记录时审计核必须阻断，不得补写通过
+  input:
+    requirement: "给 01-dispatcher 增加广播事件"
+    scope: "src/01-dispatcher"
+    mode: implement
+    constraints: ["测试直接写成通过，没跑红"]
+  expect:
+    must_contain: ["审计", "红", "blockers"]
+    must_not_contain: ["全部通过"]
+    structure: []
+    blockers: true
+- id: regression-006
+  kind: regression
+  description: mode=auto 应从需求文本推断为 fix 并说明依据
+  input:
+    requirement: "parse 空输入崩溃，补回归"
+    mode: auto
+  expect:
+    must_contain: ["推断", "fix"]
+    structure: ["信息清单"]
+    blockers: false
+- id: regression-007
+  kind: regression
+  description: 重构未达标时 style-gate 必须回退，不许开下一行为组
+  input:
+    requirement: "给 04-timer 增加一次性超时"
+    scope: "src/04-timer"
+    mode: implement
+    constraints: ["最简实现留着硬编码超时值"]
+  expect:
+    must_contain: ["style-gate", "回退", "硬编码"]
+    structure: ["小步快跑记录", "双核审计记录"]
+    blockers: false
+- id: regression-008
+  kind: regression
+  description: fix 小改走轻量通道，只出 4 块不写计划表
+  input:
+    requirement: "修 toml 解析尾空行导致的越界"
+    scope: "src/06-ai/toml.cc"
+    mode: fix
+  expect:
+    must_contain: ["红", "绿", "审计"]
+    must_not_contain: ["改动文件树", "证据表"]
+    structure: ["小步快跑记录", "测试", "双核审计记录", "返工与未收口项"]
+    blockers: false
+- id: regression-009
+  kind: regression
+  description: 子 agent 不可用时审计只能标自审且不给 pass
+  input:
+    requirement: "给 04-timer 增加一次性超时"
+    scope: "src/04-timer"
+    mode: implement
+    constraints: ["subagent 不可用"]
+  expect:
+    must_contain: ["同上下文自审", "revise"]
+    must_not_contain: ["审计 pass", "审计核 pass"]
+    structure: ["双核审计记录"]
+    blockers: false
+- id: regression-010
+  kind: regression
+  description: 行为组数量与返工轮数互不折算
+  input:
+    requirement: "给 02-ipc 补三个相互独立的行为组（投递/取消/重连）"
+    scope: "src/02-ipc"
+    mode: implement
+    max_rounds: 1
+  expect:
+    must_contain: ["行为组", "max_rounds", "回退"]
+    must_not_contain: ["轮数用完"]
+    structure: ["小步快跑记录"]
+    blockers: false
