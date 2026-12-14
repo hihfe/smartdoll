@@ -191,6 +191,12 @@ add_library(dlg STATIC src/biz-dialog/dlg.cc)
 target_link_libraries(dlg PUBLIC doll_contracts disp tmr ipc ai06)
 target_include_directories(dlg PRIVATE src/biz-dialog)
 
+# 仿生设备服务层（M2）：五服务（触摸/呼吸/体温/动作/心跳）动词表 + 05 事务宿主
+# 一期具体设备先 mock：宿主 txio::TxnIo 与假壳由装配处注入，服务代码不绑硬件。
+add_library(bio STATIC src/07-bionic/bio.cc)
+target_link_libraries(bio PUBLIC doll_contracts disp tmr ipc txio)
+target_include_directories(bio PRIVATE src/07-bionic)
+
 # ===== T3 文件出入口与四进程可执行 =====
 add_library(doll_wav STATIC tools/audio/wav_io.cc tools/audio/wav_pcm_shell.cc)
 target_link_libraries(doll_wav PUBLIC doll_contracts stio)

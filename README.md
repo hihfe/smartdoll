@@ -12,7 +12,7 @@
 smartdoll 是一个**多进程、事件驱动**的智能玩偶系统，目标是在一块 Linux 开发板上同时跑通两条业务线：
 
 - **对话**：麦克风采集 → 语音识别（ASR）→ 大模型（LLM）→ 语音合成（TTS）→ 扬声器播放。
-- **仿生**：触摸反馈、呼吸节律、体温控制与动作输出，并能与对话状态联动。
+- **仿生**：触摸反馈、呼吸节律、体温控制、动作输出与心跳节律，并能与对话状态联动。
 
 主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO、AI、对话、仿生等能力各自运行在独立子进程中。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与恢复。
 
@@ -70,7 +70,7 @@ flowchart LR
 | M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | ✅ 流式 + 事务 + 事件型 watch；watch_edge / 真机壳待二期 |
 | M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选）+ 唤醒词 KWS |
 | M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
-| M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | 📝 设计完成，待落地 |
+| M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | ✅ 五服务（触摸/呼吸/体温/动作/心跳）+ mock 设备；真机壳待 BOM |
 | M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
 
 > 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS 通过引擎注入缝接入，LLM 经 03 客户端桩走 HTTP/SSE。ASR/TTS 已内置 sherpa-onnx 真机适配层（可选依赖，见下），无动态库时自动回退到桩工厂。
@@ -84,6 +84,8 @@ flowchart LR
 │   ├── ipc.h                # 02 进程间通信
 │   ├── tmr.h                # 04 定时器
 │   ├── dev.h / stio.h       # 05 设备契约与流式 IO
+│   ├── txio.h               # 05 事务/事件设备门面
+│   ├── bio.h                # 07 仿生设备服务契约
 │   ├── ai.h                 # 06 AI 域
 │   ├── policy.h             # 策略注册表（事件 / 单据 / 错误 / 设备 / 退避）
 │   ├── media.h              # 共享语音契约
@@ -93,7 +95,8 @@ flowchart LR
 │   ├── 02-ipc/
 │   ├── 04-timer/
 │   ├── 05-device-io/
-│   └── 06-ai/
+│   ├── 06-ai/
+│   └── 07-bionic/
 ├── tests/
 │   ├── unit/                # 纯函数与契约测试
 │   ├── mech/                # 机制 / 并发 / 时序测试
@@ -435,7 +438,8 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
 - [x] 03 网络 HTTP 客户端（LLM 文本流、重连退避、02 RPC/客户端桩）
 - [x] 03 终端线格式/accept/消息/语音帧（12B 头 + JSON + PCM）
 - [ ] 03 hub 终端事件接线（201/语音块到 M2）
-- [ ] 07 仿生设备服务 + biz-bionic 行为调度
+- [x] 07 仿生设备服务（触摸/呼吸/体温/动作/心跳五服务 + mock 设备）
+- [ ] biz-bionic 行为调度（触摸决策 / 模式切换 / 对话联动）
 - [x] 对话分支 biz-dialog 四步流水线（WAV 本地路 + 多轮 + barge-in）
 - [x] 唤醒词：sherpa KWS 常驻流 + 515 → 空闲开会话（mock/真机可选）
 - [x] 主进程拉起与等待（hub 星型转发 + 多进程 mock/real e2e）

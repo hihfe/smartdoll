@@ -19,7 +19,7 @@ public:
         last_channel.store(channel, std::memory_order_relaxed);
         {
             std::unique_lock lk(mu_);
-            entered_ = true;
+            sample_entered_ = true;
             cv_.notify_all();
             cv_.wait(lk, [&] { return !block_sample_; });
         }
@@ -33,6 +33,12 @@ public:
         command_calls.fetch_add(1, std::memory_order_relaxed);
         last_action.store(action, std::memory_order_relaxed);
         last_arg.store(arg, std::memory_order_relaxed);
+        {
+            std::unique_lock lk(mu_);
+            command_entered_ = true;
+            cv_.notify_all();
+            cv_.wait(lk, [&] { return !block_command_; });
+        }
         return command_rc.load(std::memory_order_relaxed);
     }
 
@@ -46,15 +52,30 @@ public:
     void block_next_sample() {
         std::lock_guard lk(mu_);
         block_sample_ = true;
-        entered_ = false;
+        sample_entered_ = false;
     }
     bool wait_sample_entered(std::chrono::milliseconds timeout) {
         std::unique_lock lk(mu_);
-        return cv_.wait_for(lk, timeout, [&] { return entered_; });
+        return cv_.wait_for(lk, timeout, [&] { return sample_entered_; });
     }
     void unblock_sample() {
         std::lock_guard lk(mu_);
         block_sample_ = false;
+        cv_.notify_all();
+    }
+
+    void block_next_command() {
+        std::lock_guard lk(mu_);
+        block_command_ = true;
+        command_entered_ = false;
+    }
+    bool wait_command_entered(std::chrono::milliseconds timeout) {
+        std::unique_lock lk(mu_);
+        return cv_.wait_for(lk, timeout, [&] { return command_entered_; });
+    }
+    void unblock_command() {
+        std::lock_guard lk(mu_);
+        block_command_ = false;
         cv_.notify_all();
     }
 
@@ -74,7 +95,9 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool block_sample_ = false;
-    bool entered_ = false;
+    bool sample_entered_ = false;
+    bool block_command_ = false;
+    bool command_entered_ = false;
 };
 
 inline DeviceFactory fake_factory(std::shared_ptr<FakeDeviceShell> shell) {

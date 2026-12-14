@@ -39,8 +39,8 @@ ctest --test-dir build -R '<name substring>' --output-on-failure
 - `include/*.h` is the application-visible contract: namespaces/free-function facades plus opaque resource aggregates. Implementation classes and library types stay in `src/`.
 - `src/NN-*` implements the module documented by `doc/modules/NN-*.md`; `biz-*` is the business layer. `tools/apps/*_main.cc` are the process entrypoints; binaries land in `build/tools/`.
 - `doll-hub` is a pure relay/supervisor. `doll-ai`, `doll-net`, `doll-stio`, and `doll-dialog` are child processes, each owning its own dispatcher, IPC endpoint, and timer loop. Control messages use UDS; bulk audio uses shared memory; eventfd wakes the peer.
-- Main CMake targets: `disp`, `tmr`, `ipc`, `stio`, `txio`, `net03`, `ai06`, `dlg`, `doll_apps`, `doll_wav`.
-- `src/07-bionic/` and `src/biz-bionic/` do not exist yet: their docs are design-only, not landed code.
+- Main CMake targets: `disp`, `tmr`, `ipc`, `stio`, `txio`, `net03`, `ai06`, `dlg`, `bio`, `doll_apps`, `doll_wav`.
+- `src/07-bionic/` exists with the five services (touch/breath/temp/motion/heart) wired to 05 via an injected `txio::TxnIo`; concrete devices are mocked through `DeviceShell` until the BOM lands. `src/biz-bionic/` does not exist yet: its doc is design-only, not landed code.
 
 ## Rules that are easy to violate
 
@@ -74,4 +74,4 @@ DOLL_DISP_BACKEND=auto|uring|epoll ./build/tools/doll-hub ...
 - Overview and command examples: `README.md`.
 - Process/module map: `doc/Architecture.md`.
 - Policies and event segments: `doc/policy.md`; aspects: `doc/with.md`.
-- Repo-local workflow skills: `.opencode/skills/doll-code/`, `.opencode/skills/code-style-audit/`, `.opencode/skills/code-testing/`. Load them when implementing or reviewing code and tests.
+- Repo-local workflow skills: `.opencode/skills/doll-dev/` (implementation + tests), `.opencode/skills/code-style-audit/`, `.opencode/skills/architecture-analysis/`. Load them when implementing or reviewing code and tests.

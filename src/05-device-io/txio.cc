@@ -192,30 +192,35 @@ void mark_dead(TxnIo& io, DeviceId dev, int32_t why, uint64_t stall_ns) {
 void finish_read(TxnIo& io, IoId id, DeviceId dev, int rc, double value,
                  uint32_t code, bool is_event) {
     OpPolicy row = is_event ? kOpEventIo : kOpTxIo;
+    if (rc < 0 && txio::is_fatal_periph_error(rc)) {
+        mark_dead(io, dev, rc, 0);                 // 置死即释放 busy：新单必须被拒
+    } else {
+        auto rec = find_device(io, dev);
+        if (rec) rec->busy.store(false, std::memory_order_release);   // 壳已返回，先让位再投回执
+    }
     with(settle(io.tickets, id, row, &io.timer), [&](IoTicket& tk) {
         const uint64_t now = clock_ns();
         if (is_event && rc > 0) {
             disp::post(io.d, txio::make_device_event(tk.dev, code, now, tk.reply));
         } else if (!is_event && rc >= 0) {
             disp::post(io.d, txio::make_sensor_sample(tk.dev, tk.channel, value, now, tk.reply));
-        } else if (rc < 0 && txio::is_fatal_periph_error(rc)) {
-            mark_dead(io, tk.dev, rc, 0);
-        } else if (rc < 0) {
+        } else if (rc < 0 && !txio::is_fatal_periph_error(rc)) {
             io.dropped_ops.fetch_add(1, std::memory_order_relaxed);
         }
     });
-    auto rec = find_device(io, dev);
-    if (rec) rec->busy.store(false, std::memory_order_release);
 }
 
 void finish_command(TxnIo& io, IoId id, DeviceId dev, uint32_t action, int rc) {
+    if (rc < 0 && txio::is_fatal_periph_error(rc)) {
+        mark_dead(io, dev, rc, 0);                 // 置死即释放 busy
+    } else {
+        auto rec = find_device(io, dev);
+        if (rec) rec->busy.store(false, std::memory_order_release);   // 壳已返回，先让位再投回执
+    }
     with(settle(io.tickets, id, kOpTxIo, &io.timer), [&](IoTicket& tk) {
         const int32_t status = rc < 0 ? rc : 0;
         disp::post(io.d, txio::make_actuator_done(tk.dev, action, status, clock_ns(), tk.reply));
-        if (rc < 0 && txio::is_fatal_periph_error(rc)) mark_dead(io, tk.dev, rc, 0);
     });
-    auto rec = find_device(io, dev);
-    if (rec) rec->busy.store(false, std::memory_order_release);
 }
 
 bool acquire_device_slot(TxnIo& io, const std::shared_ptr<DeviceRec>& rec) {
