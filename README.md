@@ -5,7 +5,7 @@
 ![C++23](https://img.shields.io/badge/C%2B%2B-23-blue)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2024.04-orange)
 ![Build](https://img.shields.io/badge/build-CMake-064F8C)
-![Tests](https://img.shields.io/badge/tests-447%20total-brightgreen)
+![Tests](https://img.shields.io/badge/tests-490%20ctest-brightgreen)
 
 ## 项目简介
 
@@ -14,7 +14,7 @@ smartdoll 是一个**多进程、事件驱动**的智能玩偶系统，目标是
 - **对话**：麦克风采集 → 语音识别（ASR）→ 大模型（LLM）→ 语音合成（TTS）→ 扬声器播放。
 - **仿生**：触摸反馈、呼吸节律、体温控制、动作输出与心跳节律，并能与对话状态联动。
 
-主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO、AI、对话、仿生等能力各自运行在独立子进程中。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与恢复。
+主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO（流式）、AI、对话等能力各自运行在独立子进程中（仿生进程与事务 IO 进程目前仍是库形态，未装配为独立进程）。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与监护（崩溃后自动重启待落地）。
 
 ## 架构
 
@@ -93,10 +93,12 @@ flowchart LR
 ├── src/
 │   ├── 01-dispatcher/
 │   ├── 02-ipc/
+│   ├── 03-net/
 │   ├── 04-timer/
 │   ├── 05-device-io/
 │   ├── 06-ai/
-│   └── 07-bionic/
+│   ├── 07-bionic/
+│   └── biz-dialog/
 ├── tests/
 │   ├── unit/                # 纯函数与契约测试
 │   ├── mech/                # 机制 / 并发 / 时序测试
@@ -115,12 +117,12 @@ flowchart LR
 - Ubuntu 24.04（其它 Linux 发行版需自行准备依赖）
 - `g++-13` 或支持 C++23 的编译器
 - CMake ≥ 3.20
-- Catch2 v3、ALSA 开发库、Boost 头文件
+- Catch2 v3、ALSA 开发库、Boost 头文件、nlohmann/json 头文件
 - `liburing` 与 `moodycamel::ConcurrentQueue` 已随仓库放在 `vendor/sysroot/`，无需联网拉取；`liburing` 可选（缺失时 01 自动走 epoll 后端）
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev
+sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev nlohmann-json3-dev
 # aarch64 交叉工具链首次构建（自建 GCC 13.3）另需：
 sudo apt install -y libgmp-dev libmpfr-dev libmpc-dev
 ```
@@ -142,7 +144,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **447 个 CTest 条目**（含每目标 epoll 整跑，见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
+当前共 **490 个 CTest 条目**（451 个 `TEST_CASE`，每个目标再整跑一次 epoll；见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -224,10 +226,10 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 
 加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
 句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下四个脚本
-默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
+默认开启并校验这些步骤（当前 `tests/e2e/` 下五个脚本设置 `DOLL_TRACE=1`），详见 [doc/timing.md](doc/timing.md)。
 
 加 `DOLL_LOG_FILE=/tmp/doll.log` 可把关键信息（错误收口、断连、重连、定时到期、轮次归档、
-进程退出）写入日志文件，四进程共用一个文件、行不撕裂；不设则零输出，详见
+进程退出）写入日志文件，hub 与四个子进程共用一个文件、行不撕裂；不设则零输出，详见
 [doc/log.md](doc/log.md)。
 
 ### 唤醒词（可选）
@@ -416,8 +418,8 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
 | 线程池 | BS::thread_pool |
 | 定时器 | Boost.Heap（`d_ary_heap`）+ timerfd |
 | IPC | UDS + `memfd_create`/`mmap` 共享内存 + eventfd |
-| 设备 IO | libperiphery（规划中）、ALSA |
-| AI | sherpa-onnx（规划中）、nlohmann/json |
+| 设备 IO | libperiphery（可选，找到 c-periphery 即编入）、ALSA |
+| AI | sherpa-onnx（可选，缺失时编译桩）、nlohmann/json |
 | 脚本扩展 | Lua + sol2（规划中） |
 | 测试 | Catch2 v3 |
 

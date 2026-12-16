@@ -347,6 +347,52 @@ TEST_CASE("03：401 只报事实，完成即关且不自动重连", "[03][net][h
     expect_fact_only_and_no_reconnect(*fx);
 }
 
+TEST_CASE("03：3xx 重定向按坏流收尾（不支持重定向）", "[03][net][http]") {
+    struct Fx {
+        std::unique_ptr<NetHarness> h;
+        ConnId conn = 0;
+        bool sent = false;
+        bool down = false;
+        std::optional<Event> end;
+        std::optional<Event> net_down;
+        int accepts_after_settle = 0;
+    };
+
+    auto build_redirect_server = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<NetHarness>();
+        fx->h->server.push(MockHttpServer::Script{
+            .response = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n"
+                        "Connection: close\r\n\r\n",
+            .keep_open = false});
+        return fx;
+    };
+    auto run_redirect_request = [](Fx& fx) {
+        fx.conn = net::connect(*fx.h->net, fx.h->addr(), kHttpStream, fx.h->box.pipe(),
+                               2'000'000'000ull);
+        fx.sent = net::send_http(*fx.h->net, fx.conn, make_spec());
+        fx.down = wait_until([&] { return fx.h->box.count(kTypeNetDown) >= 1; }, ms(3000));
+        fx.end = fx.h->find(kTypeNetTextEnd);
+        fx.net_down = fx.h->find(kTypeNetDown);
+        std::this_thread::sleep_for(ms(250));
+        fx.accepts_after_settle = fx.h->server.accept_count();
+    };
+    auto expect_bad_stream = [](const Fx& fx) {
+        REQUIRE(fx.sent);
+        REQUIRE(fx.down);
+        REQUIRE(fx.end.has_value());
+        REQUIRE(fx.net_down.has_value());
+        REQUIRE(std::any_cast<NetTextEnd>(fx.end->payload).why == int32_t(NetErr::kBadStream));
+        REQUIRE(std::any_cast<NetConnInfo>(fx.net_down->payload).why ==
+                int32_t(NetErr::kBadStream));
+        REQUIRE(fx.accepts_after_settle == 1);   // 坏流不重连
+    };
+
+    auto fx = build_redirect_server();
+    run_redirect_request(*fx);
+    expect_bad_stream(*fx);
+}
+
 TEST_CASE("03：Content-Length 未收满即 EOF → 207 why!=0 + 203", "[03][net][http]") {
     struct Fx {
         std::unique_ptr<NetHarness> h;

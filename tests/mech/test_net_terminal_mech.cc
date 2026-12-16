@@ -197,6 +197,63 @@ TEST_CASE("03：终端 listen 收帧 → 201 NetMessage，send_message/send_voic
     if (fx->fd >= 0) ::close(fx->fd);
 }
 
+TEST_CASE("03：终端连接 EOF 即下线，不进出站重连", "[03][net][terminal]") {
+    struct Fx {
+        std::unique_ptr<NetHarness> h;
+        uint16_t port = 0;
+        int fd = -1;
+        bool accepted = false;
+        bool down = false;
+        size_t up_count = 0;
+        size_t down_count = 0;
+        bool send_after_eof = true;
+        std::optional<Event> net_down;
+    };
+
+    auto build_listening = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<NetHarness>();
+        fx->port = reserve_free_port();
+        REQUIRE(fx->port != 0);
+        net::listen(*fx->h->net, fx->port, fx->h->box.pipe());
+        return fx;
+    };
+    auto run_connect_then_eof = [](Fx& fx) {
+        fx.fd = connect_terminal(fx.port);
+        if (fx.fd < 0) return;
+        fx.accepted = wait_until([&] { return fx.h->box.count(kTypeNetUp) >= 1; }, ms(3000));
+        ::close(fx.fd);
+        fx.fd = -1;
+        fx.down = wait_until([&] { return fx.h->box.count(kTypeNetDown) >= 1; }, ms(3000));
+        std::this_thread::sleep_for(ms(1200));   // 跨过第一档退避（1s）：若重连，这里必然有第二个 Up
+        fx.up_count = fx.h->box.count(kTypeNetUp);
+        fx.down_count = fx.h->box.count(kTypeNetDown);
+        for (const auto& ev : fx.h->box.all())
+            if (ev.type == EventType(kTypeNetDown)) {
+                fx.net_down = ev;
+                break;
+            }
+        OutgoingMessage out{};
+        out.target = 7;
+        out.header = MessageHeader{"5", "event", 2};
+        out.body = EventPayload{"reply", R"({"ok":true})"};
+        fx.send_after_eof = net::send_message(*fx.h->net, out);
+    };
+    auto expect_offline_without_reconnect = [](const Fx& fx) {
+        REQUIRE(fx.accepted);
+        REQUIRE(fx.down);
+        REQUIRE(fx.net_down.has_value());
+        REQUIRE(std::any_cast<NetConnInfo>(fx.net_down->payload).why == int32_t(NetErr::kClosed));
+        REQUIRE(fx.up_count == 1u);      // 无第二个 Up = 没重连
+        REQUIRE(fx.down_count == 1u);
+        REQUIRE_FALSE(fx.send_after_eof);   // 归属已注销，按终端发不出去
+    };
+
+    auto fx = build_listening();
+    run_connect_then_eof(*fx);
+    expect_offline_without_reconnect(*fx);
+}
+
 namespace {
 
 struct ClientTerminalHarness {

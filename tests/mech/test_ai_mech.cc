@@ -1798,6 +1798,44 @@ TEST_CASE("06：唤醒流与 ASR 流按 src 分流，互不串流", "[06][mech][
     expect_isolated(*fx);
 }
 
+TEST_CASE("06：ASR 流不得复用唤醒流 src（后开者拒单）", "[06][mech][wake]") {
+    struct Fx {
+        std::unique_ptr<AiHarness> h;
+        TaskId wake = 0;
+        TaskId asr = 0;
+        bool error_seen = false;
+        std::optional<Event> error;
+        size_t streams = 1;
+    };
+
+    auto build_with_kws = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<AiHarness>(true, false, false, true);
+        return fx;
+    };
+    auto run_open_wake_then_asr = [](Fx& fx) {
+        fx.wake = ai::kws_open(*fx.h->ai, make_kws_spec(1001), fx.h->box.pipe());
+        fx.asr = ai::asr_open(*fx.h->ai, make_asr_spec(1001, kSegVad), fx.h->box.pipe());
+        fx.error_seen =
+            wait_until([&] { return count_events(fx.h->box, kTypeAiError) == 1; }, kWait);
+        fx.error = fx.h->find(kTypeAiError);
+        fx.streams = ai::stream_count(*fx.h->ai);
+    };
+    auto expect_asr_rejected = [](const Fx& fx) {
+        REQUIRE(fx.wake != 0);
+        REQUIRE(fx.asr == 0);
+        REQUIRE(fx.error_seen);
+        REQUIRE(fx.error.has_value());
+        REQUIRE(std::any_cast<AiErrorInfo>(fx.error->payload).err ==
+                int32_t(AiErr::kRejected));
+        REQUIRE(fx.streams == 0u);   // 拒单不留下 ASR 流（否则永远收不到块）
+    };
+
+    auto fx = build_with_kws();
+    run_open_wake_then_asr(*fx);
+    expect_asr_rejected(*fx);
+}
+
 TEST_CASE("06：KWS 引擎缺省时 kws_open 拒单并回 kEngine", "[06][mech][wake]") {
     struct Fx {
         std::unique_ptr<AiHarness> h;

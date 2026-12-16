@@ -1,5 +1,7 @@
 # 07 仿生进程（Bionic）
 
+> **落地状态**：契约与五服务已落库（`src/07-bionic/`，静态库 `bio`），设备经注入的 `DeviceFactory` mock；**仿生进程与 biz-bionic 尚未装配/落地**（见 [Architecture](../Architecture.md) 状态列与 [biz-bionic](./biz-bionic.md) 设计稿标记）。
+
 > 自底向上第四层（M2 业务层·仿生分支，与 [biz-dialog](./biz-dialog.md) 同层、**各一独立进程**）：仿生域，一份文档、一个进程——**各仿生设备服务的唯一归属**：触摸服务、呼吸服务、体温服务、动作服务、心跳服务；**独立仿生进程 = 07 壳 + biz-bionic 行为脑（同进程部署）**：07 答"**能做什么、怎么做**"（服务 = 动词表 + 设备绑定），"**什么时候做什么**"归 biz-bionic（M2 行为调度，号段 1050–1099，见 [biz-bionic.md](./biz-bionic.md)）——触摸决策与行为触发都在行为层，**每次反射都经行为层决策**，调度最纯粹；同进程只省跨进程弹射，模块边界（契约、号段）不合并，与对话分支的联动一律经 02 事件（1000/1003 入、1050–1099 出）。统一服务契约（`start`/`stop`/`configure`/`trigger` + 事件上报）与号段 600–699 在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)，设备归 [05](./05-device-io.md)；策略行见 [../policy.md](../policy.md)，机械性切面见 [../with.md](../with.md)。
 
 ## 职责
@@ -15,7 +17,7 @@
 7. **统一服务契约**：五服务同一形（`start`/`stop`/`configure`/`trigger` + 事件上报），动词即行（查表执行，不写分支）；调度侧代码只写一份。
 8. **服务自保**：设备生死收 05 `kTypeDeviceDead` 波及即服务降级（`kTypeSvcState`）并在飞单结案；服务状态与错误以事件上报；新增事件一律出行（`EventDef` 声明即注册，见 [../policy.md](../policy.md)）。
 
-**不负责**：行为调度与触摸决策（[biz-bionic](./biz-bionic.md)：什么时候做什么、摸了之后干嘛——**同进程部署，但契约与号段分家**：1000/1003/1050/1051 归行为层，07 不产生不消费）、对话编排与联动策略（biz-dialog 与 biz-bionic——`kTypeDlgState` 由行为层消费，07 模块不感知对话）；设备字节、ioctl 代跑与看门狗机制本体（05）；IPC 协议语义（02）、事件循环与投递（01）、定时机制本体（04）；语音转换（06）；"选哪条曲线、选哪个动作、哪个心率"的调度决策（biz-bionic 按名字引用，库表住本模块）。
+**不负责**：行为调度与触摸决策（[biz-bionic](./biz-bionic.md)：什么时候做什么、摸了之后干嘛——**同进程部署，但契约与号段分家**：1000/1003/1050–1052 归行为层，07 不产生不消费）、对话编排与联动策略（biz-dialog 与 biz-bionic——`kTypeDlgState` 由行为层消费，07 模块不感知对话）；设备字节、ioctl 代跑与看门狗机制本体（05）；IPC 协议语义（02）、事件循环与投递（01）、定时机制本体（04）；语音转换（06）；"选哪条曲线、选哪个动作、哪个心率"的调度决策（biz-bionic 按名字引用，库表住本模块）。
 
 ## 内部构成
 
@@ -305,10 +307,10 @@ void run_step(Bio&, size_t);                // 动作步序推进：查库下发
 |---|---|---|---|---|
 | 对话 → 仿生 | `kTypeDlgState` | 1000 | `notify` 信封 `{"ev":1000,…负载}` | 行为管道 → biz-bionic `on_dlg_state` |
 | 对话 → 仿生 | `kTypeDlgCue` | 1003 | 同上 | 行为管道 → biz-bionic `on_dlg_cue`（预留） |
-| 仿生 → 对话 | `kTypeBionicSay` | 1050 | `notify` 信封 `{"ev":1050,…负载}` | 对话进程对话管道 → biz-dialog（预留） |
-| 仿生 → 对话 | `kTypeBionicMode` | 1051 | 同上 | 对话进程对话管道 → biz-dialog / 观测（预留） |
+| 仿生 → 对话 | `kTypeBionicSay` | 1050 | `notify` 信封 `{"ev":1050,…负载}` | 对话进程对话管道 → biz-dialog `on_bionic_say`（主动说话直通 TTS；契约见 biz-dialog） |
+| 仿生 → 对话 | `kTypeBionicMode` | 1051 | 同上 | 对话进程对话管道 → biz-dialog `on_bionic_mode` / 观测（模式风格注入；契约见 biz-dialog） |
 
-以上是本进程**跨进程**的全部接口面；**进程内**接口面（07 ↔ biz-bionic）= 四操作直调 + 600/601/602/610/670 五类事件直投（行为管道）。`kTypeDlgState`/`kTypeDlgCue` 由 biz-bionic 消费、翻译成服务触发——**号段归模块**：1000/1003/1050/1051 是行为层的事件，07 模块不消费不产生。
+以上是本进程**跨进程**的全部接口面；**进程内**接口面（07 ↔ biz-bionic）= 四操作直调 + 600/601/602/610/670 五类事件直投（行为管道）。`kTypeDlgState`/`kTypeDlgCue` 由 biz-bionic 消费、翻译成服务触发——**号段归模块**：1000/1003/1050–1052 是行为层的事件（1052 为行为层进程内模式 TTL 定时事件，不经 02），07 模块不消费不产生。
 
 ### 触摸反射（同进程决策，05 ↔ 仿生仍经中枢转发）
 
@@ -448,7 +450,7 @@ bio::configure(*body, SvcReq{.svc = kSvcTemp, .verb = "target",
 - **动作执行**：一单在飞（并发 `trigger` 返 `kBusy`）；步序逐单下发、回执推进，末步结案 `kTypeSvcDone`；新 `trigger` 到达时当前动作 `kCancelled` 结案换新（反射覆盖语义），排队形预留；执行语义在此定死，"选哪个动作"归 biz-bionic。
 - **心跳执行**：每拍独立一条 `txio::command`（action=effect，arg=amp×scale），不设一单在飞、不进 `kBusy`；`rate` 变更取消重挂（暂停中只改行），`pause` 用 `pause_group`、`resume` 取消重锚，丢拍只少一次脉动；一期波形住驱动（裸马达 = 单脉冲，带引擎 = lub-dub），二期再判软件/硬件。
 - **错误**：不写分支——设备错误住 05 的 `ErrPolicy` 行（`kPeriphOpFail` 翻 `ActuatorResult.status` / `kPeriphDead` 置死，见 [../policy.md](../policy.md)），07 不新增错误源行；服务级原因（`SvcErr`）翻进 `SvcResult.status`/`SvcErrorInfo.err`（同 06 `AiErr` 形）；设备死 = 服务降级（`kTypeSvcState(kSvcDegraded)`）+ 在飞单 `kDead` 结案，恢复只走服务重启（`stop`/`start`）或进程重启（主进程拉起），不做原地自愈（同 05 置死语义）。
-- **超时**：不写"挂不挂"的分支——07 自己不挂看门狗，设备生死由 05 看门狗兜底（超时即 `kTypeDeviceDead` 波及结案，`kSvcTrigger` 的 `OpPolicy` 行 = 无超时，见 [../policy.md](../policy.md)）；biz-bionic 同进程直调无 RPC 往返（联动事件 1000/1003/1050/1051 全 notify 单向，无超时行）。
+- **超时**：不写"挂不挂"的分支——07 自己不挂看门狗，设备生死由 05 看门狗兜底（超时即 `kTypeDeviceDead` 波及结案；`kSvcTrigger` 的 `OpPolicy` 行尚未出行，补行时见 [../policy.md](../policy.md)）；biz-bionic 同进程直调无 RPC 往返（跨进程联动事件 1000/1003/1050/1051 全 notify 单向，无超时行；模式 TTL 用 04 原语，事件 1052 仅行为层进程内）。
 - **线程安全**：门面任意线程可调（biz-bionic 同进程直调，客户端桩半边预留）；`inbox` 消费单线程裁决（服务状态、曲线相位、动作步序、心跳节律、闭环判定都在 inbox 线程）；`SvcTable` 一把锁多写单读（调用线程登记、inbox 消费线程销账）；曲线/动作库/节律表查表只读，改表走停服再起。
 - **生命周期**：`SvcId` 五服务固定值（不是发号）；trigger `seq` 单调发号不复用（天然无 ABA）；在飞单生死走 `ticket`/`settle`；禁裸 `new/delete`；05 设备句柄、04 堆句柄不出各自模块边界，07 只见 `DeviceId`/`TimerHandle`/名字。
 - **stop()**：停五服务（撤订阅/节拍）→ 在飞 trigger `kCancelled` 结案 → 注销 02 挂接；之后门面调用一律拒绝（`live`）。

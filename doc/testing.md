@@ -45,7 +45,7 @@ TEST_CASE("用例名", "[tag]") {
 
 ## 集成测试（真机 / 真 LLM）
 
-真机与真 LLM 用例在 CTest 里打 `integration` 标签，未配置环境时以 77 退出（CTest SKIP）；环境给齐但运行失败按失败处理，不得静默回落到 mock。
+真机与真 LLM 用例在 CTest 里打 `integration` 标签，未配置环境时 SKIP：Catch2 目标设 `SKIP_RETURN_CODE 4`（全 skip 时 Catch2 返回 4），shell e2e 脚本用 77；环境给齐但运行失败按失败处理，不得静默回落到 mock。
 
 | 环境变量 | 用途 | 说明 |
 |---|---|---|

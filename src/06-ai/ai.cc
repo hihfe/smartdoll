@@ -933,18 +933,22 @@ void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
 }
 
 constexpr auto     kTtsWriteRetry  = std::chrono::milliseconds(1);
-constexpr uint64_t kTtsWriteWaitNs = 5'000'000'000ull;   // 单帧等空位上限；到期计一次丢块并停本块
+constexpr uint64_t kTtsWriteWaitNs = 5'000'000'000ull;   // 单帧等空位上限；到期计一次丢块并按超时收口
 
 // 环满时按背压重试：消费者（hub→dialog→05）继续取块后自动继续；
 // stop/取消/超时立即收口，避免 TTS 代跑线程无限阻塞。
-bool write_tts_frame(Ai& ai, TaskId task, std::span<const std::byte> frame) {
-    if (ai.deps.data_peer == 0) return false;
+// 三种终止原因要分开：无对端/取消 = 静默丢块（mock 或收尾），超时 = 失败（缺块即残句）。
+enum class TtsWrite : uint8_t { kOk, kNoPeer, kCancelled, kTimeout };
+
+TtsWrite write_tts_frame(Ai& ai, TaskId task, std::span<const std::byte> frame) {
+    if (ai.deps.data_peer == 0) return TtsWrite::kNoPeer;
     const uint64_t deadline = clock_ns() + kTtsWriteWaitNs;
     while (!ipc::write_data(ai.ipc, ai.deps.data_peer, frame)) {
-        if (ai.stopped() || !ai.tasks.has(task) || clock_ns() >= deadline) return false;
+        if (ai.stopped() || !ai.tasks.has(task)) return TtsWrite::kCancelled;
+        if (clock_ns() >= deadline) return TtsWrite::kTimeout;
         std::this_thread::sleep_for(kTtsWriteRetry);
     }
-    return true;
+    return TtsWrite::kOk;
 }
 
 void write_tts_chunks(Ai& ai, TaskId task, const TtsSpec& spec, const AudioFormat& native_format,
@@ -963,8 +967,11 @@ void write_tts_chunks(Ai& ai, TaskId task, const TtsSpec& spec, const AudioForma
         meta.sequence = next_sequence++;
         meta.is_final = (block.is_final && i + 1 == chunks.size()) ? 1 : 0;
         std::vector<std::byte> packed = pack_tts_block(spec.route, meta, chunks[i]);
-        if (!write_tts_frame(ai, task, packed)) {
+        const TtsWrite written = write_tts_frame(ai, task, packed);
+        if (written != TtsWrite::kOk) {
             ai.write_drops.fetch_add(1, std::memory_order_relaxed);
+            if (written == TtsWrite::kTimeout)
+                error = int32_t(AiErr::kEngine);   // 环满超时：缺块即残句，按 TTS 失败收口
             return;
         }
     }
@@ -1413,7 +1420,12 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
             return 0;
         }
         bool inserted = false;
+        bool wake_busy = false;
         {
+            std::lock_guard wlk(ai.wakes_mu);   // 与 start_kws 同序：先 wakes 后 streams，不嵌套
+            wake_busy = ai.wakes.contains(spec.src);
+        }
+        if (!wake_busy) {
             std::lock_guard lk(ai.streams_mu);
             if (!ai.streams.contains(spec.src)) {
                 SpeechState state;

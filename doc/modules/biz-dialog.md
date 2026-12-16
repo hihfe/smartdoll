@@ -51,9 +51,21 @@ struct Route {              // 会话选路（media.h 解释权右半：选路�
     AudioFormat fmt;        // 会话音轨参数：终端随流声明 / 本地随设备挂接（06 据此归一化）
 };
 
+struct SayRow {             // 主动说话话术行（kTypeBionicSay.reason → 文本；“该回什么话”策略值）
+    uint8_t     reason;     // kSay*（bionic.h 契约：kSayScared / kSayHappy / kSayRelieved）
+    std::string text;       // 话术文本（如 kSayScared → “呀，吓我一跳……”）
+};
+
+struct ModeStyleRow {       // 行为模式风格行（kTypeBionicMode.mode → system 风格句）
+    uint8_t     mode;       // kMode*（bionic.h 契约：kModeAwake / kModeSleep / kModeQuiet / kModeScared）
+    std::string style;      // 追加进 system prompt 的语气/风格提示（如受惊：短促、惊恐、带惊叹）
+};
+
 struct DialogSpec {         // 会话业务参数：策略值出处（改值不改代码）
     std::string persona;      // 人设（拼进 system prompt）
     std::string system;       // system prompt 模板，空 = 只用人设
+    std::vector<SayRow>       say_rows;      // 仿生 1050 话术表（文本空按 reason 查）
+    std::vector<ModeStyleRow> mode_styles;   // 仿生 1051 模式风格表（build_messages 按 bionic_mode 注入）
     uint32_t    max_history;  // 多轮记忆保留轮数（出队裁剪）
     uint64_t    llm_first_ns; // LLM 首增量上限（llm_request 的 timeout 实参）
     uint64_t    idle_ns;      // 空闲超时：无输入回待机（04 模板 1010）
@@ -128,6 +140,7 @@ void      stop(Dialog&);                  // 资源死：在飞会话归档（kB
 ```
 
 > `Net`/`Ai` 是 03/06 的**客户端桩**（02 承载，见 [03](./03-network.md)/[06](./06-ai.md) 的客户端半边）；音频块经 `Ipc` 数据面直达（`DataBlockView`），M2 不持有块的拷贝。
+> `BionicSay`/`BionicMode` 与 `kSay*`/`kMode*` 常量由仿生契约 `bionic.h` 定义（见 [biz-bionic](./biz-bionic.md)）；1050/1051 是 02 notify 入站，本模块只消费不产生。
 
 ```cpp
 // ===== dlg.cc：内部类型（实现文件） =====
@@ -170,6 +183,7 @@ public:
     Ai&          ai;        // 06 客户端桩：asr_open / llm_request / synthesize / cancel
     SessionTable sessions;  // 会话账本
     SessionId    next_id = 1;
+    uint8_t      bionic_mode = kModeAwake;  // 仿生行为模式（1051 更新；build_messages 注入 mode_styles）
 };
 ```
 
@@ -179,7 +193,7 @@ namespace dlg {   // 门面 begin/end 的实现体即编排
 
 // ===== 纯函数：查询/变换，无副作用，可直接单测 =====
 
-std::string build_messages(const DialogSession&, std::string_view heard);   // system + 历史 + 本轮 → messages JSON
+std::string build_messages(const DialogSession&, std::string_view heard);   // system（+ bionic_mode 对应 mode_styles 风格句）+ 历史 + 本轮 → messages JSON
 std::optional<std::string> next_sentence(SentenceState&, std::string_view delta,
                                          uint32_t max_chars);               // 拼句切句：标点 / 上限 / 流末
 DialogSession* find_session(Dialog&, TaskId);                              // 在飞任务号 → 会话归属
@@ -192,8 +206,9 @@ void on_dlg_event(Dialog&, const Event&);      // inbox 消费者：with(ev, …
 void on_voice_block(Dialog&, const Event&);    // block：换封转发——上行选路写 06 环 / TTS 块按 peer 直投 03/05
 void on_term_msg(Dialog&, const Event&);       // 03 消息/命令 → begin/end/业务策略（命令线索转发归 forward_cue）
 void forward_cue(Dialog&, const DlgCue&);      // 语义线索（命令/关键词）→ 02 notify 投仿生进程（预留）
-void on_bionic_say(Dialog&, const Event&);     // 仿生 kTypeBionicSay（1050）→ say 语法糖（预留）
-void on_bionic_mode(Dialog&, const Event&);    // 仿生 kTypeBionicMode（1051）→ 模式联动（预留）
+void on_bionic_say(Dialog&, const Event&);     // 仿生 kTypeBionicSay（1050）→ 主动说话：text 非空直用，空则查 DialogSpec.say_rows[reason] → 直通 synthesize（不经 LLM）
+void on_bionic_mode(Dialog&, const Event&);    // 仿生 kTypeBionicMode（1051）→ 记 bionic_mode（影响 build_messages 的 mode_styles 注入）
+void say_bionic(Dialog&, const BionicSay&);    // 主动说话公共体：取文本/查话术 → 选路（活跃会话 route，无会话 wake_route）→ synthesize；不建 ASR 会话
 void on_term_down(Dialog&, const Event&);      // 终端下线：该终端会话 kRouteDown 归档结束
 void on_speech_begin(Dialog&, const Event&);   // 说话期收到 = barge-in 裁决（倾听期 = 起句观测）
 void on_speech_end(Dialog&, const Event&);     // 整句边界：等 kTypeAsrFinal（节奏观测）
@@ -299,6 +314,14 @@ sequenceDiagram
     AI->>M2: kTypeAsrFinal（插话内容）→ begin_turn 新一轮
 ```
 
+### 仿生联动（1050 主动说话 / 1051 行为模式）
+
+> **落地状态：契约定稿（待实现）**——`src/biz-dialog/dlg.cc` 尚未挂 `on_bionic_say`/`on_bionic_mode`；先按本节契约落地（biz-bionic 整体仍为设计稿，见 [biz-bionic](./biz-bionic.md)）。
+
+- `on_bionic_mode(1051)`：解包 `BionicMode` → 更新 `Dialog.bionic_mode`；不动会话状态机、不打断在飞轮次。随后 `build_messages` 查 `DialogSpec.mode_styles` 命中当前 `bionic_mode` 时把风格句拼进 system prompt（如 `kModeScared` → 受惊语气；`kModeAwake` 无行/空行即恢复普通）。
+- `on_bionic_say(1050)`：解包 `BionicSay` → 文本优先用 `text`；`text` 为空按 `reason` 查 `DialogSpec.say_rows`（查无行则丢弃不合成并计数，不念兜底话）；文本确定后**直通 `ai::synthesize`，不经 LLM**——有活跃会话复用其 `Route`，无会话取 `DialogSpec.wake_route`（不是建 ASR 会话、不发 `kTypeDlgState`）；一期不混音，已有在飞 TTS 时串行等其 `kTypeTtsDone`（并发播放留预留）。
+- **语气层**：TTS 无情绪/风格参数（`TtsSpec` 仅 route/fmt/voice，sherpa 用引擎级固定 speed），一期“惊吓语气”全落**文本层** = `say_rows` 话术 + `mode_styles` 提示词，由 LLM 输出与主动说话文案共同体现；声学语速扩展（`TtsSpec.speed` 逐请求传参）记优化预留。
+
 ### 与 02/03/04/05/06 的对接
 
 | 来源 | 事件 | biz-dialog 怎么处理 |
@@ -316,7 +339,7 @@ sequenceDiagram
 | 06 | `kTypeTtsBegin` 580 / `kTypeTtsDone` 581 | 撤看门狗 / 一轮说毕（节奏收口） |
 | 06 | `kTypeAiError` 500 / `kTypeAiCancelDone` 501 / `kTypeAiDead` 503 | 兜底话归档 / 打断收尾计数 / 降级——结束会话 |
 | 05 | `kTypeDeviceDead` 403（本地路设备死） | `on_dev_dead`：降级——切终端路或结束（`kRouteDown`）；411/412 留观测位 |
-| 仿生（02 notify） | `kTypeBionicSay` 1050 / `kTypeBionicMode` 1051 | `on_bionic_say` / `on_bionic_mode`：主动说话（say 语法糖，文本空按 reason 查话术）/ 模式联动（压低回复）（预留，随行为表落地） |
+| 仿生（02 notify） | `kTypeBionicSay` 1050 / `kTypeBionicMode` 1051 | `on_bionic_say` / `on_bionic_mode`：主动说话（text 空按 reason 查 `say_rows`，直通 TTS 不经 LLM）/ 模式联动（更新 `bionic_mode`，`build_messages` 注入 `mode_styles` 语气，如受惊语气） |
 | 04 | `kTypeDlgIdleTimer` 1010 / `kTypeDlgWatchTimer` 1011（用户事件模板） | 空闲回待机（`end`）/ 流水线看门狗：兜底话或归档 |
 
 对话管道统一收件、统一裁决——06 任务事件、03 消息、02 数据面块、04 模板都登记到同一管道，`on_dlg_event` 一处分流：
@@ -384,8 +407,8 @@ SessionId s = dlg::begin(*dlg, Route{.kind = kRouteTerminal, .terminal = T1,
 - **风格**：沿用 01 约定——外壳函数式、类退居资源聚合体：门面 = `dlg` 自由函数（头文件），内脏分纯/编排住 `dlg`（实现文件，不跨模块直调）；类只做资源聚合体与库薄壳，原语就是门面函数；契约/账本是纯结构体，不带方法。
 - **门面准入**：新操作先问能否用既有门面组合实现——能则写成门面语法糖（参数适配、无新不变量），不能才新增门面原语；门面只增原语，不增类方法（演进防火墙）。
 - **机械性切面**：与业务无关且重复的机械动作一律 `with（切面…, 本体）` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`、数据面块 `block`（用完必 release）、inbox 分流 `with(ev, …)`；**本模块无自立在飞单**——RPC 往返走 02 裁决（`rpc` 桩壳）、任务生命周期归 06 账本、定时归 04 语义账本，单据不另立（演进防火墙）。
-- **号段**：kBiz 占 1000 起——1000–1049 对话分支（1000 状态 / 1001 轮归档 / 1002 拼句观测 / 1003 线索 / 1010–1011 04 用户事件模板），1050–1099 仿生行为（[biz-bionic](./biz-bionic.md)：1050 主动说话 / 1051 模式广播）；与仿生的联动只经本号段与 1050–1099 的事件（02 notify，经中枢转发，见 [biz-bionic.md](./biz-bionic.md)）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
-- **会话上下文**：prompt、人设、多轮历史只在 M2——06 无状态，`messages`（system + 历史 + 本轮）拼好随请求下发；历史保留 `max_history` 轮、出队裁剪；换人设、换 LLM 对端不动流水线（方言归 06 适配层）。
+- **号段**：kBiz 占 1000 起——1000–1049 对话分支（1000 状态 / 1001 轮归档 / 1002 拼句观测 / 1003 线索 / 1010–1011 04 用户事件模板），1050–1099 仿生行为（[biz-bionic](./biz-bionic.md)：1050 主动说话 / 1051 模式广播 / 1052 模式 TTL 到期〔进程内〕）；与仿生的联动只经本号段与 1050–1099 的事件（02 notify，经中枢转发，见 [biz-bionic.md](./biz-bionic.md)）；新增类型在本节扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）。
+- **会话上下文**：prompt、人设、多轮历史只在 M2——06 无状态，`messages`（system + 历史 + 本轮）拼好随请求下发；历史保留 `max_history` 轮、出队裁剪；换人设、换 LLM 对端不动流水线（方言归 06 适配层）。`build_messages` 按 `Dialog.bionic_mode` 查 `DialogSpec.mode_styles` 把当前模式风格句拼进 system（策略值表，改表不改代码）。
 - **拼句与节奏**：增量拼句归 M2——`next_sentence` 是纯函数（切句判据 = 标点 / `sentence_max` 强切 / 流末），**句满即送 TTS 不等整段**；`sequence`/`is_final` 解释权右半（选路/节奏）归本模块，左半（产生）归 06（见 [../media.md](../media.md)）；节奏的近似口径 = `kTypeTtsDone`（末块已上环/已发终端）即一轮说毕，播尽精确计时留 411 回执观测位。
 - **打断（barge-in）**：说话态收 `kTypeSpeechBegin` 即打断——`ai::cancel` LLM/TTS（06 丢未出块），本轮 `Turn` 归档 `kInterrupted`，回倾听；已入环/已发终端的尾巴自然排空（环深百 ms 内），严格 flush 记 03/05 优化预留；旧代迟到块按 `sequence` 对账丢弃并计数（`settle` 精神）。
 - **选路与混音**：语音双路（终端/本地）由业务选（`Route`），`seg` 随路（终端信上游 `is_final`、本地 VAD 自切）；音频块**换封不换载**——只改块头流键，语音头与 PCM 不解释不修改；一期单源直投不混音，混音位（多源叠加，如提示音 + TTS）收在转发口、预留。
@@ -395,4 +418,4 @@ SessionId s = dlg::begin(*dlg, Route{.kind = kRouteTerminal, .terminal = T1,
 - **线程安全**：对话管道消费**单线程裁决**——状态机迁移、拼句、历史销账、打断全在此串行（同 02/03/06 的 inbox 裁决点）；门面任意线程可调（`begin`/`end` 投回对话管道排队裁决）；`SessionTable` 一把锁多写单读。
 - **生命周期**：`SessionId` 单调发号不复用；`DialogSession` 生死随 `begin`/`end`，在飞任务号即归属索引；数据面块视图走 `block`（用完 `release`）；禁裸 `new/delete`；库类型（json 对象、PCM 缓冲）不出模块边界。
 - **stop()**：在飞会话 `kBroken` 归档 → `cancel` 全部在飞（asr/llm/tts）→ 撤 04 模板 → 注销对话管道；之后门面调用一律拒绝（`live`）。
-- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；主动说话（`say` 语法糖：直通 `synthesize`，不经 LLM——触发源 = 仿生 `kTypeBionicSay` 1050）；语义线索转发（`forward_cue` 1003 → 仿生，随语音命令联动落地）；混音（多源叠加）；严格打断（03/05 播放 flush）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；播尽才回倾听（411 回执驱动）。
+- **优化预留**：多会话并发（`SessionTable` 已留形，一期单活跃会话）；语义线索转发（`forward_cue` 1003 → 仿生，随语音命令联动落地）；混音（多源叠加）；严格打断（03/05 播放 flush）；声学语气（`TtsSpec` 扩逐请求 speed 或换带 emotion/style 模型，文本层语气已设计见“仿生联动”）；人设/prompt/对话策略脚本化（Lua，见 [../tech-stack.md](../tech-stack.md) sol2）；字幕流（`kTypeDlgSentence` 转正投终端）；播尽才回倾听（411 回执驱动）。

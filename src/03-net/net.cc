@@ -211,6 +211,7 @@ void arm_read_timer_locked(Net& net, ConnRecord& conn) {
 
 void schedule_reconnect_locked(Net& net, ConnRecord& conn) {
     if (conn.closed || conn.dead || net.stopped()) return;
+    if (conn.shape == kFramed) return;   // 终端连接不主动重连：每终端一条活连接，断了等终端重连
     if (conn.connect_in_progress || conn.connect_th != 0) return;
     if (net.backoff.empty()) net.backoff.push_back(Backoff{0, 1'000'000'000ull});
     const size_t index = std::min<size_t>(conn.backoff_step, net.backoff.size() - 1);
@@ -408,6 +409,12 @@ void process_head_locked(Net& net, ConnRecord& conn, std::string_view input) {
         fail_stream_locked(net, conn, NetErr::kBadStream);
         return;
     }
+    if (conn.http.head->status >= 300 && conn.http.head->status < 400 &&
+        conn.http.head->status != 304) {
+        // 重定向一期不支持：报事实后按坏流收尾（304 无体，仍可按成功收尾）。
+        fail_stream_locked(net, conn, NetErr::kBadStream);
+        return;
+    }
     if (conn.http.head->status == 204 || conn.http.head->status == 304) {
         finish_response_locked(net, conn, int32_t(NetErr::kOk));
         return;
@@ -429,6 +436,10 @@ void process_input_locked(Net& net, ConnRecord& conn, std::string_view input) {
 }
 
 void handle_eof_locked(Net& net, ConnRecord& conn) {
+    if (conn.shape == kFramed) {   // 终端：EOF = 该终端下线，注销归属并报 down
+        teardown_terminal_locked(net, conn, int32_t(NetErr::kClosed));
+        return;
+    }
     if (conn.in_flight) {
         if (conn.http.head && conn.http.form == BodyForm::kEof) {
             finish_response_locked(net, conn, int32_t(NetErr::kOk));
@@ -453,6 +464,10 @@ void handle_eof_locked(Net& net, ConnRecord& conn) {
 void handle_transport_error_locked(Net& net, ConnRecord& conn, int32_t why) {
     const int32_t code = why == int32_t(NetErr::kTimeout) ? int32_t(NetErr::kTimeout)
                                                           : int32_t(NetErr::kBroken);
+    if (conn.shape == kFramed) {   // 终端：读写错误即该终端下线，不进出站重连
+        teardown_terminal_locked(net, conn, code);
+        return;
+    }
     if (conn.in_flight) {
         fail_stream_locked(net, conn, NetErr(code));
         return;
@@ -967,7 +982,7 @@ void stop(Net& net) {
     if (net.client) {
         {
             std::lock_guard lk(net.mu);
-            client_fail_all_locked(net, int32_t(NetErr::kClosed));
+            client_fail_all_locked(net, int32_t(NetErr::kBroken));   // 契约：停机未决请求按 kBroken 回填
             net.client_rpcs.clear();
             net.client_early.clear();
         }

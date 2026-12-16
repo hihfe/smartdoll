@@ -91,7 +91,7 @@ enum class OpKind {                 // 单据类别（键）
     kAsrTts,         // 06 ASR 流 / TTS 单
     kTimerfdRead,    // 04 timerfd 读单
     kUringIo,        // 01 IO 申请单（02/03 常驻读单、eventfd 唤醒单、读写单）——P1 补行
-    kSvcTrigger,     // 07 服务 trigger 在飞单（待 07 落码；届时 kOpKindCount 8→9）
+    kSvcTrigger,     // 07 服务 trigger 在飞单（一期未出行：07 不挂看门狗；补行时 kOpKindCount 8→9）
 };
 enum class TimeoutSrc { kNone, kCaller, kSpec };   // 超时参数来源：无超时 / 调用方给（timeout_ns 形参）/ 行内默认
 enum class OpTimeoutAct {          // 超时处置
@@ -170,7 +170,7 @@ struct Backoff {
 | 03 出站 connect 代跑 | 调用方给 | 下一档退避重试 | 丢弃并计数 | 03 |
 | 06 LLM 请求 | 调用方给（首增量上限） | `kTypeLlmDone(kTimeout)` 结案 | 丢弃并计数 | 06 |
 | 06 ASR 流 / TTS 单 | 无超时 | —（等待是常态） | 丢弃并计数 | 06 |
-| 07 服务 trigger 单（待 07 落地） | 无超时 | —（05 看门狗波及结案：`kTypeDeviceDead` → `kDead`） | 丢弃并计数 | 07 |
+| 07 服务 trigger 单（一期未出行） | 无超时 | —（05 看门狗波及结案：`kTypeDeviceDead` → `kDead`） | 丢弃并计数 | 07 |
 | 04 timerfd 读单 | 无超时（机制本身是定时） | `kTypeError` 自愈重建 + 重挂 | — | 04 |
 | 01 IO 申请单（读写/唤醒/常驻读） | 无超时 | —（完成即结账） | 丢弃并计数 | 01 |
 

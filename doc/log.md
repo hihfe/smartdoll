@@ -81,4 +81,4 @@ DOLL_LOG_FILE=/tmp/doll.log ./build/tools/doll-hub \
 | `src/biz-dialog/dlg.cc` | 轮次归档 |
 | `tools/apps/hub_main.cc` | 子进程拉起失败、整链退出码 |
 | `tests/unit/test_log.cc` | 开关、行格式、追加不撕裂 |
-| `tests/e2e/dialog_mock.sh` | 打开日志文件并断言四进程同文件可见 |
+| `tests/e2e/dialog_mock.sh` | 打开日志文件并断言至少两个不同 pid 同文件可见 |

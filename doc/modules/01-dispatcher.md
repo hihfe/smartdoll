@@ -34,6 +34,7 @@ inline constexpr EventDef kTypeWake       {3, kDisp, Qos::kBlock};   // eventfd 
 inline constexpr EventDef kTypeError      {4, kDisp, Qos::kBlock};   // 错误事件（本层拦截后上报）：错误不许丢
 inline constexpr EventDef kTypeTimeout    {5, kDisp, Qos::kBlock};   // 定时唤醒：timerfd 读完成，通知提交方（04）
 inline constexpr EventDef kTypeSubmitOp   {6, kDisp, Qos::kBlock};   // 内部：申请单代交（非循环线程 post 形），只回 01 自己的分发口
+inline constexpr EventDef kTypeCancelFd   {7, kDisp, Qos::kBlock};   // 内部：`cancel_fd` 的非循环线程代交（payload = fd），只回 01 自己的分发口
 // 号段注册表（policy.h）= 模块号 × 100：02→100–199、03→200–299、04→300–399、05→400–499、
 //        06→500–599、07→600–699；M2 业务层 1000 起。0 = 无效。段间不重叠由 static_assert 审。
 // 语义事件（眨眼指令、触摸点、IPC 控制指令、动作指令、LLM 回复等）住这些号段。
@@ -106,9 +107,9 @@ DispatcherPtr create();                 // 资源出生（RAII）
 void post(Dispatcher&, Event);          // 入队并写 eventfd 唤醒循环
 void submit(Dispatcher&, Task);         // 任务进线程池消费，结果由 fn 自行 post() 回流（直推 pool，不经管道）
 void submit_op(Dispatcher&, OpCtx);     // 申请单提交口：登记账本 + 挂后端（仅循环线程，其他线程 post() 代交）
-void cancel_fd(Dispatcher&, int fd);    // 关闭前收口：移出后端兴趣 + 在飞单静默结账（任意线程；先调后 close）
+void cancel_fd(Dispatcher&, int fd);    // 关闭前收口：移出后端兴趣 + 在飞单静默结账（任意线程；非循环线程走 kTypeCancelFd 代交；先调后 close）
 void run(Dispatcher&);                  // 进入事件循环，阻塞到 stop
-void stop(Dispatcher&);                 // 资源死：置位 → 唤醒 → drain 队列 → 等在飞结清 → 释放（现状：仅置位+唤醒+drain 队列，不等在飞、不释放，释放归 ~Dispatcher）；停后 post/submit/submit_op 拒绝（`live`）——"门面一律拒绝"待落地（open_pipe/close_pipe/queue_len 无 `live`）
+void stop(Dispatcher&);                 // 资源死：置位 → 唤醒 → drain 队列 → 等在飞结清 → 释放（现状：仅置位+唤醒+drain 队列，不等在飞、不释放，释放归 ~Dispatcher）；停后 post/submit/submit_op/cancel_fd 拒绝（`live`）——open_pipe/close_pipe/queue_len 无 `live`
 
 PipeId open_pipe(Dispatcher&, Consumer);   // 开管道 + 登记唯一消费者（谁登记谁收货）
 void   close_pipe(Dispatcher&, PipeId);    // 注销管道（残留事件丢弃）

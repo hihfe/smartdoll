@@ -47,19 +47,21 @@ constexpr uint8_t kQosRealtime = 2;     // 实时：丢旧留新 + 计数（语�
 
 | 使用方 | 引用 | 怎么用 |
 |---|---|---|
-| 03 网络 | `VoiceMeta`、`kKind*`、`kQos*` | 线格式解析时搬运元数据；大块按 `kind`/`qos` 打包上环，不解释 |
+| 03 网络 | `VoiceMeta`、`NetVoiceBlock` | 线格式解析时搬运元数据；语音块按 `NetVoiceBlock` 走 02 数据面（`kind`/`qos` 声明制尚未贯通，03 只搬 `VoiceMeta`） |
 | 05 设备 IO | `AudioFormat` | 流式设备参数（`dev.h` 直接引用，不重复定义） |
 | 06 AI | 全部 | 语音前端：重采样/声道混合/VAD/整句切分；解释 `sequence`/`is_final` |
 | M2 业务 | 全部 | 选路（终端/本地）、混音、会话节奏 |
 
 ## 块布局（02 数据面）
 
-大块负载在 02 环上的统一布局（03 的 `NetBulkBlock` 即此形）：
+大块负载在 02 环上的统一布局（03 现有类型是 `NetVoiceBlock`，定义见 `include/net.h`）：
 
 ```
-[定长头：peer / kind / qos / payload_len]
-[不透明负载：payload_len 字节]
+[定长头：peer / VoiceMeta / pcm_len]      // NetVoiceBlock
+[不透明负载：pcm_len 字节]
 ```
+
+> `media.h` 的 `kKind*`/`kQos*` 是声明制目标形（`[peer / kind / qos / payload_len]`），当前尚未贯通到 03/06/M2，块级 qos 的编译期审查也待落地（见 `doc/policy.md` 机制三）。
 
 - `kind = kKindVoicePcm` 时，负载 = `VoiceBlockHeader` + 裸 PCM：头按**定长二进制编码**（POD，不含 `std::string`、不依赖 ABI），消费方按 `kind` 解析；`peer` 是流键 / 路由标签，`pcm_len` 必须与头后字节数一致。
 - 块大小受 02 环槽位上限约束：写入方超限直接拒绝，不截断。
@@ -87,7 +89,7 @@ constexpr uint8_t kQosRealtime = 2;     // 实时：丢旧留新 + 计数（语�
 
 - **定义权**：音频参数、语音元数据、块 kind、qos 只在这里定义；其它模块引用，不复制。
 - **解释权**：`is_final`/`sequence`/采样参数的含义归 06（语音前端）与 M2（选路/节奏）；03/05/02 只搬运，不做分支判断。
-- **QoS 声明制**：生产者声明 `kQosCritical`/`kQosRealtime`；传输层（02 环、03 出站、05 音频）按声明执行背压，不按类型猜。新增数据类型必须声明 qos——与 [policy.md](./policy.md) 的事件行同一精神：**声明即注册**，块声明带 qos 由编译期审查。
+- **QoS 声明制**：生产者声明 `kQosCritical`/`kQosRealtime`；传输层（02 环、03 出站、05 音频）按声明执行背压，不按类型猜。新增数据类型必须声明 qos——与 [policy.md](./policy.md) 的事件行同一精神：**声明即注册**；块声明带 qos 的编译期审查**待落地**（当前无块级 qos 注册表）。
 - **TTS 回复音频**：不允许丢块（残句不可接受），06 出口按背压重试；采集语音仍按 `kQosRealtime` 丢旧留新。
 - **演进**：新增媒体类型 = 加一个 `kKind*` 常量，不动传输契约；新增语音字段 = 只动本文件与线格式编码，不动 02/05。
 - **不是模块**：无类、无实现、无进程、无号段；不参与模块编号（01–07）与状态表。

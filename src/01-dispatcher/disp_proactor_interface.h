@@ -34,6 +34,6 @@ public:
 };
 
 std::unique_ptr<Proactor> make_uring();   // 不可用（无 liburing / 建环失败）返回 nullptr
-std::unique_ptr<Proactor> make_epoll();   // 不可用返回 nullptr（P1 占位，P2 落地）
+std::unique_ptr<Proactor> make_epoll();   // 不可用返回 nullptr
 
 }  // namespace disp::detail

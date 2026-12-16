@@ -88,7 +88,7 @@ struct OutgoingMessage {      // 出站消息（send_message 参数）
 
 struct NetConnInfo {          // kTypeNetUp / kTypeNetDown 负载
     ConnId     conn;
-    TerminalId terminal;      // 终端连接有效；出站连接 = 0
+    TerminalId terminal;      // 终端连接收到首条带 from 的消息后回填；kTypeNetUp 时 = 0；出站连接恒 0
     int32_t    why;           // kTypeNetDown = NetErr（03 传输事实）；kTypeNetUp = 0
 };
 
@@ -237,7 +237,7 @@ void drop_conn(Net&, ConnId, int32_t why);   // kTypeNetDown + 摘账关连接�
 |---|---|---|---|
 | `create(Dispatcher&, Timer&, Ipc&)` | 双形态 | 启动时 | 资源出生（RAII）：03 进程内造本体，客户端进程造桩 |
 | `inbox(Net&)` | 进程内 | 启动时 | 03 收件管道：03 进程用 `ipc::connect(path, inbox(net))` 接入 02（RPC 请求与 01 IO 完成同管道） |
-| `listen(Net&, port, events)` | 进程内 | 启动时 | 终端侧监听：accept 分配 `ConnId`、登记 `TerminalId` 归属、首挂读申请单；`events` 收 201/202/203 |
+| `listen(Net&, port, events)` | 进程内 | 启动时 | 终端侧监听：accept 分配 `ConnId`、首挂读申请单；`TerminalId` 归属在首条带 `from` 的消息到达时登记（`kTypeNetUp` 的 `terminal` 因此为 0）；`events` 收 201/202/203 |
 | `serve(Net&)` | 进程内 | 启动时 | 登记 RPC 处理器：客户端门面的对端半边，逐 op 分派 |
 | `set_mock(Net&, reply)` | 进程内 | 启动时 | `--mock`：不建 TCP；`send_http` 回 206/200/207 脚本 SSE（e2e/调试） |
 | `open_client(d, t, ip) → NetPtr` | 客户端 | 启动时 | 客户端桩：无监听；门面调用编 02 请求，事件经 notify 回程 |
@@ -260,13 +260,13 @@ void drop_conn(Net&, ConnId, int32_t why);   // kTypeNetDown + 摘账关连接�
 
 | 门面 | 02 载体 | 请求体（JSON） | 回程 |
 |---|---|---|---|
-| `connect` | `request` | `{"op":"connect","addr":"host:port","shape":1,"events":42}` | 响应 `{"ok":true,"conn":7}` / `{"ok":false,"err":…}`；成功后 `events` 收事件 |
-| `send_text` | `request` | `{"op":"send_text","conn":7,"text":"…"}` | 响应 `{"ok":true}` / `{"ok":false,"err":kBusy/kBroken}` |
-| `send_http` | `request` | `{"op":"send_http","conn":7,"spec":{…method/path/headers/body…}}` | 响应 `{"ok":true}`（本地入队即返）/ `{"ok":false,"err":kBusy/kBroken}`；事件经 `events` 回程 |
+| `connect` | `request` | `{"op":"connect","addr":"host:port","shape":1,"events":42,"timeout_ns":2000000000}` | 响应 `{"ok":true,"conn":7}` / `{"ok":false}`（错误码在 02 头 `error_code`）；成功后 `events` 收事件 |
+| `send_text` | `request` | `{"op":"send_text","conn":7,"text":"…"}` | 响应 `{"ok":true}` / `{"ok":false}`（`kBusy`/`kBroken` 由 02 头 `error_code` 承载） |
+| `send_http` | `request` | `{"op":"send_http","conn":7,"spec":{…method/path/headers/body…}}` | 响应 `{"ok":true}`（本地入队即返）/ `{"ok":false}`；事件经 `events` 回程；非 HTTP 连接回 `kRejected` |
 | `close_conn` | `request` | `{"op":"close","conn":7}` | 响应 `{"ok":true}` |
-| `send_message` | `request` | `{"op":"send_message","target":…,"msg":{…}}` | 响应 `{"ok":true}` / `{"ok":false,"err":…}` |
-| `send_voice` | 02 数据面 | 块 = `NetVoiceBlock`（`ipc::write_data`） | 环满 `false`；03 收 `kTypeIpcDataReady` 自取，不经请求 |
-| 事件回程 | `notify` | 信封 `{"ev":200,"pipe":42,…负载字段}`；文本块用 `chunk_b64` 承载原始字节 | 桩层翻号段事件 `post` 到声明的管道 |
+| `send_message` | `request` | `{"op":"send_message","msg":{"from":5,"target":7,"msg_type":"event",…}}` | 响应 `{"ok":true}` / `{"ok":false}`（`target` 在 `msg` 内，顶层无 `target`） |
+| `send_voice` | 02 数据面 | 块 = 1 字节 hub 角色前缀 `kHubRoleNet` + `NetVoiceBlock`（`ipc::write_data`） | 环满 `false`；03 收 `kTypeIpcDataReady` 自取，不经请求 |
+| 事件回程 | `notify` | 信封 `{"ev":200,"pipe":42,"ts":…,…负载字段}`；文本块用 `chunk_b64` 承载原始字节 | 桩层翻号段事件 `post` 到声明的管道 |
 | 语音回程 | 02 数据面 | 块 = `NetVoiceBlock`（03 → 客户端） | 客户端收 02 的 `kTypeIpcDataReady`（`DataBlockView` 直达），用完 `ipc::release` |
 
 ### 终端入站流水线（帧 → 事件 / 语音环）
@@ -398,7 +398,7 @@ net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进
 - **连接**：读写申请单经 01 代交（单提交者约定），每连接常驻一张读单（`with(rearm(…))` 结构形）；`getaddrinfo`/`connect` 阻塞走 `disp::submit` 代跑、完成 `post()` 回流（`with(defer(…))` 结构形，同 05 代跑机制），不占申请单账本；出站断连自动重连（指数退避：档位 = `Backoff` 行，见 [../policy.md](../policy.md)，挂 04 的 `tmr::after`，到期 `kTypeNetReconnect` 回 `inbox`），`ConnId` 重连复用（同 02 的 `PeerId` 语义），`close_conn` 停止重连；终端侧不主动重连，每终端一条活连接、新连接顶掉旧的（旧的照发 `kTypeNetDown`）。
 - **语音双路**：终端语音（经本层）与本地声卡（05 流式）并存，业务选路；03 不混音、不做语音路由。语音大块一律 `NetVoiceBlock` 走 02 数据面（双向），不经 RPC、不进 JSON。
 - **错误两层**：不写分支——错误源的归属与处置是 `ErrPolicy` 行（见 [../policy.md](../policy.md)）：传输层（断连、读写失败、对端崩溃）走 01 的 `kTypeError` → 03 归纳成 `kTypeNetDown`，协议层就地处置（帧头非法断连、超长断连、JSON 解析失败丢帧 + 计数）；`intercept` 切面查行，库错误不抛上层。
-- **背压**：不写分支、写行——满时策略 = 契约块的 `EventDef` 行、环满策略 = [../media.md](../media.md) 块 qos 声明制（下表即行的文档形；理由写在表里，策略值只在行里出现一次）；socket 发送缓冲满按事件行分策略：
+- **背压**：不写分支、写行——满时策略 = 契约块的 `EventDef` 行、环满策略 = [../media.md](../media.md) 块 qos 声明制（下表即行的文档形；理由写在表里，策略值只在行里出现一次）；socket 发送缓冲满按事件行分策略（**待落地**：当前每连接 `wq` 无界、单飞排队，只保证不丢不拒，未按行阻塞/丢弃）：
 
 | 行 | 策略 | 为什么 |
 |---|---|---|

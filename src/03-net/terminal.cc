@@ -252,6 +252,11 @@ void acceptor_loop(Net& net) {
 
 }  // namespace
 
+// 跨文件收口（net.cc 的 EOF/传输错误路径用）：终端连接下线不进出站重连。
+void teardown_terminal_locked(Net& net, ConnRecord& conn, int32_t why) {
+    close_terminal_locked(net, conn, why);
+}
+
 // ===== 帧编解码（纯函数） =====
 
 bool check_frame_header(const FrameHeader& header) {

@@ -226,6 +226,7 @@ enum class SendOutcome : uint8_t { kOk, kBroken, kBusy, kRejected };
 
 // ===== 终端侧编排（terminal.cc） =====
 void stop_listen(Net&);
+void teardown_terminal_locked(Net&, ConnRecord&, int32_t why);   // 注销归属 + 报 down + 关 fd（不重连）
 void on_terminal_read_locked(Net&, ConnRecord&, std::string_view);
 void on_voice_data(Net&, const Event&);
 SendOutcome send_message_outcome(Net&, const OutgoingMessage&);

@@ -353,6 +353,32 @@ TEST_CASE("03：parse_http_head 状态行与头行畸形返回 kBadStream", "[03
     expect_bad_stream(*fx);
 }
 
+TEST_CASE("03：parse_http_head 拒绝非 HTTP/1.x 状态行（HTTP/2 不支持）", "[03][net_http]") {
+    struct Fx {
+        std::string http2 = "HTTP/2 200\r\nContent-Length: 0\r\n\r\n";
+        std::string http10 = "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        std::expected<std::optional<net::HttpResponseHead>, NetErr> parsed_http2;
+        std::expected<std::optional<net::HttpResponseHead>, NetErr> parsed_http10;
+    };
+
+    auto build_version_case = [] { return std::make_unique<Fx>(); };
+    auto run_parse_versions = [](Fx& fx) {
+        fx.parsed_http2 = net::parse_http_head(fx.http2);
+        fx.parsed_http10 = net::parse_http_head(fx.http10);
+    };
+    auto expect_only_http1 = [](const Fx& fx) {
+        REQUIRE_FALSE(fx.parsed_http2.has_value());
+        REQUIRE(fx.parsed_http2.error() == NetErr::kBadStream);
+        REQUIRE(fx.parsed_http10.has_value());
+        REQUIRE(fx.parsed_http10->has_value());
+        REQUIRE_FALSE(fx.parsed_http10->value().http_1_1);
+    };
+
+    auto fx = build_version_case();
+    run_parse_versions(*fx);
+    expect_only_http1(*fx);
+}
+
 TEST_CASE("03：parse_http_head 拒绝非数字与冲突的 Content-Length", "[03][net_http]") {
     struct Fx {
         std::string not_num = "HTTP/1.1 200 OK\r\nContent-Length: 12a\r\n\r\n";

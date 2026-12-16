@@ -4,10 +4,10 @@ C++23 multi-process smart-doll system. The root `CMakeLists.txt` is the only bui
 
 ## Build
 
-Requires Ubuntu 24.04, `g++-13` (CMake selects it when `CXX` is unset), CMake ≥ 3.20, Catch2 v3, ALSA, and Boost headers.
+Requires Ubuntu 24.04, `g++-13` (CMake selects it when `CXX` is unset), CMake ≥ 3.20, Catch2 v3, ALSA, Boost and nlohmann/json headers.
 
 ```bash
-sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev
+sudo apt install -y build-essential g++-13 cmake catch2 libasound2-dev libboost-dev nlohmann-json3-dev
 cmake -S . -B build
 cmake --build build -j"$(nproc)"
 ```
@@ -32,7 +32,7 @@ ctest --test-dir build -R '<name substring>' --output-on-failure
 - Each normal test target is registered twice: all cases under `DOLL_DISP_BACKEND=uring`, plus a whole-target run named `<target>_epoll`. Add new targets with `doll_discover(target)` in `tests/CMakeLists.txt`; use manual `add_test` only for e2e/integration cases.
 - `unit/` is for pure functions and contract checks; `mech/` is for event loops, concurrency, IPC, and cross-process behavior. Shared fixtures live in `tests/common/`.
 - Follow `doc/testing.md` exactly: every `TEST_CASE` has one `struct Fx`, three named lambdas (`build_*`, `run_*`, `expect_*`), then the three calls. No Arrange/Act/Assert comments. Act records every value Assert reads; compile-time assertions belong in `expect_*`.
-- Real models/network tests are labeled `integration` and exit 77 when their env is absent. Never silently fall back to mock when integration env is configured.
+- Real models/network tests are labeled `integration`. Catch2 targets set `SKIP_RETURN_CODE 4` (Catch2 returns 4 when every case skips; `tests/CMakeLists.txt`), while shell e2e tests use 77; CTest turns both into SKIP. Never silently fall back to mock when integration env is configured.
 
 ## Architecture
 

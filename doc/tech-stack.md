@@ -1,6 +1,6 @@
 # 技术选型
 
-> 智能玩偶项目（Ubuntu 24.04，C++23 + Lua）的开源库选型记录。
+> 智能玩偶项目（Ubuntu 24.04，C++23）的开源库选型记录。Lua/sol2 为规划项，尚未引入（仓库无 Lua 依赖与代码）。
 > 模块设计文档（`doc/modules/*`）引用本文档，不重复选型。
 > 原则：底座力学件（事件源、队列、线程池、定时器）全部用开源库，自研代码只做编排与业务。
 
@@ -20,7 +20,7 @@
 | 音频采集 / 播放 | **ALSA**（备选 miniaudio） | LGPL / MIT-0 | 动态库 / header-only | Ubuntu24 默认 PipeWire，底层兼容 ALSA |
 | ASR / TTS / KWS | **sherpa-onnx** | Apache-2.0 | 动态库 | 本地推理，一站式语音识别 + 合成 + 唤醒词；锁定 v1.12.14（v2 起 VITS 文本音素化需外置，见 vendor/sherpa/README.md）；模型族（paraformer/transducer/ctc）与 TTS 档位按目录装配、旧模型保留可切回；KWS 用 `kws-zipformer-wenetspeech-3.3M`（`tools/fetch_sherpa.sh --kws-model`），逐拍 RTF 与命中序列由 `doll-kws-bench` 量。**板级档位（RK3568 / aarch64）**：lite = zipformer-multi-zh int8 + **vits-icefall-zh-aishell3**（TTS 首块 0.97s/4 线程；回退 paraformer-small int8 / aishell3 / fanchen-C）；aarch64 库 `tools/fetch_sherpa.sh --arch aarch64` → `vendor/sherpa/lib-aarch64/`；官方库只要求 GLIBC_2.17 / GLIBCXX_3.4.19，板上 glibc 2.35 直接可跑；板上基准 `tools/bench_sherpa.sh` |
 | LLM 对接 | 原生 socket + **nlohmann/json** | MIT | header-only | 协议简单，不引重库 |
-| Lua 绑定 | **sol2** | MIT | header-only | C++24 与 Lua 互调 |
+| Lua 绑定 | **sol2** | MIT | header-only | C++ 与 Lua 互调（规划项，尚未引入） |
 | 测试 | **Catch2** | BSL-1.0 | 静态库 | 单元测试 |
 | 构建 | **CMake** | BSD-3 | 工具 | — |
 
@@ -55,8 +55,9 @@
 
 | 形态 | 库 | 引入方式 |
 |---|---|---|
-| header-only | moodycamel、BS::thread_pool、Boost.Heap、nlohmann/json、sol2 | CMake `FetchContent` 或 vendored 子目录 |
-| 动态库 | liburing（可选）、libperiphery、ALSA、sherpa-onnx | 系统包 / 本地编译安装，CMake `find_package` 或 `pkg-config`；liburing 缺失时 01 走 epoll 回退，不报错 |
+| header-only | moodycamel、BS::thread_pool | vendored 子目录（`vendor/sysroot/`） |
+| 系统头 | Boost.Heap、nlohmann/json、Catch2 | 系统包（`libboost-dev`、`nlohmann-json3-dev`、`catch2`）；不使用 FetchContent |
+| 动态库 | liburing（可选）、libperiphery（可选）、ALSA、sherpa-onnx（可选） | 系统包 / 本地编译安装，CMake `find_path`/`find_library` 或 `pkg-config`；liburing 缺失时 01 走 epoll 回退，sherpa 缺失时编桩，均不报错 |
 
 ## 备选与放弃记录
 

@@ -126,11 +126,15 @@ namespace ipc {
 IpcPtr    create(Dispatcher&, Timer&);                       // 资源出生（RAII）
 void      listen(Ipc&, const std::string& path, PipeId events);   // 主进程 listen + 收连接：每 accept 即提交首张读申请单（经 01 代交）
 PeerId    connect(Ipc&, const std::string& path, PipeId events);  // 子进程 connect：建立即提交首张读申请单；断线重连（指数退避，见 kTypeIpcReconnect，待落地）
+bool      adopt_data_rings(Ipc&, PeerId hub, int tx_memfd, int tx_efd,   // 跨进程数据面：接管 hub fork/exec 继承的 4 个 fd
+                           int rx_memfd, int rx_efd);                     // （tx = 本端写 / rx = 本端读；只对 rx 挂 eventfd 读单）
 RequestId request(Ipc&, PeerId to, IpcMessage, PipeId reply, uint64_t timeout_ns); // 发请求（ticket）
 void      respond(Ipc&, PeerId to, RequestId, IpcMessage, int32_t err);            // 回响应：头填 id 与 error_code
 void      notify(Ipc&, PeerId to, IpcMessage);                                     // 单向通知：id = 0，不登记不等待
 bool      write_data(Ipc&, PeerId to, std::span<const std::byte>);                 // 写环，环满返回 false
 void      release(Ipc&, DataBlockView&);                                           // 归还即 consume
+std::optional<DataBlockView> take_data(Ipc&, PeerId to, uint64_t timeout_ns);      // 拉取式读块（05 播放线程）：该环转拉取态，
+                                                                                   // 阻塞至有块或超时（0 = 即查即返），空 = nullopt
 void      stop(Ipc&);                                                              // 资源死：摘请求表（未决 kBroken 回填）→ 关连接拆环，之后门面调用一律拒绝（`live`）
 
 // ===== 数据面块切面：block 的定义处（Aspect 契约见 ../with.md） =====
@@ -269,11 +273,11 @@ void      skip_ring_seq(Ipc&, PeerId, uint64_t);// 白盒：该对端环 seq 跳
 | `create(Dispatcher&, Timer&) → IpcPtr` | — | 启动时 | 资源出生（RAII；`IpcPtr = unique_ptr<Ipc, IpcDeleter>`，删除器住实现文件，类不完整也能销毁） |
 | `listen(Ipc&, path, events)` | 传输 | 启动时 | 主进程监听 UDS，每个 accept 分配 `PeerId`；连接建立即提交首张读申请单（经 01 代交），读完成投回 `inbox`；`events` = 入站事件收件管道（注册时声明） |
 | `connect(Ipc&, path, events)` | 传输 | 启动时 | 子进程连接，建立即提交首张读申请单；`events` = 入站事件收件管道（注册时声明）；断线自动重连（指数退避，退避挂 04 `after` → `kTypeIpcReconnect`）（待落地） |
+| `adopt_data_rings(Ipc&, hub, tx_memfd, tx_efd, rx_memfd, rx_efd)` | 传输 | 子进程启动时 | 接管 hub 经 fork/exec 继承的 4 个 fd（tx = 本端写、rx = 本端读），只对 rx 环挂 eventfd 读单；四 fd 所有权转移给 02（成功失败都关闭） |
 | `request(Ipc&, to, msg, reply_pipe, timeout)` | 协议 | 任意线程 | 发请求（`ticket` 登记），返回 `RequestId` |
 | `respond(Ipc&, to, id, msg, err)` | 协议 | 任意线程 | 回响应：头里填 `request_id` 与 `error_code` |
 | `notify(Ipc&, to, msg)` | 协议 | 任意线程 | 单向通知：`request_id = 0`，不登记不等待 |
-| `write_data(Ipc&, to, bytes)` | 传输 | 任意线程 | 写环（SPSC 布局，同环多线程写由 02 写侧自旋锁收敛）；环满返回 `false`，调用方决定重试/丢弃；空→非空写 eventfd |
-| `take_data(Ipc&, to, timeout_ns)` | 传输 | 读端单线程 | 拉取式读块（播放线程用）：首调把该环转拉取态——`on_wake` 只唤醒不投 `kTypeIpcDataReady`（与事件路按环二选一）；阻塞至有块或超时（0 = 即查即返），空 = `nullopt`；调用方须在 `stop` 前停净 |
+| `write_data(Ipc&, to, bytes)` | 传输 | 任意线程 | 写环（SPSC 布局，同环多线程写由 02 写侧自旋锁收敛）；环满返回 `false`，调用方决定重试/丢弃；空→非空写 eventfd || `take_data(Ipc&, to, timeout_ns)` | 传输 | 读端单线程 | 拉取式读块（播放线程用）：首调把该环转拉取态——`on_wake` 只唤醒不投 `kTypeIpcDataReady`（与事件路按环二选一）；阻塞至有块或超时（0 = 即查即返），空 = `nullopt`；调用方须在 `stop` 前停净 |
 | `release(Ipc&, view)` | 传输 | 读端单线程 | 归还块视图，此刻才 `consume`，槽位方可复用（SPSC 单消费者，见规则"数据面"） |
 | `stop(Ipc&)` | — | 停机时 | 摘请求表（未决请求 `kBroken` 回填）→ 关连接拆环；之后门面调用一律拒绝（`live`） |
 | `block(Ipc&, view)` | 传输 | 读端单线程 | 数据面块切面（`Aspect` 值：state = Ipc + 块视图）；本体只读 `data/len`，`exit` 恒 `release()`（已声明，定义待落地） |
@@ -431,9 +435,9 @@ RequestId id = ipc::request(ip, AI进程, IpcMessage{.head{.type = kTypeIpcReque
 - **机械性切面**：与业务无关且重复的机械动作一律 `with(切面…, 本体)` 包裹（切面 = `Aspect` 数据形：state 挂机械状态与策略行，见 [../with.md](../with.md)）——门面 `live`、请求表与超时挂撤 `ticket`/`settle`、数据面块 `block`（已声明，定义待落地）、inbox 分流 `with(ev, …)`、UDS 常驻读单重挂（`rearm` 切面本阶段未用于 02，读完成手工 `submit_op`，语义同 `rearm`）；"用完必 release""发送失败即销账"等顺序条款由切面吸收；新增机械动作先过切面准入（工厂 + 参数审查）。
 - **消息格式**：线上格式以 `IpcHeader`/`IpcMessage` 定死（见数据结构）；`seq` 现只在数据面发号（环 `ShmHead.next_seq`），控制面暂不递增——`encode_frame` 只盖 magic/version/payload_len（待落地）；`IpcError` 与 `EventType` 分两套常量空间，不撞号。
 - **号段**：02 占 100–199，新增消息类型在此扩展并出行（`EventDef` 声明即注册，策略随行出生，见 [../policy.md](../policy.md)）；body 里装什么由消息双方的模块文档约定，02 只定封装、寻址、请求/响应与错误。
-- **请求/响应**：任何一边只投一次（竞态收口走 `settle`，流程见控制面流水线）。**销账唯一裁决点 = `inbox` 消费线程**：响应销账与超时销账在此串行（都走 `settle`），"同时到达"的竞态窗口由单线程消费天然闭合——04 的 `cancel` 只作废未投出的到期，已入 `inbox` 的靠查表落空兜底。**发送失败即销账**（`ticket`）：发送当时的失败在 `request()` 体内即时销账——超大负载回填 `kTooLarge`、发送失败回填 `kBroken`，不等请求超时；`on_write_done` 只释放发送缓冲、不碰请求表（`kBusy` 当前无使用点）。
+- **请求/响应**：任何一边只投一次（竞态收口走 `settle`，流程见控制面流水线）。**销账唯一裁决点 = `inbox` 消费线程**：响应销账与超时销账在此串行（都走 `settle`），"同时到达"的竞态窗口由单线程消费天然闭合——04 的 `cancel` 只作废未投出的到期，已入 `inbox` 的靠查表落空兜底。**发送失败即销账**（`ticket`）：发送当时的失败在 `request()` 体内即时销账——超大负载回填 `kTooLarge`、发送失败回填 `kBroken`，不等请求超时；`on_write_done` 支持短写续写（`write_off` 记录偏移），只释放发送缓冲、不碰请求表（`kBusy` 当前无使用点）。
 - **连接**：连接建立即提交首张读申请单（经 01 代交，读完成投回 `inbox`），此后读单完成必重挂（本阶段手工 `submit_op`，非 `rearm` 切面）；重连重建连接后同样由 `on_reconnect` 首挂。重连由 connect 方负责（指数退避：档位 = `Backoff` 行，见 [../policy.md](../policy.md)；退避等待挂 04 的 `tmr::after`，到期 `kTypeIpcReconnect` 回 `inbox` 触发 `on_reconnect`）（待落地：当前 `connect` 失败即返 0，不重试不退避）；`PeerId` 在对端进程生命周期内稳定，重连复用；每对端的连接与分帧状态独立维护。
-- **数据面**：eventfd 只做"空→非空"唤醒，实现取其**保守形（扩形）**：读者未取到本块即醒——闭合"读者追赶中错过唤醒、尾块滞留到下一 put"的窗口，见 ipc.h 头注；tech-stack 记录的双向唤醒暂不采用，环满由调用方决定重试/丢弃（`write_data` 返回 `false`），"满→非空"唤醒留作优化；每对进程、每方向一条 SPSC 环（本阶段：每对端一条、环回读写同体），fd 走 `SCM_RIGHTS` 或 fork 继承（待落地）。**SPSC = 单写单读**：写侧多线程由自旋锁收敛，读端消费与 `release` 须在同一线程（或业务外部串行化）——deliver 管道单投递即隐含单消费者，读游标不做锁。
+- **数据面**：eventfd 只做"空→非空"唤醒，实现取其**保守形（扩形）**：读者未取到本块即醒——闭合"读者追赶中错过唤醒、尾块滞留到下一 put"的窗口，见 ipc.h 头注；tech-stack 记录的双向唤醒暂不采用，环满由调用方决定重试/丢弃（`write_data` 返回 `false`），"满→非空"唤醒留作优化；**每对进程、每方向一条 SPSC 环**（`RingDir{kTx,kRx}`）：跨进程装配经 `adopt_data_rings` 接管 fork/exec 继承的 4 个 fd（fd 传递走继承，`SCM_RIGHTS` 未用），同进程 mock/回环仍可单环读写同体（`rx_ring` 缺省回退 `tx_ring`）。**SPSC = 单写单读**：写侧多线程由自旋锁收敛，读端消费与 `release` 须在同一线程（或业务外部串行化）——deliver 管道单投递即隐含单消费者，读游标不做锁。
 - **生命周期**：`DataBlockView` 生命周期走 `block`（待落地：当前仅声明，业务直接调 `release`）——drain 只 peek 不 consume，release 才 consume（视图带环标识与位置）；请求表条目随 `settle` 摘除；RAII 管 fd 与映射，禁裸 `new/delete`。
 - **线程安全**：门面操作（`listen`/`connect`/`request`/`respond`/`notify`/`write_data`）任意线程可调；`release` 例外——**读端单线程**（SPSC 单消费者，见"数据面"）。`RequestTable` 多写单读：登记在调用线程（`request()` 同步发号返回，不走 inbox 排队），摘除/销账只在 `inbox` 消费线程，表内一把锁护增删查。环本体仍是 SPSC（单写游标、单读游标）：同环多线程 `write_data` 由写侧自旋锁收敛，跨进程内存序（release/acquire）由环薄层保证；分帧状态每对端单线程（`inbox` 消费侧）。
 - **库类型不出边界**：fd、msghdr、iovec、mmap 指针都封在 02 内部。

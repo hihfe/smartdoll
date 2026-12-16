@@ -153,8 +153,8 @@ std::expected<std::optional<HttpResponseHead>, NetErr> parse_http_head(
     if (head_bytes > kMaxHeadBytes) return std::unexpected(NetErr::kTooLarge);
     const size_t line_end = bytes.find("\r\n");
     const std::string_view status_line = bytes.substr(0, line_end);
-    if (!status_line.starts_with("HTTP/"))
-        return std::unexpected(NetErr::kBadStream);
+    if (!status_line.starts_with("HTTP/1.0") && !status_line.starts_with("HTTP/1.1"))
+        return std::unexpected(NetErr::kBadStream);   // 只支持 HTTP/1.x；HTTP/2 是二进制帧，不支持
     const size_t sp1 = status_line.find(' ');
     if (sp1 == std::string_view::npos)
         return std::unexpected(NetErr::kBadStream);
