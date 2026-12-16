@@ -1,7 +1,3 @@
-// ===== wav_io.cc：RIFF/WAVE PCM16 读写 =====
-// 只支持 16000/1/16 的 PCM（doc/media.md）；不合规格返回 kFormat，不做重采样。
-// 用 POSIX fd：pread 解析块（不改文件位置），lseek 后仅搬 data 块；写入用 pwrite 回填长度。
-
 #include "wav_io.h"
 
 #include <fcntl.h>
@@ -96,7 +92,7 @@ bool format_ok(const AudioFormat& f) {
            f.bits_per_sample == kBits16;
 }
 
-}  // namespace
+}
 
 WavReader::~WavReader() {
     if (fd_ >= 0) ::close(fd_);
@@ -177,7 +173,7 @@ std::expected<WavReader, WavError> WavReader::open(const std::string& path) {
         }
 
         const uint64_t advance = uint64_t(chunk_size) + (chunk_size & 1u);
-        if (advance == 0 || payload + advance <= pos) break;   // 防御零长/回绕块
+        if (advance == 0 || payload + advance <= pos) break;
         pos = payload + advance;
     }
 
@@ -246,7 +242,7 @@ std::expected<WavWriter, WavError> WavWriter::open(const std::string& path, Audi
 
     std::array<std::byte, kRiffHeaderBytes> h{};
     std::memcpy(h.data(), "RIFF", 4);
-    put_u32(h.data() + 4, 36);                 // 占位：close 时回填
+    put_u32(h.data() + 4, 36);
     std::memcpy(h.data() + 8, "WAVE", 4);
     std::memcpy(h.data() + 12, "fmt ", 4);
     put_u32(h.data() + 16, 16);
@@ -257,7 +253,7 @@ std::expected<WavWriter, WavError> WavWriter::open(const std::string& path, Audi
     put_u16(h.data() + 32, block_align);
     put_u16(h.data() + 34, fmt.bits_per_sample);
     std::memcpy(h.data() + 36, "data", 4);
-    put_u32(h.data() + 40, 0);                 // 占位：close 时回填
+    put_u32(h.data() + 40, 0);
 
     if (!write_exact(fd, h.data(), h.size())) {
         ::close(fd);
@@ -292,7 +288,7 @@ void WavWriter::close() {
     const bool odd = (written_ & 1u) != 0;
     if (odd) {
         const std::byte pad{0};
-        (void)write_exact(fd_, &pad, 1);       // RIFF 块按偶数字节对齐
+        (void)write_exact(fd_, &pad, 1);
     }
 
     const uint32_t data_size = uint32_t(std::min<uint64_t>(
@@ -304,8 +300,8 @@ void WavWriter::close() {
     std::array<std::byte, 8> sizes{};
     put_u32(sizes.data(), riff_size);
     put_u32(sizes.data() + 4, data_size);
-    (void)pwrite_exact(fd_, sizes.data(), 4, 4);        // RIFF size @ 4
-    (void)pwrite_exact(fd_, sizes.data() + 4, 4, 40);   // data size @ 40
+    (void)pwrite_exact(fd_, sizes.data(), 4, 4);
+    (void)pwrite_exact(fd_, sizes.data() + 4, 4, 40);
 
     ::close(fd_);
     fd_ = -1;
@@ -328,4 +324,4 @@ std::expected<std::vector<std::byte>, WavError> read_all(const std::string& path
     return out;
 }
 
-}  // namespace doll::audio
+}

@@ -1,7 +1,5 @@
 #pragma once
 
-// tests/common：LLM 事件注入器——P3 退役 LlmTransport 后，测试直接往 AI inbox 投 03 事件。
-// 仅测试用；生产装配走 03 客户端桩（net::open_client）。
 #include <string>
 #include <utility>
 
@@ -33,4 +31,4 @@ struct LlmInjector {
     }
 };
 
-}  // namespace doll::test
+}

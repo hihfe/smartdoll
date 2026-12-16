@@ -1,6 +1,3 @@
-// 03 HTTP/1.1 明文客户端纯函数单测（白盒：src/03-net/http_internal.h）：
-// URL 解析、请求编码、响应头解析、chunked 解帧、体边界三形态。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <memory>
@@ -23,9 +20,7 @@ HttpRequestSpec make_spec(std::string body = R"({"messages":{}})") {
     return spec;
 }
 
-}  // namespace
-
-// ===== P1.1 URL / 请求编码 =====
+}
 
 TEST_CASE("03：parse_http_url 解析 host/port/path（缺省端口 80、缺省 path /）", "[03][net_http]") {
     struct Fx {
@@ -59,15 +54,15 @@ TEST_CASE("03：parse_http_url 解析 host/port/path（缺省端口 80、缺省 
 TEST_CASE("03：parse_http_url 拒绝非 http scheme 与畸形 authority", "[03][net_http]") {
     struct Fx {
         std::vector<std::string> bad = {
-            "https://example.com/x",   // TLS 归反代，不认
-            "ftp://example.com/x",     // 非 http
-            "http://",                 // 空 authority
-            "http://host:99999/x",     // 端口越界
-            "http://host:0/x",         // 端口 0
-            "http://host:abc/x",       // 端口非数字
-            "http://[::1]:8080/x",     // IPv6 字面量一期不支持
-            "example.com",             // 缺 scheme
-            "http://ho st/x",          // host 带空白（注入面）
+            "https://example.com/x",
+            "ftp://example.com/x",
+            "http://",
+            "http://host:99999/x",
+            "http://host:0/x",
+            "http://host:abc/x",
+            "http://[::1]:8080/x",
+            "example.com",
+            "http://ho st/x",
         };
         std::vector<NetErr> errs;
     };
@@ -111,7 +106,7 @@ TEST_CASE("03：encode_http_request 补 Host/Content-Length 并透传 06 头与 
         REQUIRE(r.find("Content-Length: " + std::to_string(fx.spec.body.size()) + "\r\n") !=
                 std::string::npos);
         REQUIRE(r.find("Connection: close\r\n") != std::string::npos);
-        REQUIRE(r.ends_with("\r\n\r\n" + fx.spec.body));   // body 原样尾随，无 model 注入
+        REQUIRE(r.ends_with("\r\n\r\n" + fx.spec.body));
         REQUIRE(r.find("\"model\"") == std::string::npos);
     };
 
@@ -188,7 +183,7 @@ TEST_CASE("03：encode_http_request 空头 spec 不产 06 语义头", "[03][net_
     };
     auto expect_only_03_headers = [](const Fx& fx) {
         REQUIRE(fx.req.has_value());
-        REQUIRE(fx.req->find("Content-Type") == std::string::npos);   // 语义头归 06，03 不代填
+        REQUIRE(fx.req->find("Content-Type") == std::string::npos);
         REQUIRE(fx.req->find("Accept") == std::string::npos);
         REQUIRE(fx.req->find("Authorization") == std::string::npos);
         REQUIRE(fx.req->find("Content-Length: 2\r\n") != std::string::npos);
@@ -212,14 +207,14 @@ TEST_CASE("03：encode_http_request 拒绝畸形请求行与头注入", "[03][ne
         empty_method.path = "/x";
         HttpRequestSpec rel_path;
         rel_path.method = "POST";
-        rel_path.path = "v1/x";                        // 不以 / 起
+        rel_path.path = "v1/x";
         HttpRequestSpec sp_path;
         sp_path.method = "POST";
-        sp_path.path = "/v x";                         // 请求行空白注入
+        sp_path.path = "/v x";
         HttpRequestSpec crlf_header = make_spec();
         crlf_header.headers.push_back(HttpHeader{"X-Evil", "v\r\nX-Injected: 1"});
         HttpRequestSpec reserved = make_spec();
-        reserved.headers.push_back(HttpHeader{"Content-Length", "0"});  // 03 保留字段
+        reserved.headers.push_back(HttpHeader{"Content-Length", "0"});
         fx->specs = {empty_method, rel_path, sp_path, crlf_header, reserved};
         fx->hosts = {"", "127.0.0.1:8080\r\nX-Evil: 1"};
         return fx;
@@ -243,8 +238,6 @@ TEST_CASE("03：encode_http_request 拒绝畸形请求行与头注入", "[03][ne
     run_encode_bad(*fx);
     expect_all_bad_stream(*fx);
 }
-
-// ===== P1.2 响应头解析 =====
 
 TEST_CASE("03：parse_http_head 解析 200 chunked 头（状态/chunked/头表/head_bytes）", "[03][net_http]") {
     struct Fx {
@@ -315,7 +308,7 @@ TEST_CASE("03：parse_http_head 头不完整返回 nullopt 不报错", "[03][net
     auto run_parse_partial = [](Fx& fx) { fx.parsed = net::parse_http_head(fx.partial); };
     auto expect_incomplete_not_error = [](const Fx& fx) {
         REQUIRE(fx.parsed.has_value());
-        REQUIRE_FALSE(fx.parsed->has_value());   // 未收齐 = 继续缓冲，不是失败
+        REQUIRE_FALSE(fx.parsed->has_value());
     };
 
     auto fx = build_partial_case();
@@ -423,8 +416,6 @@ TEST_CASE("03：parse_http_head 头超 16KB 上限返回 kTooLarge", "[03][net_h
     expect_too_large(*fx);
 }
 
-// ===== P1.3 chunked 解码 =====
-
 TEST_CASE("03：decode_chunked 完整块一次解出并置 done", "[03][net_http]") {
     struct Fx {
         net::ChunkState st;
@@ -448,25 +439,25 @@ TEST_CASE("03：decode_chunked 完整块一次解出并置 done", "[03][net_http
 TEST_CASE("03：decode_chunked 尺寸行与数据跨喂分片缓冲后解出", "[03][net_http]") {
     struct Fx {
         net::ChunkState st;
-        std::string part1 = "5\r\nhel";   // 尺寸行完整、数据半截
+        std::string part1 = "5\r\nhel";
         std::string part2 = "lo\r\n0\r\n\r\n";
         std::expected<std::string, NetErr> out1;
         std::expected<std::string, NetErr> out2;
-        bool done_after_part1 = true;     // 喂 part2 前采样中间态（哨兵反置：期望 false）
+        bool done_after_part1 = true;
     };
 
     auto build_split_case = [] { return std::make_unique<Fx>(); };
     auto run_decode_split = [](Fx& fx) {
         fx.out1 = net::decode_chunked(fx.st, fx.part1);
-        fx.done_after_part1 = fx.st.done;   // 喂 part2 前采样中间态
+        fx.done_after_part1 = fx.st.done;
         fx.out2 = net::decode_chunked(fx.st, fx.part2);
     };
     auto expect_buffered_join = [](const Fx& fx) {
         REQUIRE(fx.out1.has_value());
-        REQUIRE(fx.out1->empty());           // 半块缓冲，尚无产出
-        REQUIRE_FALSE(fx.done_after_part1);  // 未收齐全块不得置 done
+        REQUIRE(fx.out1->empty());
+        REQUIRE_FALSE(fx.done_after_part1);
         REQUIRE(fx.out2.has_value());
-        REQUIRE(*fx.out2 == "hello");        // 补齐后解出
+        REQUIRE(*fx.out2 == "hello");
         REQUIRE(fx.st.done);
     };
 
@@ -478,7 +469,7 @@ TEST_CASE("03：decode_chunked 尺寸行与数据跨喂分片缓冲后解出", "
 TEST_CASE("03：decode_chunked 终止块置 done 后忽略 trailer 与后续入参", "[03][net_http]") {
     struct Fx {
         net::ChunkState st;
-        std::string terminal = "0\r\nX-Trailer: v\r\n\r\n";   // 终止块带 trailer
+        std::string terminal = "0\r\nX-Trailer: v\r\n\r\n";
         std::string after = "9\r\njunkjunk\r\n";
         std::expected<std::string, NetErr> out1;
         std::expected<std::string, NetErr> out2;
@@ -494,7 +485,7 @@ TEST_CASE("03：decode_chunked 终止块置 done 后忽略 trailer 与后续入�
         REQUIRE(fx.out1->empty());
         REQUIRE(fx.st.done);
         REQUIRE(fx.out2.has_value());
-        REQUIRE(fx.out2->empty());           // done 后入参一律忽略（含 trailer 之后的垃圾）
+        REQUIRE(fx.out2->empty());
         REQUIRE(*fx.out2 != "junkjunk");
     };
 
@@ -533,8 +524,8 @@ TEST_CASE("03：decode_chunked 非法尺寸行返回 kBadStream", "[03][net_http
 TEST_CASE("03：decode_chunked 超 16MB 单块与超长尺寸行返回 kTooLarge", "[03][net_http]") {
     struct Fx {
         net::ChunkState st;
-        std::string huge_size = "1000001\r\n";                     // 0x1000001 = 16MB+1
-        std::string endless_line = std::string(1025, 'a');         // 无 CRLF 的超长尺寸行
+        std::string huge_size = "1000001\r\n";
+        std::string endless_line = std::string(1025, 'a');
         std::expected<std::string, NetErr> out_huge;
         std::expected<std::string, NetErr> out_line;
     };
@@ -557,22 +548,20 @@ TEST_CASE("03：decode_chunked 超 16MB 单块与超长尺寸行返回 kTooLarge
     expect_too_large(*fx);
 }
 
-// ===== P1.4 体边界三形态 =====
-
 TEST_CASE("03：body_form 按响应头推导三种体边界（chunked 优先）", "[03][net_http]") {
     struct Fx {
-        net::HttpResponseHead chunked_head;                 // 初值全 false/nullopt = kEof 形
+        net::HttpResponseHead chunked_head;
         net::HttpResponseHead cl_head;
         net::HttpResponseHead bare_head;
-        net::BodyForm chunked_form = net::BodyForm::kEof;   // 哨兵反置：期望 kChunked
-        net::BodyForm cl_form = net::BodyForm::kEof;        // 哨兵反置：期望 kContentLength
-        net::BodyForm bare_form = net::BodyForm::kChunked;  // 哨兵反置：期望 kEof
+        net::BodyForm chunked_form = net::BodyForm::kEof;
+        net::BodyForm cl_form = net::BodyForm::kEof;
+        net::BodyForm bare_form = net::BodyForm::kChunked;
     };
 
     auto build_head_trio = [] {
         auto fx = std::make_unique<Fx>();
         fx->chunked_head.chunked = true;
-        fx->chunked_head.content_length = 7;   // chunked 与 CL 并存时 TE 覆盖 CL
+        fx->chunked_head.content_length = 7;
         fx->cl_head.content_length = 7;
         return fx;
     };
@@ -594,12 +583,12 @@ TEST_CASE("03：body_form 按响应头推导三种体边界（chunked 优先）"
 
 TEST_CASE("03：body_complete 三形态各自判完整", "[03][net_http]") {
     struct Fx {
-        bool eof_done = false;        // kEof + eof：期望 true
-        bool eof_pending = true;      // kEof + 未 eof：期望 false
-        bool cl_full = false;         // kContentLength 收满：期望 true
-        bool cl_short = true;         // kContentLength 未收满：期望 false
-        bool chunk_ended = false;     // kChunked 见终止块：期望 true
-        bool chunk_pending = true;    // kChunked 未见终止块：期望 false
+        bool eof_done = false;
+        bool eof_pending = true;
+        bool cl_full = false;
+        bool cl_short = true;
+        bool chunk_ended = false;
+        bool chunk_pending = true;
     };
 
     auto build_boundary_cases = [] { return std::make_unique<Fx>(); };

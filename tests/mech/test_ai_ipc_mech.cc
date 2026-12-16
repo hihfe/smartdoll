@@ -1,6 +1,3 @@
-// 06 接 02 机制测：真实 UDS/请求表/共享内存环上跑 RPC 分派、notify 事件回程、
-// 入站音频块归流、DataLost 作废与并发对账。ASR/TTS/LLM 换 mock 引擎。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -43,11 +40,11 @@ constexpr uint64_t kCallTimeoutNs = 5'000'000'000ull;
 constexpr uint64_t kStressRequestTimeoutNs = 20'000'000'000ull;
 constexpr uint32_t kRoute = 3;
 constexpr uint32_t kAsrSrc = 7;
-constexpr size_t kBlockSamples = 8;            // 8 × 2B = 16B/拍
+constexpr size_t kBlockSamples = 8;
 constexpr size_t kStressStreams = 4;
 constexpr size_t kStressBlocksPerStream = 1000;
 constexpr uint32_t kStressSeed = 20261130;
-constexpr size_t kBadBlockCount = 30000;       // 40B/块 > 1MiB 环，必须 release 才能写完
+constexpr size_t kBadBlockCount = 30000;
 constexpr size_t kRpcThreads = 64;
 constexpr size_t kRpcPerThread = 4;
 
@@ -182,8 +179,8 @@ struct RpcHarness {
     LlmInjector llm;
     ai::AiPtr   ai;
     std::string path;
-    PeerId      ai_side_peer = 0;    // 06 看到的对端（主进程）
-    PeerId      main_side_peer = 0;  // 主进程看到的对端（06）
+    PeerId      ai_side_peer = 0;
+    PeerId      main_side_peer = 0;
     bool        is_connected = false;
 
     RpcHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), box(*f.d) {
@@ -208,12 +205,12 @@ struct RpcHarness {
     }
 
     ~RpcHarness() {
-        const size_t pending = ai::task_count(*ai);   // stop 会为每个在飞任务回一条事件
+        const size_t pending = ai::task_count(*ai);
         const size_t before = box.all().size();
         ai::stop(*ai);
         if (pending > 0) box.wait_count(before + pending, kWait);
         ai.reset();
-        ipc::stop(*ip);                               // 等 stop 事件落盒后再关环/套接字，避免写到半关连接
+        ipc::stop(*ip);
         ::unlink(path.c_str());
     }
 
@@ -343,7 +340,7 @@ struct RpcHarness {
     std::optional<TaskId> open_asr(uint32_t src) { return task_of(send_asr_open(src)); }
 };
 
-}  // namespace
+}
 
 TEST_CASE("06+02：asr_open RPC 建单并登记一条流", "[06][rpc][ipc]") {
     struct Fx {
@@ -1093,8 +1090,6 @@ TEST_CASE("06+02：4 流 × 1000 块并发经数据面全部整句对账（seed=
     expect_all_streams_reconciled(*fx);
 }
 
-// 回归：02 RequestTable 曾用无锁 insert + unordered_map，并发登记时重排使 ticket 持的条目悬垂，
-// 表现为响应丢失/SIGSEGV。本用例同时压 02 请求表与 06 RPC 登记。
 TEST_CASE("06+02：256 个并发 asr_open RPC 全部建单且任务唯一（seed=20261130）",
           "[06][rpc][ipc][stress]") {
     struct Fx {

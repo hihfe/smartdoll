@@ -1,5 +1,3 @@
-// 06 AI 域：公开 mock 引擎（契约见 include/ai_mock.h）。
-// 不碰真实模型；ASR/TTS 直接实现引擎接口。LLM 由 03 mock（net --mock）驱动。
 #include "ai_mock.h"
 
 #include <algorithm>
@@ -86,7 +84,7 @@ struct MockKws final : KwsEngine {
     void reset() override { fed_bytes = 0; }
 };
 
-}  // namespace
+}
 
 std::shared_ptr<AsrEngine> make_asr(std::string text, uint32_t delay_ms) {
     auto engine = std::make_shared<MockAsr>();
@@ -110,4 +108,4 @@ std::shared_ptr<KwsEngine> make_kws(std::string keyword, uint32_t trigger_ms) {
     return engine;
 }
 
-}  // namespace ai::mock
+}

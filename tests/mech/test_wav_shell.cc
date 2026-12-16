@@ -1,6 +1,3 @@
-// WAV 壳机制测：采集喂 PCM、EOF 补零；播放落 WAV 可被读回；采集 wait 节拍。
-// 全部用例为 Arrange-Act-Assert 三段式（doc/testing.md）。
-
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -61,10 +58,10 @@ bool all_zero(const std::vector<std::byte>& bytes) {
                        [](std::byte b) { return b == std::byte{0}; });
 }
 
-}  // namespace
+}
 
 TEST_CASE("WAV 壳：采集先回放原 PCM，EOF 后持续补零", "[wav-shell]") {
-    constexpr size_t kPeriodBytes = 16;   // 8 帧 × 1ch × 16bit
+    constexpr size_t kPeriodBytes = 16;
     struct Fx {
         std::string path;
         std::vector<std::byte> source;
@@ -105,7 +102,7 @@ TEST_CASE("WAV 壳：采集先回放原 PCM，EOF 后持续补零", "[wav-shell]
         REQUIRE(fx.opened);
         REQUIRE(fx.first == fx.source);
         REQUIRE(all_zero(fx.second));
-        REQUIRE_FALSE(fx.eof_after_first);   // 首拍读满，尚未发生 EOF 读
+        REQUIRE_FALSE(fx.eof_after_first);
         REQUIRE(fx.eof_after_zero);
         REQUIRE(fx.captured == fx.source.size());
     };
@@ -146,7 +143,7 @@ TEST_CASE("WAV 壳：播放写块生成合法 WAV，可被 WavReader 读回", "[
         (void)fx.shell->writei(fx.block_a);
         (void)fx.shell->writei(fx.block_b);
         fx.written = fx.shell->written();
-        fx.shell.reset();   // 析构回填 RIFF/data 长度
+        fx.shell.reset();
         auto bytes = read_all(fx.path, &fx.read_fmt);
         fx.read_ok = bytes.has_value();
         if (bytes) fx.read_back = std::move(*bytes);
@@ -169,7 +166,7 @@ TEST_CASE("WAV 壳：播放写块生成合法 WAV，可被 WavReader 读回", "[
 }
 
 TEST_CASE("WAV 壳：采集 wait 按 period 节拍等待", "[wav-shell]") {
-    constexpr uint32_t kPeriodFrames = 1600;   // 100 ms
+    constexpr uint32_t kPeriodFrames = 1600;
     struct Fx {
         std::string path;
         std::unique_ptr<WavPcmShell> shell;
@@ -198,7 +195,7 @@ TEST_CASE("WAV 壳：采集 wait 按 period 节拍等待", "[wav-shell]") {
     };
     auto expect_at_least_one_period = [](const Fx& fx) {
         REQUIRE(fx.opened);
-        REQUIRE(fx.elapsed.count() >= 100);   // 两拍各 100 ms，至少覆盖一个 period
+        REQUIRE(fx.elapsed.count() >= 100);
         REQUIRE(fx.elapsed.count() < 5000);
     };
 
@@ -206,7 +203,6 @@ TEST_CASE("WAV 壳：采集 wait 按 period 节拍等待", "[wav-shell]") {
     run_two_waits(*fx);
     expect_at_least_one_period(*fx);
 }
-
 
 TEST_CASE("WAV 壳：loop 模式按 gap 补静音后回卷重放", "[wav-shell]") {
     constexpr size_t kPeriodBytes = 16;
@@ -247,7 +243,7 @@ TEST_CASE("WAV 壳：loop 模式按 gap 补静音后回卷重放", "[wav-shell]"
         fx.eof = fx.shell->capture_eof();
     };
     auto expect_silence_then_source = [](const Fx& fx) {
-        // gap 字节 = 40ms × 16000Hz × 2B = 1280B；每拍 16B → 80 拍静音。
+
         REQUIRE(fx.opened);
         REQUIRE(fx.first == fx.source);
         REQUIRE(fx.zero_blocks == 80u);

@@ -1,6 +1,3 @@
-// 06 AI 域：sherpa-onnx 真机引擎壳（C API）。
-// 仅做「库句柄 RAII + 契约类型转换」；VAD/切句/重切块/出块路由仍在 ai.cc。
-// 未编译进 sherpa 时由 sherpa_stub.cc 提供同名工厂（返回 kEngine）。
 #include "ai_internal.h"
 
 #include <algorithm>
@@ -89,7 +86,7 @@ void fill_asr_model(const SherpaAsrConfig& cfg, SherpaOnnxOfflineRecognizerConfi
         recognizer_config.model_config.nemo_ctc.model = cfg.model.c_str();
     } else if (cfg.model_type == "zipformer_ctc") {
         recognizer_config.model_config.zipformer_ctc.model = cfg.model.c_str();
-    } else {   // paraformer 缺省
+    } else {
         recognizer_config.model_config.paraformer.model = cfg.model.c_str();
     }
 }
@@ -223,7 +220,7 @@ public:
         block.pcm = float_to_pcm16(
             std::span<const float>(audio->samples, size_t(audio->n)));
         block.is_final = true;
-        if (!emit(std::move(block))) return {};   // 调用方已取消：正常收尾
+        if (!emit(std::move(block))) return {};
         return {};
     }
 
@@ -287,7 +284,7 @@ private:
     OnlineStreamPtr stream_;
 };
 
-}  // namespace
+}
 
 std::expected<std::shared_ptr<AsrEngine>, int32_t> make_sherpa_asr(const SherpaAsrConfig& cfg) {
     SherpaOnnxOfflineRecognizerConfig config{};
@@ -322,4 +319,4 @@ std::expected<std::shared_ptr<KwsEngine>, int32_t> make_sherpa_kws(const SherpaK
         new SherpaKwsEngine(std::move(spotter), std::move(stream)));
 }
 
-}  // namespace ai
+}

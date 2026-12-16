@@ -1,4 +1,3 @@
-// tests/common：机制测试夹具——后台事件循环、事件收集管道、带期限等待。
 #pragma once
 
 #include <chrono>
@@ -16,7 +15,6 @@ using Clock = std::chrono::steady_clock;
 
 inline std::chrono::milliseconds ms(int value) { return std::chrono::milliseconds(value); }
 
-// 带期限轮询等待：谓词成立即真，到期复核一次
 template <class Pred>
 bool wait_until(Pred&& pred, std::chrono::milliseconds timeout) {
     auto deadline = Clock::now() + timeout;
@@ -27,7 +25,6 @@ bool wait_until(Pred&& pred, std::chrono::milliseconds timeout) {
     return pred();
 }
 
-// 测试事件构造（全字段赋值，避免聚合缺字段警告）
 inline Event mk_event(EventType type, SourceId src, PipeId pipe, const EventDef* def = nullptr) {
     Event ev{};
     ev.type = type;
@@ -37,7 +34,6 @@ inline Event mk_event(EventType type, SourceId src, PipeId pipe, const EventDef*
     return ev;
 }
 
-// 事件收集管道：open_pipe 的消费者把事件收进盒里，测试线程等条件
 class EventBox {
 public:
     explicit EventBox(Dispatcher& d) : d_(&d) {
@@ -47,7 +43,7 @@ public:
             cv_.notify_all();
         });
     }
-    ~EventBox() { disp::close_pipe(*d_, pipe_); }   // 注销并等在跑的消费批收尾（防闭包悬垂）
+    ~EventBox() { disp::close_pipe(*d_, pipe_); }
 
     PipeId pipe() const { return pipe_; }
 
@@ -86,7 +82,6 @@ private:
     std::vector<Event> evs_;
 };
 
-// 后台事件循环夹具：构造即起线程跑 disp::run，析构 stop + join
 struct LoopFixture {
     DispatcherPtr d;
     std::thread loop;
@@ -100,4 +95,4 @@ struct LoopFixture {
     }
 };
 
-}  // namespace doll::test
+}

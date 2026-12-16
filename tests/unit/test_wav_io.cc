@@ -1,6 +1,3 @@
-// WAV 读写单测：写读回环、非 16k/mono/16bit 拒绝、奇数 data 块对齐。
-// 全部用例为 Arrange-Act-Assert 三段式（doc/testing.md）。
-
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -47,7 +44,7 @@ std::vector<std::byte> pattern_bytes(size_t count, uint8_t seed = 7) {
     return out;
 }
 
-}  // namespace
+}
 
 TEST_CASE("WAV：PCM16 写读回环，内容与格式保真", "[wav]") {
     struct Fx {
@@ -177,7 +174,7 @@ TEST_CASE("WAV：奇数 data 长度补对齐字节，读回仍为原始字节", 
     };
     auto expect_exact_five = [](const Fx& fx) {
         REQUIRE(fx.wrote);
-        REQUIRE(fx.declared == 5);       // data 长度字段不含对齐字节
+        REQUIRE(fx.declared == 5);
         REQUIRE(fx.read_ok);
         REQUIRE(fx.read_back == fx.written);
     };

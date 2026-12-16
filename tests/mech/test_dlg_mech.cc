@@ -1,6 +1,3 @@
-// biz-dialog 机制测：进程内 06（mock ASR/TTS/LLM）+ 真实 01/02/04，跑四步编排、多轮、打断与失败路径。
-// 数据面由测试直接投喂/截获，标签约定见 include/relay.h。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -123,7 +120,7 @@ struct DlgHarness {
         deps.asr = asr;
         deps.tts = tts;
         deps.kws = ai::mock::make_kws("小希", 2);
-        if (with_llm) deps.llm_endpoint.addr = "test";   // 事件注入模式
+        if (with_llm) deps.llm_endpoint.addr = "test";
         ai = ai::create(*f.d, *t, *ip, deps);
         llm.d = f.d.get();
         llm.events = ai::inbox(*ai);
@@ -233,7 +230,7 @@ struct DlgHarness {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("dlg：两轮对话走完 512→550→580→581 并归档两轮", "[dlg][mech]") {
     struct Fx {
@@ -548,7 +545,6 @@ TEST_CASE("dlg：入站 TTS 块剥语音头换封为 05 裸 PCM 上 hub", "[dlg]
     expect_tagged_pcm(*fx);
 }
 
-
 TEST_CASE("dlg：多会话并存，任务事件按 TaskId 归属，结束一个不影响另一个", "[dlg][mech]") {
     struct Fx {
         std::unique_ptr<DlgHarness> h;
@@ -615,7 +611,6 @@ TEST_CASE("dlg：多会话并存，任务事件按 TaskId 归属，结束一个�
     run_two_turns(*fx);
     expect_sessions_isolated(*fx);
 }
-
 
 TEST_CASE("dlg：05 的 411/412 观测事件经控制面计数", "[dlg][mech]") {
     struct Fx {
@@ -691,12 +686,12 @@ TEST_CASE("dlg：空闲唤醒命中后才开会话，会话内再命中不重复
     auto run_wake = [](Fx& fx) {
         fx.started = dlg::start_wake(*fx.h->dialog);
         fx.ready = dlg::wake_ready(*fx.h->dialog);
-        fx.h->feed_voiced(1001, 2);   // mock KWS 第 2 拍命中
+        fx.h->feed_voiced(1001, 2);
         fx.opened = wait_until([&] { return dlg::session_count(*fx.h->dialog) == 1; }, kWait);
         fx.h->feed_sentence(kMic);
         fx.turned = fx.h->wait_turns(1);
         fx.sessions_after_turn = dlg::session_count(*fx.h->dialog);
-        fx.h->feed_voiced(1001, 2);   // 会话已存在：515 应被忽略
+        fx.h->feed_voiced(1001, 2);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         fx.sessions_after_repeat = dlg::session_count(*fx.h->dialog);
         fx.turns = fx.h->turns();

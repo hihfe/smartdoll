@@ -1,8 +1,3 @@
-// ===== terminal.cc：03 终端侧（线格式、accept、消息/语音） =====
-// 线格式：12B 大端帧头（total_len = 12 + json_len + audio_len）+ JSON + 裸 PCM。
-// 终端连接形 kFramed；事件 201 NetMessage / 202 Up / 203 Down；语音走 02 数据面
-// （NetVoiceBlock，双向），语音元数据进 JSON、PCM 附帧尾。
-
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -26,7 +21,7 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr uint8_t kHubRoleNet = 5;   // hub 星型数据面约定：dialog→net 的 dst 标签
+constexpr uint8_t kHubRoleNet = 5;
 
 uint32_t read_be32(const std::byte* p) {
     return (uint32_t(std::to_integer<uint8_t>(p[0])) << 24) |
@@ -89,7 +84,7 @@ Event make_terminal_event(EventType type, SourceId source, PipeId pipe, std::any
 
 void close_terminal_fd(Net& net, ConnRecord& conn) {
     if (conn.fd < 0) return;
-    disp::cancel_fd(net.d, conn.fd);   // 关闭前收口在飞读写单（epoll 下必须）
+    disp::cancel_fd(net.d, conn.fd);
     ::shutdown(conn.fd, SHUT_RDWR);
     ::close(conn.fd);
     conn.fd = -1;
@@ -241,8 +236,8 @@ void acceptor_loop(Net& net) {
     while (!net.stopped()) {
         pollfd fds[2] = {{net.listen_fd, POLLIN, 0}, {net.listen_stop_fd, POLLIN, 0}};
         const pollany::Result result = pollany::any(fds, net.listen_stop_fd, 100);
-        if (result == pollany::Result::kTimeout) continue;   // 定期重查 stopped()
-        if (result != pollany::Result::kReady) break;        // kStop / kError
+        if (result == pollany::Result::kTimeout) continue;
+        if (result != pollany::Result::kReady) break;
         if (fds[0].revents & POLLIN) {
             const int fd = ::accept4(net.listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
             if (fd >= 0) register_terminal_conn(net, fd, net.listen_events);
@@ -250,14 +245,11 @@ void acceptor_loop(Net& net) {
     }
 }
 
-}  // namespace
+}
 
-// 跨文件收口（net.cc 的 EOF/传输错误路径用）：终端连接下线不进出站重连。
 void teardown_terminal_locked(Net& net, ConnRecord& conn, int32_t why) {
     close_terminal_locked(net, conn, why);
 }
-
-// ===== 帧编解码（纯函数） =====
 
 bool check_frame_header(const FrameHeader& header) {
     if (header.json_len > kMaxFrameJsonBytes || header.audio_len > kMaxFrameAudioBytes)
@@ -367,8 +359,6 @@ std::expected<VoiceMeta, NetErr> decode_voice_json(std::string_view text, Termin
     return meta;
 }
 
-// ===== 终端门面 =====
-
 void listen(Net& net, uint16_t port, PipeId events) {
     if (net.client || net.stopped()) return;
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -427,7 +417,7 @@ std::vector<std::byte> pack_voice_for_client(TerminalId terminal, VoiceMeta meta
 }
 
 SendOutcome send_message_outcome(Net& net, const OutgoingMessage& message) {
-    if (net.client) {   // 终端消息同步等回执：远端查无终端要回 false
+    if (net.client) {
         auto waiter = std::make_shared<ClientWaiter>();
         RequestId id = 0;
         {
@@ -535,4 +525,4 @@ void on_voice_data(Net& net, const Event& ev) {
     ipc::release(net.ipc, view);
 }
 
-}  // namespace net
+}

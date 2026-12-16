@@ -1,6 +1,3 @@
-// ===== disp_uring.cc：io_uring 后端（Proactor 的默认实现） =====
-// liburing 类型只住本翻译单元；DOLL_HAS_URING 未定义（无 liburing 的构建）时
-// make_uring 返回空，由 disp.cc 的选择器退往后端或给出明确错误。
 #include "disp_proactor_interface.h"
 
 #ifdef DOLL_HAS_URING
@@ -11,7 +8,7 @@ namespace disp::detail {
 
 namespace {
 
-class Ring {                 // liburing 薄壳（RAII + 不可再拆的库封装，不出本翻译单元）
+class Ring {
     io_uring ring_{};
     bool ok_ = false;
 
@@ -39,7 +36,7 @@ public:
     }
 };
 
-}  // namespace
+}
 
 class UringProactor final : public Proactor {
     Ring ring_;
@@ -50,22 +47,22 @@ public:
     bool arm(OpCtx& op) override {
         io_uring_sqe* sqe = ring_.get_sqe();
         if (!sqe) return false;
-        // 读写按 IO 形分派（timerfd/eventfd/读单统一 read 形；socket 写必须 write 形，否则变成收数据）
+
         if (op.kind == IoKind::kSocketWrite)
             io_uring_prep_write(sqe, op.fd, op.buf, op.len, 0);
         else
             io_uring_prep_read(sqe, op.fd, op.buf, op.len, 0);
-        io_uring_sqe_set_data64(sqe, uint64_t(&op));     // 票根 = 表内条目指针
+        io_uring_sqe_set_data64(sqe, uint64_t(&op));
         return true;
     }
 
     size_t wait(std::vector<Completion>& out) override {
-        ring_.submit_and_wait(1);                        // 提交已挂单，等 ≥1 完成
+        ring_.submit_and_wait(1);
         unsigned harvested = ring_.for_each_cqe([&](const io_uring_cqe& cqe) {
             out.push_back(Completion{int64_t(cqe.res),
                                      reinterpret_cast<OpCtx*>(cqe.user_data)});
         });
-        ring_.advance(harvested);                        // 收割完立刻归还槽位
+        ring_.advance(harvested);
         return harvested;
     }
 
@@ -78,12 +75,12 @@ std::unique_ptr<Proactor> make_uring() {
     return proactor;
 }
 
-}  // namespace disp::detail
+}
 
-#else   // !DOLL_HAS_URING：无 liburing 的构建（老内核板子走 epoll）
+#else
 
 namespace disp::detail {
 std::unique_ptr<Proactor> make_uring() { return nullptr; }
-}  // namespace disp::detail
+}
 
 #endif

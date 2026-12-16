@@ -1,8 +1,3 @@
-// 05 机制测（环回 harness：01 事件循环 + 02 环回 + 04 定时 + 05 门面全真跑，仅 ALSA 壳换假）：
-// 采集一拍经环投 DataReady 保真、满环背压 dropped 且 release 后恢复、播放写壳 + 411 seq 对账、
-// 播放/采集失败 xrun 自愈 + 412 流不中断、stop 收尾与门面拒绝、双播放流 411 管道隔离、
-// 2000 拍采集→环→拉取并发完整性对账。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -30,25 +25,21 @@ namespace {
 
 std::atomic<int> g_stio_sock{0};
 
-// 通用时限与数据量（具名，失败信息里引用）
 constexpr auto     kDeliveryWait    = std::chrono::milliseconds(2000);
 constexpr auto     kStopWatchWindow = std::chrono::milliseconds(200);
-constexpr uint32_t kCapturePeriodFrames = 16;      // 16 帧 × 1ch × 16bit = 32B
+constexpr uint32_t kCapturePeriodFrames = 16;
 constexpr size_t   kCaptureBlockBytes   = 32;
 constexpr size_t   kPlayBlockBytes      = 8;
 
-// 背压用例：一拍 4096B，1MiB 环约容 250 拍；喂 400 拍必溢出
 constexpr uint32_t kBackpressurePeriodFrames = 2048;
 constexpr size_t   kBackpressureBlockBytes   = 4096;
 constexpr int      kBackpressureFeedCount    = 400;
 
-// 并发对账：2000 拍 × 32B 帧 = 64000B < 1MiB 环容（丢块必为缺陷，不是背压）
 constexpr int      kStressBlocks       = 2000;
 constexpr uint32_t kStressSeed         = 20261129;
-constexpr uint32_t kStressPeriodFrames = 4;        // 4 帧 × 1ch × 16bit = 8B
+constexpr uint32_t kStressPeriodFrames = 4;
 constexpr size_t   kStressBlockBytes   = 8;
 
-// 首个不同字节的下标（长度不等时 = 较短长度）：批量断言失败可直接定位
 std::optional<size_t> first_diff(std::span<const std::byte> actual,
                                  std::span<const std::byte> expected) {
     const size_t common_bytes = std::min(actual.size(), expected.size());
@@ -65,7 +56,6 @@ std::string diff_context(const std::optional<size_t>& diff, size_t actual_bytes,
            std::to_string(expected_bytes) + "B";
 }
 
-// 环回 harness：一个 Ipc 同时 listen + connect（双端同进程），外加 05 门面资源与事件盒。
 struct StioHarness {
     LoopFixture f;
     TimerPtr    t;
@@ -73,7 +63,7 @@ struct StioHarness {
     EventBox    box;
     StreamIoPtr io;
     std::string path;
-    PeerId      peer = 0;          // 客户端对端（connect 返回）
+    PeerId      peer = 0;
     bool        peers_up = false;
 
     StioHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), box(*f.d),
@@ -85,7 +75,7 @@ struct StioHarness {
         peers_up = wait_until([&] { return ipc::peer_ids(*ip).size() == 2; }, kDeliveryWait);
     }
     ~StioHarness() {
-        stio::stop(*io);                          // 先停 worker：其 take_data 依赖 ipc 存活
+        stio::stop(*io);
         ipc::stop(*ip);
         ::unlink(path.c_str());
     }
@@ -113,7 +103,7 @@ std::optional<StreamBlockAck> ack_of(const Event& ev) {
     return std::any_cast<StreamBlockAck>(ev.payload);
 }
 
-}  // namespace
+}
 
 TEST_CASE("05：采集一拍经环投 DataReady，内容/seq/来源保真", "[05]") {
     struct Fx {
@@ -130,7 +120,7 @@ TEST_CASE("05：采集一拍经环投 DataReady，内容/seq/来源保真", "[05
     auto build_capture_with_one_period = [] {
         auto fx = std::make_unique<Fx>();
         fx->h = std::make_unique<StioHarness>();
-        const StreamSpec spec = make_spec(kCapture, kCapturePeriodFrames);   // 32B/拍
+        const StreamSpec spec = make_spec(kCapture, kCapturePeriodFrames);
         fx->shell = std::make_shared<FakePcmShell>(spec);
         auto shell = fx->shell;
         fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
@@ -188,7 +178,7 @@ TEST_CASE("05：满环背压 dropped>0，release 后恢复投递", "[05]") {
         auto shell = fx->shell;
         fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
                               [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
-        // 先转拉取态（本用例自己当读者）：避免事件路 drain 吃掉块视图
+
         (void)ipc::take_data(*fx->h->ip, fx->h->peer, 0);
         for (int i = 0; i < kBackpressureFeedCount; ++i)
             fx->shell->feed(pattern_block(kBackpressureBlockBytes, uint8_t(i)));
@@ -202,13 +192,13 @@ TEST_CASE("05：满环背压 dropped>0，release 后恢复投递", "[05]") {
             return info && info->dropped > 0;
         }, kDeliveryWait);
         if (auto info = stio::stream_info(*fx.h->io, fx.id)) fx.dropped = info->dropped;
-        for (int i = 0; i < kBackpressureFeedCount; ++i) {   // 释放约一倍环容
+        for (int i = 0; i < kBackpressureFeedCount; ++i) {
             auto v = ipc::take_data(*fx.h->ip, fx.h->peer, 10'000'000);
             if (!v) break;
             ++fx.drained;
             ipc::release(*fx.h->ip, *v);
         }
-        fx.shell->feed(fx.marker);                           // 空位出现后应恢复写入
+        fx.shell->feed(fx.marker);
         auto v = ipc::take_data(*fx.h->ip, fx.h->peer, 1'000'000'000);
         if (v) {
             fx.resumed.assign(static_cast<const std::byte*>(v->data),
@@ -225,7 +215,7 @@ TEST_CASE("05：满环背压 dropped>0，release 后恢复投递", "[05]") {
         const auto diff = first_diff(fx.resumed, fx.marker);
         INFO(diff_context(diff, fx.resumed.size(), fx.marker.size()));
         REQUIRE_FALSE(diff.has_value());
-        REQUIRE(fx.resumed_seq == fx.drained);   // 丢块不占 seq：仅成功入环者发号
+        REQUIRE(fx.resumed_seq == fx.drained);
     };
 
     auto fx = build_full_ring_backpressure();
@@ -335,10 +325,10 @@ TEST_CASE("05：播放 writei 失败 recover + 412，流不中断", "[05]") {
         REQUIRE(fx.xrun_count == 1);
         REQUIRE(fx.shell->recover_count() == 1);
         REQUIRE(fx.shell->last_recover_err() == -EPIPE);
-        REQUIRE(fx.landed.size() == 1);                 // 失败块不落壳
+        REQUIRE(fx.landed.size() == 1);
         REQUIRE(fx.landed[0] == fx.good);
         REQUIRE(fx.acks.size() == 1);
-        REQUIRE(fx.acks[0].seq == 1);                   // 失败块也占 seq：411 只报成功块
+        REQUIRE(fx.acks[0].seq == 1);
     };
 
     auto fx = build_playback_with_armed_failure();
@@ -433,11 +423,11 @@ TEST_CASE("05：stop 收尾——worker 线程 join 后环不再写入", "[05]")
             auto view = std::any_cast<DataBlockView>(ev->payload);
             ipc::release(*fx.h->ip, view);
         }
-        stio::stop(*fx.h->io);                          // 同步 join：返回即无采集线程
+        stio::stop(*fx.h->io);
         fx.reads_before = fx.shell->readi_count();
         for (int i = 0; i < 5; ++i)
             fx.shell->feed(pattern_block(kCaptureBlockBytes, uint8_t(0x80 + i)));
-        // 若 worker 没被 join，喂块后它会读走并写环：观察窗口内出现读即泄漏
+
         fx.leaked_writes = wait_until([&] { return fx.shell->readi_count() > fx.reads_before; },
                                       kStopWatchWindow);
         auto v = ipc::take_data(*fx.h->ip, fx.h->peer, 0);
@@ -475,7 +465,7 @@ TEST_CASE("05：stop 后门面一律拒绝（attach/start/detach）", "[05]") {
         auto shell = std::make_shared<FakePcmShell>(spec);
         fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
                               [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
-        stio::stop(*fx->h->io);                         // Arrange：先把资源置死
+        stio::stop(*fx->h->io);
         return fx;
     };
     auto run_probe_after_stop = [](Fx& fx) {
@@ -485,7 +475,7 @@ TEST_CASE("05：stop 后门面一律拒绝（attach/start/detach）", "[05]") {
                                          return std::make_shared<FakePcmShell>(s);
                                      });
         fx.started_after = stio::start(*fx.h->io, fx.id);
-        stio::detach(*fx.h->io, fx.id);                 // live 拒绝后的摘除：应无害
+        stio::detach(*fx.h->io, fx.id);
         fx.count_after = stio::stream_count(*fx.h->io);
     };
     auto expect_live_gate_closed = [](const Fx& fx) {
@@ -594,20 +584,20 @@ TEST_CASE("05：采集→环→拉取 2000 拍并发对账（seed=20261129，无
         auto shell = fx->shell;
         fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
                               [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
-        (void)ipc::take_data(*fx->h->ip, fx->h->peer, 0);   // 本用例线程当读者：先转拉取态
+        (void)ipc::take_data(*fx->h->ip, fx->h->peer, 0);
         return fx;
     };
     auto run_feed_and_drain_concurrently = [](Fx& fx) {
         stio::start(*fx.h->io, fx.id);
         fx.consumer = std::thread([&fx] {
-            std::mt19937 jitter(kStressSeed);              // 固定种子：失败可重跑复现
+            std::mt19937 jitter(kStressSeed);
             size_t expect = 0;
             int idle = 0;
             while (expect < size_t(kStressBlocks)) {
                 std::this_thread::sleep_for(std::chrono::microseconds(jitter() % 50));
                 auto v = ipc::take_data(*fx.h->ip, fx.h->peer, 1'000'000'000);
                 if (!v) {
-                    if (++idle >= 3) { fx.stalled_flag = true; return; }   // 有界：连续 3 次空
+                    if (++idle >= 3) { fx.stalled_flag = true; return; }
                     continue;
                 }
                 idle = 0;
@@ -616,7 +606,7 @@ TEST_CASE("05：采集→环→拉取 2000 拍并发对账（seed=20261129，无
                 const auto want = pattern_block(kStressBlockBytes, uint8_t(expect));
                 if (v->seq != expect || first_diff(got, want).has_value()) {
                     const size_t prev = fx.bad_index.load();
-                    if (expect < prev) fx.bad_index.store(expect);   // 记首个坏下标
+                    if (expect < prev) fx.bad_index.store(expect);
                 }
                 ipc::release(*fx.h->ip, *v);
                 fx.received_count.fetch_add(1);

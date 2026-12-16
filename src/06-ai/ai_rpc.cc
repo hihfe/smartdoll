@@ -1,6 +1,3 @@
-// 06 AI 域：02 RPC 请求解析 / 响应编码 / 事件 notify 信封。
-// 纯函数住本文件（无 I/O、无锁）；分派与投递住 ai.cc。
-// 线上 JSON 约定见 doc/modules/06-ai.md「客户端 RPC 映射」。
 #include "ai_internal.h"
 
 #include <cmath>
@@ -329,7 +326,7 @@ std::expected<std::any, int32_t> decode_event_payload(EventType type, const Json
     return std::unexpected(int32_t(AiErr::kBadStream));
 }
 
-}  // namespace
+}
 
 std::expected<RpcCall, int32_t> parse_rpc_call(std::string_view request_body) {
     const Json parsed = Json::parse(request_body.begin(), request_body.end(), nullptr, false);
@@ -345,7 +342,7 @@ std::expected<RpcCall, int32_t> parse_rpc_call(std::string_view request_body) {
     else if (*op == "tts") call = parse_tts_call(parsed);
     else if (*op == "cancel") call = parse_cancel_call(parsed);
     if (!call) return call;
-    // 客户端号段保护：hint 必须落在高位命名空间，避免与 06 自增号撞车。
+
     if (call->hint != 0 && call->hint < (1ull << 63))
         return std::unexpected(int32_t(AiErr::kRejected));
     return call;
@@ -401,4 +398,4 @@ std::expected<Event, int32_t> decode_event_envelope(std::string_view envelope_bo
     return ev;
 }
 
-}  // namespace ai
+}

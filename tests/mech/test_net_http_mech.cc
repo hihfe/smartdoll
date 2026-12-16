@@ -1,8 +1,3 @@
-// 03 HTTP 客户端机制测（P2）：本进程起 mock TCP 服务端，走真实 01/02/04 全链。
-// 覆盖：Up 前 pending、202→206→200→207 保序、401 不重连、EOF 截断、读空闲超时、
-// 空闲 keep-alive 断连退避重连、同连接 keep-alive 两发、chunked SSE 增量、
-// 以及 02 RPC（connect/send_http op + notify 信封回程）。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <arpa/inet.h>
@@ -39,16 +34,14 @@ using namespace doll::test;
 
 namespace {
 
-// ===== 本进程 mock HTTP 服务端（只监听 127.0.0.1 临时端口，不依赖外网） =====
-
 class MockHttpServer {
 public:
     struct Script {
         std::string response;
-        bool        keep_open = false;     // 写完继续等下一请求
-        int         close_delay_ms = 500;  // keep_open 时等下一请求的上限；超时即关
-        int         stall_ms = 0;          // 收到请求后先睡（模拟不响应）
-        bool        silent = false;        // 完全不写响应
+        bool        keep_open = false;
+        int         close_delay_ms = 500;
+        int         stall_ms = 0;
+        bool        silent = false;
     };
 
     MockHttpServer() {
@@ -190,8 +183,6 @@ private:
     std::deque<Script> scripts_;
 };
 
-// ===== 夹具：事件循环 + 定时器 + 02 + 03 + 事件盒 + mock 服务端 =====
-
 struct NetHarness {
     LoopFixture f;
     TimerPtr t;
@@ -244,7 +235,7 @@ HttpRequestSpec make_spec(std::string body = "{}") {
     return spec;
 }
 
-}  // namespace
+}
 
 TEST_CASE("03：Up 前 send_http 挂 pending，202→206→200→207 保序", "[03][net][http]") {
     struct Fx {
@@ -270,7 +261,7 @@ TEST_CASE("03：Up 前 send_http 挂 pending，202→206→200→207 保序", "[
     auto run_connect_pending_and_send = [](Fx& fx) {
         fx.conn = net::connect(*fx.h->net, fx.h->addr(), kHttpStream, fx.h->box.pipe(),
                                2'000'000'000ull);
-        fx.sent = net::send_http(*fx.h->net, fx.conn, make_spec());   // Up 前挂 pending
+        fx.sent = net::send_http(*fx.h->net, fx.conn, make_spec());
         fx.ended = wait_until([&] { return fx.h->box.count(kTypeNetTextEnd) >= 1; }, ms(3000));
         fx.up = fx.h->find(kTypeNetUp);
         fx.head = fx.h->find(kTypeNetHttpHead);
@@ -310,7 +301,7 @@ TEST_CASE("03：401 只报事实，完成即关且不自动重连", "[03][net][h
         bool ended = false;
         std::optional<Event> head;
         int accepts_after_settle = 0;
-        size_t up_count = 1;   // 初值 1：Act 没跑到就过不了 == 1
+        size_t up_count = 1;
     };
 
     auto build_401_server = [] {
@@ -337,9 +328,9 @@ TEST_CASE("03：401 只报事实，完成即关且不自动重连", "[03][net][h
         REQUIRE(fx.ended);
         REQUIRE(fx.head.has_value());
         REQUIRE(std::any_cast<HttpHead>(fx.head->payload).status == 401);
-        REQUIRE(fx.accepts_after_settle == 1);   // 未重连
+        REQUIRE(fx.accepts_after_settle == 1);
         REQUIRE(fx.up_count == 1u);
-        REQUIRE(fx.h->box.count(kTypeNetDown) == 0u);   // 正常收尾不报断连
+        REQUIRE(fx.h->box.count(kTypeNetDown) == 0u);
     };
 
     auto fx = build_401_server();
@@ -385,7 +376,7 @@ TEST_CASE("03：3xx 重定向按坏流收尾（不支持重定向）", "[03][net
         REQUIRE(std::any_cast<NetTextEnd>(fx.end->payload).why == int32_t(NetErr::kBadStream));
         REQUIRE(std::any_cast<NetConnInfo>(fx.net_down->payload).why ==
                 int32_t(NetErr::kBadStream));
-        REQUIRE(fx.accepts_after_settle == 1);   // 坏流不重连
+        REQUIRE(fx.accepts_after_settle == 1);
     };
 
     auto fx = build_redirect_server();
@@ -453,7 +444,7 @@ TEST_CASE("03：读空闲超时 → 207/203 kTimeout", "[03][net][http]") {
     };
     auto run_request_with_short_idle = [](Fx& fx) {
         fx.conn = net::connect(*fx.h->net, fx.h->addr(), kHttpStream, fx.h->box.pipe(),
-                               100'000'000ull);   // 读空闲 100ms
+                               100'000'000ull);
         fx.sent = net::send_http(*fx.h->net, fx.conn, make_spec());
         fx.down = wait_until([&] { return fx.h->box.count(kTypeNetDown) >= 1; }, ms(3000));
         fx.end = fx.h->find(kTypeNetTextEnd);
@@ -523,7 +514,7 @@ TEST_CASE("03：同连接 keep-alive 两发，accept 只一次", "[03][net][http
         bool sent_second = false;
         bool first_end = false;
         bool second_end = false;
-        int accepts = 2;   // 初值 2：Act 没跑到就过不了 == 1
+        int accepts = 2;
         std::string text;
     };
 
@@ -754,7 +745,7 @@ TEST_CASE("03：02 RPC send_http 全链（connect/send_http op + notify 信封�
         REQUIRE(saw_text);
         REQUIRE(saw_end);
         REQUIRE(fx.bad_conn_id != 0);
-        REQUIRE(fx.bad_conn_err == int32_t(IpcError::kBroken));   // 未知 conn 不再一律 kBusy
+        REQUIRE(fx.bad_conn_err == int32_t(IpcError::kBroken));
     };
 
     auto fx = build_rpc_server();
@@ -769,7 +760,7 @@ TEST_CASE("03：客户端桩经 02 连 03，send_http 事件映射回本地 Conn
         IpcPtr ip;
         NetPtr server;
         NetPtr client;
-        EventBox net_box;       // 业务事件（桩把 03 事件映射回本地 id 后投这里）
+        EventBox net_box;
         MockHttpServer http;
         std::string path;
         PipeId rpc_pipe = kNoPipe;

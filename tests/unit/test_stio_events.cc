@@ -1,4 +1,3 @@
-// 05 观测事件编码：411 播放完成 / 412 xrun → hub 控制面 JSON。
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
@@ -32,7 +31,7 @@ Event make_xrun(uint32_t dev, uint64_t total, uint64_t now) {
     return ev;
 }
 
-}  // namespace
+}
 
 TEST_CASE("05：411 编码为 device_event 并带 dst=dialog", "[05][pure]") {
     struct Fx {

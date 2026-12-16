@@ -1,6 +1,3 @@
-// 01 事件后端机制测（白盒：disp_proactor_interface.h）：epoll 后端的 arm/wait/cancel_fd 契约——
-// 基础收发、EOF、大帧短写、同 fd 全双工、取消收口、完成后移出 interest（无空转）。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <sys/eventfd.h>
@@ -22,7 +19,7 @@ using doll::test::wait_until;
 
 namespace {
 
-constexpr size_t kBigPayloadBytes = 1u << 20;   // 大帧用例载荷（远大于小发送缓冲）
+constexpr size_t kBigPayloadBytes = 1u << 20;
 
 void require_epoll_reactor(std::unique_ptr<disp::detail::Proactor>& slot) {
     slot = disp::detail::make_epoll();
@@ -36,7 +33,7 @@ void require_socketpair(int& a, int& b) {
     b = fds[1];
 }
 
-}  // namespace
+}
 
 TEST_CASE("01：epoll 后端基础收发——socketpair 读写各交一个完成项", "[01]") {
     struct Fx {
@@ -180,7 +177,7 @@ TEST_CASE("01：epoll 后端大帧短写——EAGAIN 后续写，写完才报完
         fx.armed = fx.proactor->arm(fx.wr_op);
         if (!fx.armed) return;
         while (fx.out.empty() && fx.rounds < 4096) {
-            fx.proactor->wait(fx.out);   // 部分写：本批可能 0 项，pending 与 offset 保留
+            fx.proactor->wait(fx.out);
             ++fx.rounds;
             if (!fx.out.empty()) break;
             const ssize_t got = ::read(fx.b, fx.drain_buf.data(), fx.drain_buf.size());
@@ -189,7 +186,7 @@ TEST_CASE("01：epoll 后端大帧短写——EAGAIN 后续写，写完才报完
     };
     auto expect_single_full_length_completion = [](const Fx& fx) {
         REQUIRE(fx.armed);
-        REQUIRE(fx.rounds > 1);          // 小发送缓冲：必然经历 EAGAIN 后的续写
+        REQUIRE(fx.rounds > 1);
         REQUIRE(fx.out.size() == 1);
         REQUIRE(fx.out[0].op == &fx.wr_op);
         REQUIRE(fx.out[0].res == int64_t(fx.payload.size()));
@@ -237,9 +234,9 @@ TEST_CASE("01：epoll 后端 cancel_fd——在飞单合成 -EBADF silent 完成
     auto run_cancel_then_rearm_then_cancel = [](Fx& fx) {
         fx.armed = fx.proactor->arm(fx.rd_op);
         if (!fx.armed) return;
-        fx.first_cancel = fx.proactor->cancel_fd(fx.a, fx.out);   // 收口在飞读单
-        fx.second_cancel = fx.proactor->cancel_fd(fx.a, fx.out);  // 已移出 → 0
-        fx.rearm_ok = fx.proactor->arm(fx.rearm_op);              // 取消后可重新挂单
+        fx.first_cancel = fx.proactor->cancel_fd(fx.a, fx.out);
+        fx.second_cancel = fx.proactor->cancel_fd(fx.a, fx.out);
+        fx.rearm_ok = fx.proactor->arm(fx.rearm_op);
         fx.third_cancel = fx.proactor->cancel_fd(fx.a, fx.out);
     };
     auto expect_silent_ebadf_completion_and_rearm = [](const Fx& fx) {
@@ -299,7 +296,7 @@ TEST_CASE("01：epoll 后端同 fd 全双工——读/写两张在飞单并存",
     };
     auto run_arm_both_directions_then_exchange = [](Fx& fx) {
         fx.rd_armed = fx.proactor->arm(fx.rd_op);
-        fx.wr_armed = fx.proactor->arm(fx.wr_op);   // 同 fd 另一方向：interest 合并
+        fx.wr_armed = fx.proactor->arm(fx.wr_op);
         if (!fx.rd_armed || !fx.wr_armed) return;
         fx.peer_wrote = ::write(fx.b, "pong", 4);
         while (fx.out.size() < 2 && fx.rounds < 64) {
@@ -374,7 +371,7 @@ TEST_CASE("01：epoll 后端完成后移出 interest——无完成项不空转�
     auto run_write_completion_then_probe_for_spurious_return = [](Fx& fx) {
         fx.wr_armed = fx.proactor->arm(fx.wr_op);
         if (!fx.wr_armed) return;
-        fx.proactor->wait(fx.out);                 // 写完成：fd 应被移出 interest
+        fx.proactor->wait(fx.out);
         if (fx.out.empty()) return;
         fx.wake_armed = fx.proactor->arm(fx.wake_op);
         if (!fx.wake_armed) return;
@@ -395,7 +392,7 @@ TEST_CASE("01：epoll 后端完成后移出 interest——无完成项不空转�
         REQUIRE(fx.out.size() == 1);
         REQUIRE(fx.out[0].op == &fx.wr_op);
         REQUIRE(fx.out[0].res == 2);
-        REQUIRE_FALSE(fx.returned_early);          // 50ms 内返回 = 空转
+        REQUIRE_FALSE(fx.returned_early);
         REQUIRE_FALSE(fx.waiter_empty.load());
         REQUIRE(fx.wake_wrote);
         REQUIRE(fx.waiter_finished);

@@ -1,5 +1,3 @@
-// 05 事务侧纯函数单测：错误分类、超时计算、450/451/452 事件构造、策略行。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cerrno>
@@ -14,7 +12,7 @@ constexpr uint64_t kDeviceWatchdogNs = 20'000'000;
 constexpr uint64_t kDeadlineNs = 5'000'000;
 constexpr uint64_t kNowNs = 1'000'000'000;
 
-}  // namespace
+}
 
 TEST_CASE("05：不可恢复错误才置死，瞬时错误走事务失败", "[05][txio]") {
     struct Fx {

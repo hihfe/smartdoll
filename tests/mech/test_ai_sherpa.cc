@@ -1,6 +1,3 @@
-// 06 真机引擎测：sherpa-onnx 适配层。
-// 真机用例由环境变量指向模型目录；未配置时 SKIP，保证无模型机器全绿。
-// 模型目录：DOLL_SHERPA_ASR_DIR / DOLL_SHERPA_TTS_DIR（见 vendor/sherpa/README.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -70,7 +67,7 @@ std::optional<Wav> parse_wav(const std::vector<uint8_t>& data) {
         if (body + size > data.size()) break;
         if (std::memcmp(data.data() + at, "fmt ", 4) == 0 && size >= 16) {
             const uint16_t audio_format = read_u16(data, body);
-            if (audio_format != 1) return std::nullopt;   // 只支持 PCM
+            if (audio_format != 1) return std::nullopt;
             wav.channels = read_u16(data, body + 2);
             wav.sample_rate = read_u32(data, body + 4);
             wav.bits_per_sample = read_u16(data, body + 14);
@@ -106,17 +103,16 @@ std::atomic<int> g_socket_seq{0};
 constexpr uint32_t kAsrSrc = 7;
 constexpr uint32_t kTtsRoute = 7;
 constexpr uint32_t kTargetSampleRate = 16000;
-constexpr uint32_t kTtsPeriodFrames = 8000;   // 0.5s/块：端到端测试不压满数据面环
-constexpr size_t   kFeedBlockBytes = 8000;    // < kSegMaxPcmBytes，避免整句超限
+constexpr uint32_t kTtsPeriodFrames = 8000;
+constexpr size_t   kFeedBlockBytes = 8000;
 constexpr auto     kRealTimeout = std::chrono::milliseconds(15000);
-constexpr uint64_t kTakeSpinNs = 1'000'000;   // 拉取轮询：1 ms
-constexpr double   kMinTtsSeconds = 1.0;      // P0 验收：回复 WAV 时长 > 1 s
+constexpr uint64_t kTakeSpinNs = 1'000'000;
+constexpr double   kMinTtsSeconds = 1.0;
 constexpr auto     kLongTtsTimeout = std::chrono::milliseconds(30000);
-constexpr double   kLongTtsSeconds = 5.0;     // 真实长句约 14s；只卡“没有截断”
-constexpr double   kSilenceRms = 100.0;       // 16bit PCM 静音/量化噪声远低于此；fanchen 实测约 1400
+constexpr double   kLongTtsSeconds = 5.0;
+constexpr double   kSilenceRms = 100.0;
 constexpr size_t   kPcm16BytesPerSample = sizeof(int16_t);
 
-// 仅负责事件循环 + 02 端点；AI 本体在 Act 段创建，避免 Arrange 调被测实现。
 struct RealHarness {
     LoopFixture f;
     TimerPtr    t = tmr::create(*f.d);
@@ -339,7 +335,7 @@ std::optional<TtsModel> tts_model_config(const std::string& dir) {
 }
 
 std::string tts_smoke_text(const TtsModel& model) {
-    // 长句不再受环容量限制；P0 smoke 仍用短句，长句回归由专门的背压用例覆盖。
+
     return model.chinese ? "你好，玩偶。" : "Hello from the doll.";
 }
 
@@ -361,8 +357,6 @@ std::string asr_wav_path(const std::string& dir) {
     return {};
 }
 
-// 真机 ASR 用例共用：按装配处同一路径（pick_asr）探目录，只测指定模型族。
-// 族不匹配时 SKIP（换目录即换档，另一族用例会接手），目录不可装配也 SKIP。
 void run_asr_family_case(const std::string& dir, const char* family) {
     const doll::app::AsrPick pick = doll::app::pick_asr(dir, "auto");
     if (!pick.error.empty()) SKIP("ASR 目录无法装配：" + pick.error);
@@ -405,7 +399,7 @@ void run_asr_family_case(const std::string& dir, const char* family) {
     expect_non_empty_text(*fx);
 }
 
-}  // namespace
+}
 
 TEST_CASE("P0：data/hello.wav 为 16k/单声道/16bit PCM 且时长超过 1 秒",
           "[06][wav]") {
@@ -578,7 +572,7 @@ TEST_CASE("06：真机端到端——WAV 进 06 ASR 出文字",
     auto build_harness_and_wav = [&dir] {
         auto fx = std::make_unique<Fx>();
         fx->harness = std::make_unique<RealHarness>();
-        fx->cfg = doll::app::pick_asr(*dir, "auto").cfg;   // 与装配处同路径：目录即档位
+        fx->cfg = doll::app::pick_asr(*dir, "auto").cfg;
         fx->wav_path = asr_wav_path(*dir);
         if (!fx->wav_path.empty()) {
             if (auto loaded = read_wav(fx->wav_path))
@@ -651,7 +645,7 @@ TEST_CASE("06：真机端到端——文本进 06 TTS 出 PCM 块",
         auto engine = ai::make_sherpa_tts(fx.model->cfg);
         if (!engine) return;
         fx.ai = attach_ai(*fx.harness, nullptr, *engine);
-        // 先置拉取态：P0 用 take_data 消费，避免 02 多块 eventfd 唤醒缺口（P1 修）
+
         (void)ipc::take_data(*fx.harness->ip, fx.harness->peer, 0);
         const TtsSpec spec{kTtsRoute,
                            AudioFormat{kTargetSampleRate, 1, 16, kTtsPeriodFrames}, ""};

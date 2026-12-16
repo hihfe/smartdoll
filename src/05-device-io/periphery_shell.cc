@@ -1,7 +1,3 @@
-// ===== periphery_shell.cc：DeviceShell 的 libperiphery 可选真壳 =====
-// 仅当 CMake 找到 c-periphery 头/库时编译（DOLL_WITH_PERIPHERY）。
-// 这是协议中立的基线适配：I2C/SPI 以「1 字节寄存器 + 2 字节大端值」读写，
-// GPIO 暂不支持（返回空壳）；具体设备协议应由设备文档/专用壳覆写。
 #if defined(DOLL_WITH_PERIPHERY)
 
 #if __has_include(<periphery/i2c.h>)
@@ -50,7 +46,7 @@ public:
         return write_reg(uint8_t(action), buf, sizeof(buf));
     }
 
-    int poll_event(uint32_t&) override { return 0; }   // 基线壳不产生边沿事件
+    int poll_event(uint32_t&) override { return 0; }
 
 private:
     int read_reg(uint8_t reg, uint8_t* buf, size_t len) {
@@ -119,7 +115,7 @@ private:
     spi_t* spi_ = nullptr;
 };
 
-}  // namespace
+}
 
 namespace txio {
 
@@ -129,6 +125,6 @@ DeviceShellPtr make_periphery_shell(const DeviceSpec& spec) {
     return shell;
 }
 
-}  // namespace txio
+}
 
-#endif  // DOLL_WITH_PERIPHERY
+#endif

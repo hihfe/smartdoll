@@ -1,5 +1,3 @@
-// policy.h / media.h 契约单测（P0）：编译期审查套件的运行面 + 契约常量。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -10,11 +8,6 @@
 
 namespace {
 
-// 被审 constexpr 表：static_assert 与 Act 两段都要同域可见、且不靠捕获。
-// 夹具 Fx 是局部类，不允许有 static 数据成员（[class.local]：A local class cannot have static data members）；
-// 用例作用域的 constexpr 局部变量被按 const& 实参传给审查谓词时是 odr-使用（[basic.def.odr]/5，
-// 绑定引用不属"立即 lvalue-to-rvalue"），非捕获 lambda 引用不到、捕获后又进不了常量表达式——
-// 故按 doc/testing.md 规则 8 的退路，表置于本文件匿名命名空间（仍是编译期常量，三段同域可见、无需捕获）。
 constexpr std::array<EventDef, 3> kOkRows{
     EventDef{1, kDisp, Qos::kBlock},
     EventDef{101, kIpc, Qos::kBlock},
@@ -64,11 +57,11 @@ constexpr std::array<OpPolicy, kOpKindCount - 1> kMissingOpRows{
              OpTimeoutAct::kSelfHeal, OpLateAct::kNone},
 };
 
-}  // namespace
+}
 
 TEST_CASE("policy：号段互不重叠", "[policy]") {
     struct Fx {
-        bool disjoint = false;   // 初值 false：Act 没跑到就过不了断言
+        bool disjoint = false;
     };
 
     auto build_segment_table_case = [] {
@@ -89,7 +82,7 @@ TEST_CASE("policy：号段互不重叠", "[policy]") {
 
 TEST_CASE("policy：行不越段", "[policy]") {
     struct Fx {
-        bool row_581_in_segment = false;   // 初值 false：Act 没跑到就过不了断言
+        bool row_581_in_segment = false;
     };
 
     auto build_row_segment_case = [] {
@@ -116,8 +109,8 @@ TEST_CASE("policy：行不越段", "[policy]") {
 
 TEST_CASE("policy：id 全局唯一 + 行表整组审查", "[policy]") {
     struct Fx {
-        bool ok_rows_unique = false;         // 初值 false：Act 没跑到就过不了断言
-        bool ok_rows_in_segments = false;    // 初值 false：同上
+        bool ok_rows_unique = false;
+        bool ok_rows_in_segments = false;
     };
 
     auto build_row_table_case = [] {
@@ -143,7 +136,7 @@ TEST_CASE("policy：id 全局唯一 + 行表整组审查", "[policy]") {
 
 TEST_CASE("policy：每类在飞单恰一行 OpPolicy", "[policy]") {
     struct Fx {
-        bool all_op_rows_complete = false;   // 初值 false：Act 没跑到就过不了断言
+        bool all_op_rows_complete = false;
     };
 
     auto build_op_policy_table_case = [] {
@@ -166,7 +159,7 @@ TEST_CASE("policy：每类在飞单恰一行 OpPolicy", "[policy]") {
 TEST_CASE("policy：EventDef 用作 EventType（声明即行）", "[policy]") {
     struct Fx {
         EventDef row{};
-        EventType as_type = 0;   // 行按 EventType 取值的结果
+        EventType as_type = 0;
     };
 
     auto build_kipc_row = [] {
@@ -191,7 +184,7 @@ TEST_CASE("media：契约常量与结构", "[media]") {
     struct Fx {
         AudioFormat fmt{};
         VoiceMeta meta{};
-        // 契约常量与结构字段的读取结果（初值 0：Act 没跑到就过不了断言）
+
         uint32_t kind_voice_pcm = 0;
         uint8_t  qos_critical = 0;
         uint8_t  qos_realtime = 0;

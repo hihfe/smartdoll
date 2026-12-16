@@ -1,7 +1,3 @@
-// ===== hub_main.cc：T3 星型中枢（拉起 05/06/dialog，转发控制面与数据面） =====
-// 一环一方向：hub→child / child→hub 两条 memfd 环，fork/exec 前建好并把 fd 经环境变量
-// 传给子进程（DOLL_RING_TX_* / DOLL_RING_RX_*）；child hello 后 hub 安装自身环。
-// hub 不做业务、不解释 PCM，路由约定见 include/relay.h。
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -202,7 +198,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
             const char* v = next(arg);
             if (!v || !parse_u32(v, opt.wake_src)) return false;
         } else if (std::strcmp(arg, "--once") == 0) {
-            // 兼容验收命令：本实现本就单次运行后退出。
+
         } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
             print_usage();
             std::exit(0);
@@ -227,7 +223,6 @@ bool spawn_child(ChildSlot& child) {
     child.child_to_hub.emplace(ipc::kRingBytes);
     if (!child.hub_to_child->ok() || !child.child_to_hub->ok()) return false;
 
-    // 固定落到 3..6：posix_spawn 的 dup2 会清 CLOEXEC；源 fd 先抬到高位避免自我 dup。
     const int sources[4] = {child.child_to_hub->memfd_fd(), child.child_to_hub->wake_fd(),
                             child.hub_to_child->memfd_fd(), child.hub_to_child->wake_fd()};
     int high[4] = {-1, -1, -1, -1};
@@ -324,7 +319,7 @@ void terminate_children(std::map<uint8_t, ChildSlot>& children) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Options opt;
@@ -405,7 +400,7 @@ int main(int argc, char** argv) {
         net_args.push_back("--listen");
         net_args.push_back(std::to_string(opt.terminal_port));
     }
-    if (opt.llm_url.empty()) {   // 无 LLM URL：03 走 mock，06 仍经真实 net 门面
+    if (opt.llm_url.empty()) {
         net_args.push_back("--mock");
         net_args.push_back("--reply");
         net_args.push_back(opt.reply);

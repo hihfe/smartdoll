@@ -1,6 +1,3 @@
-// 07 仿生设备服务纯函数单测（白盒：bio_internal.h）：事件行、BPM/温度换算、
-// 迟滞闭环、呼吸曲线、触摸归一化/去抖、动作库与节律表查行。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -21,7 +18,7 @@ constexpr uint64_t kSecondNs = 1'000'000'000ull;
 constexpr uint64_t kNowNs = 1'000'000'000ull;
 constexpr uint64_t kCalmBpm = 60;
 constexpr uint64_t kExcitedBpm = 120;
-constexpr double kBodyRaw = 592;       // 37.0 / kTempLsbC
+constexpr double kBodyRaw = 592;
 constexpr double kBodyCelsius = 37.0;
 constexpr double kTargetC = 37.0;
 constexpr double kWindowC = 0.5;
@@ -37,7 +34,6 @@ constexpr uint32_t kTouchPart = 7;
 constexpr uint64_t kDebounceNs = 20'000'000;
 constexpr uint64_t kMergeNs = 30'000'000;
 
-// 编译期审查表：按 doc/testing.md 规则 8 置于文件作用域，三段同域可见。
 constexpr std::array kAllEventRows{kTypeSvcState,  kTypeSvcError, kTypeSvcDone,
                                    kTypeTouch,     kTypeBreathTick,
                                    kTypeTempReport, kTypeHeartTick};
@@ -58,7 +54,7 @@ SvcReq req_with_args(std::string args) {
     return SvcReq{kSvcMotion, "play", std::move(args), 1};
 }
 
-}  // namespace
+}
 
 TEST_CASE("07：事件行落在 600–699 号段且编号唯一", "[07][bio][contract]") {
     struct Fx {

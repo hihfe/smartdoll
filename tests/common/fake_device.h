@@ -1,6 +1,5 @@
 #pragma once
 
-// tests/common：05 事务/事件设备假壳——经 DeviceShell 注入缝驱动，不依赖硬件。
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -104,4 +103,4 @@ inline DeviceFactory fake_factory(std::shared_ptr<FakeDeviceShell> shell) {
     return [shell](const DeviceSpec&) -> DeviceShellPtr { return shell; };
 }
 
-}  // namespace doll::test
+}

@@ -1,4 +1,3 @@
-// biz-dialog 纯函数测：拼句切分、流末余量、messages 拼装、UTF-8 码点计数。
 #include <catch2/catch_test_macros.hpp>
 
 #include <deque>
@@ -29,7 +28,7 @@ Turn make_turn(std::string heard, std::string reply) {
     return turn;
 }
 
-}  // namespace
+}
 
 TEST_CASE("dlg：next_sentence 在中文句号处切句并保留缓冲余量", "[dlg][pure]") {
     struct Fx {

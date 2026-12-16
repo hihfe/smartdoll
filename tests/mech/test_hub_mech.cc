@@ -1,5 +1,3 @@
-// hub 星型转发机制测：hello 角色绑定、请求代理（含 ai 未到时的缓冲）、响应回 origin、
-// notify 转发、非 dialog/ai 请求拒绝。数据面路由由四进程 e2e 覆盖。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -72,7 +70,7 @@ struct HubHarness {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("hub：hello 绑定角色后 dialog 请求经 ai 往返", "[hub][mech]") {
     struct Fx {
@@ -248,7 +246,6 @@ TEST_CASE("hub：net 断连向 ai 发 peer_down=net", "[hub][mech]") {
     run_kill_net(*fx);
     expect_peer_down_notice(*fx);
 }
-
 
 TEST_CASE("hub：角色表读写并发不崩且绑定结果可见", "[hub][mech]") {
     struct Fx {

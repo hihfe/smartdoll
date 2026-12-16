@@ -1,5 +1,3 @@
-// 03 契约单测：事件号段/唯一性/Qos 行、连接形与 NetErr 码值、HTTP 契约结构字段。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -17,12 +15,12 @@ constexpr std::array<EventDef, 8> kNetEventRows{
     kTypeNetReconnect,  kTypeNetConnectDone, kTypeNetHttpHead,   kTypeNetTextEnd,
 };
 
-}  // namespace
+}
 
 TEST_CASE("03：事件定义全部落在 200–299 且 id 唯一", "[03][contract]") {
     struct Fx {
-        bool unique = false;      // 初值 false：Act 没跑到就过不了断言
-        bool in_segment = false;  // 初值 false：同上
+        bool unique = false;
+        bool in_segment = false;
     };
 
     auto build_net_event_table = [] {
@@ -46,7 +44,7 @@ TEST_CASE("03：事件定义全部落在 200–299 且 id 唯一", "[03][contrac
 
 TEST_CASE("03：事件 Qos 行与文档一致（连接状态与 HTTP 收尾关键阻塞）", "[03][contract]") {
     struct Fx {
-        Qos http_head = Qos::kDropCount;  // 初值故意与期望相反：Act 没跑到就过不了断言
+        Qos http_head = Qos::kDropCount;
         Qos text_end = Qos::kDropCount;
         Qos net_down = Qos::kDropCount;
         Qos net_text = Qos::kDropCount;
@@ -113,13 +111,13 @@ TEST_CASE("03：连接形与 NetErr 码值与文档一致且互不相同", "[03]
 
 TEST_CASE("03：HTTP 契约结构字段齐全且可组装回读", "[03][contract]") {
     struct Fx {
-        std::string method;         // Act 回读：HttpRequestSpec.method
-        std::string path;           // Act 回读：HttpRequestSpec.path
+        std::string method;
+        std::string path;
         size_t      spec_headers = 0;
         std::string body;
-        int32_t     status = 0;     // Act 回读：HttpHead.status
+        int32_t     status = 0;
         size_t      head_headers = 0;
-        int32_t     why = 1;        // 初值与期望（0）相反：Act 没跑到就过不了断言
+        int32_t     why = 1;
         uint64_t    bytes = 1;
     };
 

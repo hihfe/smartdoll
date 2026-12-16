@@ -1,7 +1,5 @@
 #pragma once
 
-// ===== dev_events.h：05 两侧共用的事件构造（内部头，不进应用层） =====
-
 #include "dev.h"
 #include "disp.h"
 
@@ -19,4 +17,4 @@ inline Event make_device_dead(DeviceId dev, int32_t why, uint64_t stall_ns,
     return ev;
 }
 
-}  // namespace devio
+}

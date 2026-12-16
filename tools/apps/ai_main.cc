@@ -1,6 +1,3 @@
-// ===== ai_main.cc：06 AI 子进程入口（真机 sherpa / mock 两形态） =====
-// connect hub → adopt rings → 装配引擎 → serve → 事件循环。
-// LLM 经 03 客户端桩（net::open_client）走 kHttpStream；--llm-mock 时由 03 --mock 回脚本 SSE。
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -20,7 +17,6 @@
 
 namespace {
 
-// "http://host[:port]/path" → addr "host:port" + path；TLS 归反代，仅认 http://。
 bool split_llm_url(const std::string& url, std::string& addr, std::string& path) {
     constexpr std::string_view kScheme = "http://";
     if (!std::string_view(url).starts_with(kScheme)) return false;
@@ -34,7 +30,7 @@ bool split_llm_url(const std::string& url, std::string& addr, std::string& path)
     return true;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::vector<std::string_view> args;
@@ -95,7 +91,6 @@ int main(int argc, char** argv) {
         tts = ai::mock::make_tts(AudioFormat{16000, 1, 16, 0}, 440.0, 100);
     }
 
-    // 唤醒开关即“必须就位”：real 模式模型/引擎失败直接退出（D3 严格失败）。
     if (opt.wake == doll::app::WakeMode::kMock) {
         kws = ai::mock::make_kws("小希", 800);
     } else if (opt.wake == doll::app::WakeMode::kReal) {

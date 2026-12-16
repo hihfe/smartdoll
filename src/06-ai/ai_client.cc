@@ -1,7 +1,3 @@
-// 06 AI 域：客户端半边（M2 对话进程）。
-// 门面调用立即返回客户端任务号：请求带 hint，06 用同一号建任务；回执异步到本层，
-// asr_open 成功回 502、失败回 500，其余任务失败也回 500。调用线程不等待网络往返。
-// 线上格式见 doc/modules/06-ai.md「客户端 RPC 映射」。
 #include "ai_internal.h"
 
 #include <string>
@@ -75,7 +71,7 @@ void complete_response(ClientState& c, RequestId id, const IpcMessageView& view)
         if (const auto parsed = parse_rpc_response(view.body)) result = *parsed;
     }
     if (!result.ok) {
-        if (call.op == RpcOp::kCancel) return;   // 撤单失败不产生任务错误，避免误打断
+        if (call.op == RpcOp::kCancel) return;
         const int32_t err = view.head.error_code == int32_t(IpcError::kTimeout)
                                 ? int32_t(AiErr::kTimeout)
                                 : (view.head.error_code == int32_t(IpcError::kBroken)
@@ -103,7 +99,7 @@ void fail_all(ClientState& c) {
     }
 }
 
-}  // namespace
+}
 
 std::string encode_asr_open_request(const AsrSpec& spec, PipeId events, TaskId hint) {
     json body;
@@ -185,7 +181,7 @@ void on_client_event(ClientState& c, const Event& ev) {
             if (auto decoded = decode_event_envelope(view.body)) {
                 forward_to_app(c, std::move(*decoded));
             } else {
-                // 非 06 信封（hub 控制消息如 peer_down）：原样转投业务管道。
+
                 forward_to_app(c, ev);
             }
             break;
@@ -227,7 +223,7 @@ bool client_send(Ai& ai, RpcOp op, TaskId task, PipeId events, std::string body,
     IpcMessage message{};
     message.body = std::move(body);
     const RequestId id = ipc::request(*c->ipc, hub, std::move(message), c->inbox, timeout_ns);
-    if (id == 0) return false;   // 02 已停机/拒绝：未登记请求
+    if (id == 0) return false;
 
     std::optional<IpcMessageView> early;
     {
@@ -248,4 +244,4 @@ bool client_cancel(Ai& ai, TaskId task) {
                        5'000'000'000ull);
 }
 
-}  // namespace ai
+}

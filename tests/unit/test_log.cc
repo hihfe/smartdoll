@@ -1,5 +1,3 @@
-// log.h 单测：DOLL_LOG_FILE 开关、行格式（时间戳/pid/who/what/detail）、追加不撕裂。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -35,7 +33,6 @@ bool file_exists(const std::string& path) {
     return in.good();
 }
 
-// 每个用例自备环境：构造期设/清 DOLL_LOG_FILE，析构期还原并清掉临时文件，避免用例间串味。
 struct EnvGuard {
     bool restore = false;
     std::string previous;
@@ -64,7 +61,7 @@ struct EnvGuard {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("log：未设 DOLL_LOG_FILE 时零输出（不建文件）", "[log]") {
     struct Fx {

@@ -1,7 +1,3 @@
-// ===== stio_main.cc：05 进程入口（WAV 壳） =====
-// 连接 hub → 继承数据面环 → hello → 等 {"op":"start"} 挂采集/播放两条流。
-// stop / SIGTERM / SIGINT 都汇到主线程：先停 worker，再关 02/01，WAV 头由壳析构回填。
-
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -60,10 +56,10 @@ struct Options {
     std::string sock;
     std::string in;
     std::string out;
-    std::string pcm_in;      // 非空 = 采集走 ALSA PCM；空 = 走 WAV 壳
-    std::string pcm_out;     // 非空 = 播放走 ALSA PCM；空 = 走 WAV 壳
+    std::string pcm_in;
+    std::string pcm_out;
     int period_ms = kDefaultPeriodMs;
-    int gap_ms = 5000;                 // 采集回卷前的静音时长（demo 多轮）
+    int gap_ms = 5000;
 };
 
 struct Runtime {
@@ -76,9 +72,9 @@ struct Runtime {
     PipeId events = kNoPipe;
     PeerId hub = 0;
     Ipc*    ipc = nullptr;
-    std::atomic<uint64_t> last_ack_ns{0};   // 411 观测限流：约 10 条/秒
+    std::atomic<uint64_t> last_ack_ns{0};
 
-    void request_stop(int exit_code) {   // 首个原因生效
+    void request_stop(int exit_code) {
         std::lock_guard lk(mu);
         if (!stop) {
             stop = true;
@@ -237,7 +233,7 @@ void handle_notify(Runtime& rt, const Event& ev, const Options& opt,
     try {
         body = nlohmann::json::parse(view->body);
     } catch (...) {
-        return;   // 非法 JSON：不是 05 的控制消息
+        return;
     }
     const std::string op = body.value("op", std::string{});
 
@@ -293,7 +289,7 @@ void on_event(Runtime& rt, const Event& ev, const Options& opt, uint32_t period_
         rt.request_stop(1);
         return;
     }
-    if (ev.type == kTypeAudioPlayed) {   // 411 高频：限流后送观测
+    if (ev.type == kTypeAudioPlayed) {
         const uint64_t last = rt.last_ack_ns.load(std::memory_order_relaxed);
         if (ev.ts_ns - last < 100'000'000ull) return;
         rt.last_ack_ns.store(ev.ts_ns, std::memory_order_relaxed);
@@ -318,7 +314,7 @@ bool install_signal_pipe(int fds[2]) {
            ::sigaction(SIGINT, &sa, nullptr) == 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Options opt;
@@ -330,7 +326,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Runtime rt;   // 先于 dispatcher 声明：线程池收尾时消费者仍可安全访问
+    Runtime rt;
     DispatcherPtr dispatcher = disp::create();
     TimerPtr timer = tmr::create(*dispatcher);
     IpcPtr ipc_ep = ipc::create(*dispatcher, *timer);
@@ -391,7 +387,7 @@ int main(int argc, char** argv) {
         exit_code = rt.code;
     }
 
-    stio::stop(*rt.io);   // 先停 worker：其读写依赖 02/01
+    stio::stop(*rt.io);
     ipc::stop(*ipc_ep);
     disp::stop(*dispatcher);
     loop.join();

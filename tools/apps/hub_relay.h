@@ -1,11 +1,5 @@
 #pragma once
 
-// ===== hub_relay.h：hub 的星型转发（控制面请求/通知 + 数据面角色路由） =====
-// hub 不做业务、不解释 PCM：只按 hello 绑定的角色转发。
-//   · request：dialog → ai；响应按 Pending 表回 origin。
-//   · notify：ai/stio → dialog 原样转发；dialog → 指定 dst 角色（可缓冲到绑定）。
-//   · data：叶子上行加 1 字节源角色后转 dialog；dialog 下行剥 1 字节目标角色后转叶子。
-// 02 只搬运字节；标签约定见 include/relay.h。
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -90,4 +84,4 @@ private:
     std::atomic<uint64_t> drops_{0};
 };
 
-}  // namespace doll::hub
+}

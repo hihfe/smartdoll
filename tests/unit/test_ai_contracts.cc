@@ -1,5 +1,3 @@
-// 06 契约单测：事件号段/唯一性/Qos 行、AiErr 码值、任务与切句常量。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
@@ -19,12 +17,12 @@ constexpr std::array<EventDef, 14> kAiEventRows{
     kTypeTtsBegin,    kTypeTtsDone,      kTypeTtsRunDone,
 };
 
-}  // namespace
+}
 
 TEST_CASE("06：事件定义全部落在 500–599 且 id 唯一", "[06][contract]") {
     struct Fx {
-        bool unique = false;          // 初值 false：Act 没跑到就过不了断言
-        bool in_segment = false;      // 初值 false：同上
+        bool unique = false;
+        bool in_segment = false;
     };
 
     auto build_ai_event_table = [] {
@@ -48,7 +46,7 @@ TEST_CASE("06：事件定义全部落在 500–599 且 id 唯一", "[06][contrac
 
 TEST_CASE("06：事件 Qos 行与文档一致（中间结果可丢，其余关键阻塞）", "[06][contract]") {
     struct Fx {
-        Qos asr_partial = Qos::kBlock;   // 初值故意与期望相反：Act 没跑到就过不了断言
+        Qos asr_partial = Qos::kBlock;
         Qos asr_final = Qos::kDropCount;
         Qos llm_delta = Qos::kDropCount;
         Qos tts_done = Qos::kDropCount;
@@ -118,9 +116,9 @@ TEST_CASE("06：AiErr 码值与文档一致且互不相同", "[06][contract]") {
 
 TEST_CASE("06：AiDeps net/llm_endpoint 字段默认值（03 切换后）", "[06][contract]") {
     struct Fx {
-        Net*      net = reinterpret_cast<Net*>(1);   // 初值非空哨兵：Act 没采样就过不了断言
-        uint32_t  timeout_ms = 0;                    // 初值 0 与期望 20000 相反
-        size_t    model_size = 1;                    // 初值非 0 与期望 0 相反
+        Net*      net = reinterpret_cast<Net*>(1);
+        uint32_t  timeout_ms = 0;
+        size_t    model_size = 1;
     };
 
     auto build_aiddeps_default_case = [] {

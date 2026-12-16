@@ -1,7 +1,3 @@
-// with.h 切面语义单测（P0）：
-// enter 外→内、exit 内→外且恒恰好一次、拒绝路、返回值透传、本体实参、分流形、live；
-// enter/exit 可空；ticket/settle 账本协议语义（假账本，无超时形）。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -23,8 +19,6 @@ using namespace doll::test;
 
 namespace {
 
-// 记录切面动作的机械探针（业务数据不进切面 state 的规则用它反着验）
-// 指针指向夹具成员，夹具堆上构造后不移动（doc/testing.md 规则 6）
 struct Probe {
     std::vector<std::string>* log = nullptr;
     const char* name = "?";
@@ -55,7 +49,7 @@ Outcome always_enter(void*) { return Outcome::kEnter; }
 
 struct Subject { int value; };
 
-}  // namespace
+}
 
 TEST_CASE("with：enter 外→内、本体、exit 内→外", "[with]") {
     struct Fx {
@@ -156,7 +150,7 @@ TEST_CASE("with：拒绝返回值初始化", "[with]") {
         std::vector<std::string> log;
         Probe p1{&log};
         int got_int = 0;
-        bool got_bool = true;   // 初值取 true：act 没跑到就过不了断言
+        bool got_bool = true;
     };
 
     auto build_rejecting_probe = [] {
@@ -232,7 +226,7 @@ TEST_CASE("with：内层 exit 抛异常，外层 exit 照常", "[with]") {
         std::vector<std::string> log;
         int exits_a = 0, exits_b = 0;
         Probe p1{&log, "a", Outcome::kEnter, &exits_a};
-        Probe p2{&log, "b", Outcome::kEnter, &exits_b, /*throw_on_exit=*/true};
+        Probe p2{&log, "b", Outcome::kEnter, &exits_b,  true};
         bool threw = false;
     };
 
@@ -368,7 +362,7 @@ TEST_CASE("with：enter/exit 可空——无 enter 放行、无 exit 无收尾",
     struct Fx {
         std::vector<std::string> log;
         Probe p1{&log};
-        Aspect bare{nullptr, nullptr, nullptr, "bare"};   // 既无 enter 也无 exit
+        Aspect bare{nullptr, nullptr, nullptr, "bare"};
         int got = 0;
     };
 
@@ -397,7 +391,7 @@ TEST_CASE("with + live：stopped 拒绝，本体不进", "[with]") {
         Res r;
         bool alive_out = false;
         bool stopped_body_ran = false;
-        bool stopped_out = true;     // 初值取 true：act 没跑到就过不了断言
+        bool stopped_out = true;
     };
 
     auto build_live_resource = [] {
@@ -421,8 +415,6 @@ TEST_CASE("with + live：stopped 拒绝，本体不进", "[with]") {
     run_live_then_stopped(*fx);
     expect_stopped_rejects_body(*fx);
 }
-
-// ===== ticket / settle：账本协议语义（假账本，无超时形） =====
 
 namespace {
 
@@ -462,7 +454,7 @@ struct MockTable {
 const OpPolicy kMockRow{OpKind::kUringIo, TimeoutSrc::kNone, 0,
                         OpTimeoutAct::kNone, OpLateAct::kDropCount};
 
-}  // namespace
+}
 
 TEST_CASE("ticket：发号登记，本体收登记后条目；正常返回不销账", "[with]") {
     struct Fx {
@@ -520,7 +512,7 @@ TEST_CASE("settle：结案销账；查无/作废 = 迟到拒绝并计数", "[wit
         MockEntry voided{};
         voided.id = fx.tab.alloc_id();
         voided.inflight = 1;
-        voided.cancelled = true;            // 作废 = 就地收口 + 拒绝
+        voided.cancelled = true;
         fx.tab.insert(voided);
         with(settle(fx.tab, voided.id, kMockRow),
              [&](MockEntry&) { fx.void_ran = true; });
@@ -528,10 +520,10 @@ TEST_CASE("settle：结案销账；查无/作废 = 迟到拒绝并计数", "[wit
         fx.late_after_void = fx.tab.late_drops;
     };
     auto expect_closed_and_late_drops_counted = [](const Fx& fx) {
-        REQUIRE(fx.size_after_close == 0);           // settle 结案销账
-        REQUIRE_FALSE(fx.miss_ran);                  // 查无 = 迟到
+        REQUIRE(fx.size_after_close == 0);
+        REQUIRE_FALSE(fx.miss_ran);
         REQUIRE(fx.late_after_miss == 1);
-        REQUIRE_FALSE(fx.void_ran);                  // 作废 = 拒绝
+        REQUIRE_FALSE(fx.void_ran);
         REQUIRE(fx.size_after_void == 0);
         REQUIRE(fx.late_after_void == 2);
     };
@@ -589,8 +581,8 @@ TEST_CASE("ticket/settle：inflight 归零才销毁", "[with]") {
              });
     };
     auto expect_destroyed_only_at_zero = [](const Fx& fx) {
-        REQUIRE(fx.size_after_first == 1);       // 还剩一结
-        REQUIRE(fx.size_after_second == 0);      // 归零销毁
+        REQUIRE(fx.size_after_first == 1);
+        REQUIRE(fx.size_after_second == 0);
     };
 
     auto fx = build_empty_ledger();
@@ -602,7 +594,7 @@ TEST_CASE("with + defer：本体提交线程池，with 立即返回默认值", "
     struct Fx {
         LoopFixture f;
         std::atomic<int> runs{0};
-        int returned = 1;     // 初值取 1：act 没跑到就过不了断言
+        int returned = 1;
     };
 
     auto build_deferred_body = [] {
@@ -648,15 +640,13 @@ TEST_CASE("with + defer：ticket 预置单号保留，本体异步收账本条�
     auto expect_preset_id_and_inflight_entry = [](const Fx& fx) {
         REQUIRE(wait_until([&] { return fx.ran.load(); }, std::chrono::milliseconds(2000)));
         REQUIRE(fx.seen_id.load() == 99);
-        REQUIRE(fx.tickets_after_dispatch == 1);   // 异步完成前仍在飞
+        REQUIRE(fx.tickets_after_dispatch == 1);
     };
 
     auto fx = build_preset_ticket();
     run_ticket_then_defer(*fx);
     expect_preset_id_and_inflight_entry(*fx);
 }
-
-// ===== 拒绝/收口日志（DOLL_LOG_FILE 打开时，切面旁路记一行；语义见 doc/log.md） =====
 
 namespace {
 
@@ -674,7 +664,6 @@ bool log_contains(const std::string& path, const std::string& needle) {
     return false;
 }
 
-// 用例自备开关，析构还原并清掉临时文件（避免用例间串味）
 struct LogEnv {
     bool restore = false;
     std::string previous;
@@ -695,7 +684,7 @@ struct LogEnv {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("settle：迟到拒绝时 DOLL_LOG_FILE 出现 settle_late 行", "[with]") {
     struct Fx {
@@ -727,9 +716,9 @@ TEST_CASE("backpressure：超水位拒绝时 DOLL_LOG_FILE 出现 backpressure_d
     struct Fx {
         LogEnv env;
         std::string path;
-        EventDef row{1002, kBiz, Qos::kDropCount};   // 行形本地造，只验拒绝路日志
+        EventDef row{1002, kBiz, Qos::kDropCount};
         DispatcherPtr d = disp::create();
-        ~Fx() { disp::stop(*d); }                    // 不跑 run()：停掉即收口
+        ~Fx() { disp::stop(*d); }
     };
 
     auto build_dispatcher_with_log_switch = [] {

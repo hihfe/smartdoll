@@ -1,7 +1,3 @@
-// 07 仿生设备服务机制测：真 01 事件循环 + 04 定时器 + 02 资源 + 05 事务宿主，
-// 具体设备全部走 DeviceShell 假壳（MPR121/DRV2605L/体温/加热/呼吸/动作 mock）。
-// 覆盖五服务 start/stop、触摸滤波、呼吸/心跳节拍、体温闭环、动作步序、设备降级。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -35,22 +31,21 @@ constexpr int kPerProducer = 100;
 constexpr int kTotalRequests = kProducers * kPerProducer;
 constexpr uint32_t kStressSeed = 20261214;
 constexpr auto kStressWait = std::chrono::milliseconds(10000);
-constexpr int kCoverCommandCount = 2;      // 旧步 1 条 + 接续 pat 1 条
+constexpr int kCoverCommandCount = 2;
 constexpr uint32_t kPressPad = 2;
-constexpr uint32_t kExpectedPart = 3;      // bio.cc 装配表：pad + 1
-constexpr int kMoveStepCount = 2;          // 动作库 wink_ear 步数（bio.cc 装配表）
+constexpr uint32_t kExpectedPart = 3;
+constexpr int kMoveStepCount = 2;
 constexpr uint32_t kMoveLastStepAction = 2;
-constexpr double kCalmCurveAmp = 0.5;      // 呼吸表 calm 幅度
-constexpr double kExcitedCurveAmp = 0.8;   // 呼吸表 excited 幅度
+constexpr double kCalmCurveAmp = 0.5;
+constexpr double kExcitedCurveAmp = 0.8;
 constexpr double kHeartExcitedAmp = 0.9;
 constexpr uint32_t kHeartExcitedEffect = 2;
 constexpr double kHeartScale = 0.5;
 constexpr double kExpectedHeartArg = kHeartExcitedAmp * kHeartScale;
 constexpr double kColdCelsius = 35.0;
 constexpr double kDefaultTargetC = 37.0;
-constexpr double kTempRawCold = 560;       // 1/16°C 系数：560 → 35.0°C
+constexpr double kTempRawCold = 560;
 
-// 仿生进程装配夹具：01 + 04 + 02 + 05 事务宿主 + 07 本体 + 六台 mock 设备。
 struct BioHarness {
     LoopFixture loop;
     TimerPtr    timer;
@@ -117,7 +112,7 @@ SvcReq make_svc_req(const SvcId svc, std::string name, std::string args = {}, ui
     return SvcReq{svc, std::move(name), std::move(args), seq};
 }
 
-}  // namespace
+}
 
 TEST_CASE("07 服务：start 回 600 启用", "[07][bio][mech]") {
     struct Fx {
@@ -1016,7 +1011,7 @@ TEST_CASE("07 动作：执行失败把传输错误码翻成 SvcErr kDead", "[07]
     auto build_failing_actuator = [] {
         auto fx = std::make_unique<Fx>();
         fx->h = std::make_unique<BioHarness>();
-        fx->h->devices.motion->command_rc.store(-EINVAL);   // 非致命且数值 ≠ SvcErr::kDead(-5)
+        fx->h->devices.motion->command_rc.store(-EINVAL);
         return fx;
     };
     auto run_failing_play = [](Fx& fx) {
@@ -1035,7 +1030,7 @@ TEST_CASE("07 动作：执行失败把传输错误码翻成 SvcErr kDead", "[07]
         REQUIRE(fx.delivered);
         REQUIRE(fx.result.status == int32_t(SvcErr::kDead));
         REQUIRE(fx.commands == 1);
-        REQUIRE(fx.state_count == 1);   // 只启用一次，没有 403 降级
+        REQUIRE(fx.state_count == 1);
     };
 
     auto fx = build_failing_actuator();

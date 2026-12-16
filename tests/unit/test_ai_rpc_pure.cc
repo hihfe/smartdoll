@@ -1,5 +1,3 @@
-// 06 RPC 纯函数测：请求解析、响应编码、事件 notify 信封编解码、语音块头线格式。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
@@ -43,7 +41,7 @@ std::expected<Event, int32_t> envelope_roundtrip(const Event& original) {
     return ai::decode_event_envelope(*body);
 }
 
-}  // namespace
+}
 
 TEST_CASE("06 RPC：asr_open 请求解析出全部字段", "[06][rpc]") {
     struct Fx {

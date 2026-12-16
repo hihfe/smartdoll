@@ -1,6 +1,3 @@
-// 03 终端侧机制测：listen/accept、线格式分帧、NetMessage 入站、
-// send_message/send_voice 出站（本进程回环 socket）。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <arpa/inet.h>
@@ -105,7 +102,7 @@ struct NetHarness {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("03：终端 listen 收帧 → 201 NetMessage，send_message/send_voice 回帧",
           "[03][net][terminal]") {
@@ -225,7 +222,7 @@ TEST_CASE("03：终端连接 EOF 即下线，不进出站重连", "[03][net][ter
         ::close(fx.fd);
         fx.fd = -1;
         fx.down = wait_until([&] { return fx.h->box.count(kTypeNetDown) >= 1; }, ms(3000));
-        std::this_thread::sleep_for(ms(1200));   // 跨过第一档退避（1s）：若重连，这里必然有第二个 Up
+        std::this_thread::sleep_for(ms(1200));
         fx.up_count = fx.h->box.count(kTypeNetUp);
         fx.down_count = fx.h->box.count(kTypeNetDown);
         for (const auto& ev : fx.h->box.all())
@@ -244,9 +241,9 @@ TEST_CASE("03：终端连接 EOF 即下线，不进出站重连", "[03][net][ter
         REQUIRE(fx.down);
         REQUIRE(fx.net_down.has_value());
         REQUIRE(std::any_cast<NetConnInfo>(fx.net_down->payload).why == int32_t(NetErr::kClosed));
-        REQUIRE(fx.up_count == 1u);      // 无第二个 Up = 没重连
+        REQUIRE(fx.up_count == 1u);
         REQUIRE(fx.down_count == 1u);
-        REQUIRE_FALSE(fx.send_after_eof);   // 归属已注销，按终端发不出去
+        REQUIRE_FALSE(fx.send_after_eof);
     };
 
     auto fx = build_listening();
@@ -291,7 +288,7 @@ struct ClientTerminalHarness {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("03：客户端 send_message 同步等回执（有终端 true / 无终端 false）",
           "[03][net][terminal][rpc]") {
@@ -335,7 +332,7 @@ TEST_CASE("03：客户端 send_message 同步等回执（有终端 true / 无终
         fx.sent_known = net::send_message(*fx.h->client, out);
         fx.frame = read_frame(fx.fd);
 
-        out.target = 8;   // 未登记终端：远端应回 kRejected
+        out.target = 8;
         fx.sent_unknown = net::send_message(*fx.h->client, out);
     };
     auto expect_client_message = [](const Fx& fx) {

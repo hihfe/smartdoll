@@ -1,7 +1,5 @@
 #pragma once
 
-// ===== ai_options.h：doll-ai 启动参数解析（纯函数，可单测） =====
-// 参数表不含程序名；env 以显式参数传入，便于测试 --asr-type 与 DOLL_SHERPA_ASR_TYPE 的优先级。
 #include <cstdint>
 #include <span>
 #include <string>
@@ -9,7 +7,6 @@
 
 namespace doll::app {
 
-// 唤醒模式显式化：off / mock（脚本 KWS）/ real（sherpa KWS，必须就位）。
 enum class WakeMode : uint8_t { kOff = 0, kMock, kReal };
 
 struct AiOptions {
@@ -33,10 +30,9 @@ struct AiOptions {
 struct AiParseResult {
     bool        ok = false;
     bool        help = false;
-    std::string error;   // 非空 = 失败原因
+    std::string error;
 };
 
-// 优先级：CLI > env > 默认值；成功要求给出 --sock。
 AiParseResult parse_ai_options(std::span<const std::string_view> args,
                                const char* env_asr_type,
                                const char* env_llm_api_key,
@@ -47,4 +43,4 @@ AiParseResult parse_ai_options(std::span<const std::string_view> args,
 
 void print_ai_usage();
 
-}  // namespace doll::app
+}

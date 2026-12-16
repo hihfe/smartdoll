@@ -61,7 +61,7 @@ bool parse_wake_mode(std::string_view text, WakeMode& out) {
     return false;
 }
 
-}  // namespace
+}
 
 AiParseResult parse_ai_options(std::span<const std::string_view> args,
                                const char* env_asr_type,
@@ -71,7 +71,7 @@ AiParseResult parse_ai_options(std::span<const std::string_view> args,
                                const char* env_kws_dir,
                                const char* env_kws_keywords) {
     AiParseResult result;
-    // env 作默认值，CLI 覆盖（--asr-type 优先于 DOLL_SHERPA_ASR_TYPE）。
+
     if (env_asr_type) opt.asr_type = env_asr_type;
     if (env_llm_api_key) opt.llm_api_key = env_llm_api_key;
     if (env_wake) {
@@ -149,4 +149,4 @@ void print_ai_usage() {
                  "      DOLL_KWS_DIR / DOLL_KWS_KEYWORDS（--kws-* 兜底）\n");
 }
 
-}  // namespace doll::app
+}

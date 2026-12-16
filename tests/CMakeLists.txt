@@ -20,6 +20,7 @@ set(DOLL_WHITEBOX_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/05-device-io
     ${CMAKE_SOURCE_DIR}/src/06-ai
     ${CMAKE_SOURCE_DIR}/src/07-bionic
+    ${CMAKE_SOURCE_DIR}/src/biz-bionic
     ${CMAKE_SOURCE_DIR}/src/03-net)
 
 add_executable(test_with unit/test_with.cc)
@@ -252,6 +253,20 @@ target_include_directories(test_bio_mech PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${DOLL_WHITEBOX_INCLUDES})
 doll_discover(test_bio_mech)
+
+add_executable(test_bionic_pure unit/test_bionic_pure.cc)
+target_link_libraries(test_bionic_pure PRIVATE ${DOLL_TEST_LIBS} bionic)
+target_include_directories(test_bionic_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+doll_discover(test_bionic_pure)
+
+add_executable(test_bionic_mech mech/test_bionic_mech.cc)
+target_link_libraries(test_bionic_mech PRIVATE ${DOLL_TEST_LIBS} bionic bio txio ipc tmr disp)
+target_include_directories(test_bionic_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+doll_discover(test_bionic_mech)
 
 add_executable(test_pollany unit/test_pollany.cc)
 target_link_libraries(test_pollany PRIVATE ${DOLL_TEST_LIBS})

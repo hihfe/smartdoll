@@ -197,6 +197,11 @@ add_library(bio STATIC src/07-bionic/bio.cc)
 target_link_libraries(bio PUBLIC doll_contracts disp tmr ipc txio)
 target_include_directories(bio PRIVATE src/07-bionic)
 
+# 仿生行为层（M2，进程内与 07 同进程）：决策表/模式表 + 02 事件联动
+add_library(bionic STATIC src/biz-bionic/bionic.cc)
+target_link_libraries(bionic PUBLIC doll_contracts disp tmr ipc bio PRIVATE doll_vendor)
+target_include_directories(bionic PRIVATE src/biz-bionic)
+
 # ===== T3 文件出入口与四进程可执行 =====
 add_library(doll_wav STATIC tools/audio/wav_io.cc tools/audio/wav_pcm_shell.cc)
 target_link_libraries(doll_wav PUBLIC doll_contracts stio)

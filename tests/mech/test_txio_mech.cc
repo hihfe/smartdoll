@@ -1,6 +1,3 @@
-// 05 事务侧机制测：真 01 事件循环 + 04 定时器 + 02 资源，仅 DeviceShell 换假壳。
-// 覆盖 read/command/watch/事件型/看门狗/取消/停止与并发账本。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -40,7 +37,7 @@ struct TxnHarness {
         : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), io(txio::create(*f.d, *t, *ip)),
           box(*f.d) {}
     ~TxnHarness() {
-        if (io) txio::stop(*io);   // 先停在飞：其 shell 仍由 io 持有
+        if (io) txio::stop(*io);
     }
 
     DeviceId attach(const DeviceSpec& spec, std::shared_ptr<FakeDeviceShell> fake) {
@@ -64,7 +61,7 @@ DeviceSpec event_spec() {
     return DeviceSpec{kEvent, kGpio, "/dev/gpio-test", 7, 0};
 }
 
-}  // namespace
+}
 
 TEST_CASE("05 txio：read 经线程池代跑，450 带通道与读数", "[05][txio]") {
     struct Fx {

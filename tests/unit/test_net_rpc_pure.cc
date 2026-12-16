@@ -1,5 +1,3 @@
-// 03 02 RPC 纯函数单测（P2.2）：请求解析、响应编码、事件 notify 信封往返。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <any>
@@ -21,7 +19,7 @@ Event make_event(EventType type, std::any payload) {
     return ev;
 }
 
-}  // namespace
+}
 
 TEST_CASE("03：RPC 解析 connect（addr/shape/events/timeout）", "[03][net_rpc]") {
     struct Fx {
@@ -259,7 +257,7 @@ TEST_CASE("03：事件 notify 信封承载切在 UTF-8 中间的原始字节", "
     auto build_split_chunk = [] {
         auto fx = std::make_unique<Fx>();
         fx->chunk = "data: ";
-        fx->chunk.push_back(char(0xE4));   // “你”的首字节：故意停在 UTF-8 中间
+        fx->chunk.push_back(char(0xE4));
         return fx;
     };
     auto run_roundtrip = [](Fx& fx) {

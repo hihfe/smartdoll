@@ -1,12 +1,3 @@
-// ===== rpc.cc：03 客户端门面的 02 RPC 对端半边（P2.2） =====
-// 线上 JSON 约定见 doc/modules/03-network.md「客户端 RPC 映射」：
-//   请求 {"op":"connect|send_text|send_http|close", ...}
-//   响应 {"ok":true,...} / {"ok":false}
-//   事件回程 {"ev":200|202|203|206|207,"pipe":N,"ts":...,<负载字段>}
-//   200 文本块的原始字节可能切在 UTF-8 中间，用 chunk_b64 承载，避免 JSON dump 抛错。
-// 语义：请求/响应与超时销账全用 02 既有裁决，03 不另立请求表；
-// 03 进程侧 send_http 本地入队即返，事件经 notify 信封回客户端声明的管道。
-
 #include "net_internal.h"
 
 #include <limits>
@@ -141,7 +132,7 @@ std::expected<OutgoingMessage, int32_t> parse_outgoing_message(const json& value
     return message;
 }
 
-}  // namespace
+}
 
 std::string base64_encode(std::string_view bytes) {
     std::string out;
@@ -472,8 +463,6 @@ std::expected<Event, int32_t> decode_net_event_envelope(std::string_view envelop
     return std::unexpected(int32_t(IpcError::kRejected));
 }
 
-// ===== 02 请求分派（03 进程侧；与 02 既有请求/响应语义一致） =====
-
 void on_net_rpc_request(Net& net, const Event& ev) {
     const auto view = std::any_cast<IpcMessageView>(ev.payload);
     auto call = parse_net_rpc_call(view.body);
@@ -518,7 +507,7 @@ void on_net_rpc_request(Net& net, const Event& ev) {
         break;
     }
     case NetRpcCall::Op::kClose: {
-        (void)close_conn(net, call->conn);   // 幂等：已关也回 ok
+        (void)close_conn(net, call->conn);
         response.body = encode_net_rpc_ok();
         break;
     }
@@ -526,4 +515,4 @@ void on_net_rpc_request(Net& net, const Event& ev) {
     ipc::respond(net.ipc, view.from, view.head.request_id, std::move(response), err);
 }
 
-}  // namespace net
+}

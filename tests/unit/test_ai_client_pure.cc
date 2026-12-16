@@ -1,5 +1,3 @@
-// 06 客户端半边纯函数测：请求编码（asr_open/llm/tts/cancel）与响应解析。
-// 线上格式见 doc/modules/06-ai.md「客户端 RPC 映射」。
 #include <catch2/catch_test_macros.hpp>
 
 #include <memory>
@@ -22,7 +20,7 @@ AsrSpec make_asr_spec(uint32_t src, uint8_t seg) {
 
 TtsSpec make_tts_spec(uint32_t route) { return TtsSpec{route, format_16k(1600), "1"}; }
 
-}  // namespace
+}
 
 TEST_CASE("06：encode_asr_open_request 组出 op/src/fmt/seg/events", "[06][pure][client]") {
     struct Fx {

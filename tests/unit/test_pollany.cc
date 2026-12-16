@@ -1,6 +1,3 @@
-// pollany 薄壳单测：fd 就绪 / 超时 / 停机唤醒 / 无停机路径 / poll 错误。
-// 全部用例为 Arrange-Act-Assert 三段式（doc/testing.md）。
-
 #include <catch2/catch_test_macros.hpp>
 
 #include <fcntl.h>
@@ -24,7 +21,6 @@ volatile sig_atomic_t g_alarm_count = 0;
 
 void count_alarm(int) { g_alarm_count = 1; }
 
-// 一对管道 fd 的 RAII：夹具析构即关闭，用例崩在断言上也不泄漏。
 struct PipePair {
     int read_fd = -1;
     int write_fd = -1;
@@ -50,7 +46,6 @@ struct PipePair {
     }
 };
 
-// eventfd 停机唤醒 fd 的 RAII。
 struct StopFd {
     int fd = -1;
 
@@ -72,7 +67,7 @@ struct StopFd {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("pollany：数据 fd 可读 → kReady 且 revents 标 POLLIN", "[pollany]") {
     struct Fx {
@@ -206,7 +201,7 @@ TEST_CASE("pollany：信号打断 poll → 内部重试后仍拿到 kReady", "[p
         struct sigaction action {};
         action.sa_handler = count_alarm;
         sigemptyset(&action.sa_mask);
-        action.sa_flags = 0;                       // 不设 SA_RESTART：poll 真的收 EINTR
+        action.sa_flags = 0;
         REQUIRE(::sigaction(SIGALRM, &action, &fx->old_action) == 0);
         fx->action_saved = true;
         return fx;
@@ -214,7 +209,7 @@ TEST_CASE("pollany：信号打断 poll → 内部重试后仍拿到 kReady", "[p
     auto run_wait_across_interrupt = [](Fx& fx) {
         std::thread interrupter([&fx] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            ::pthread_kill(fx.main_thread, SIGALRM);   // 定向打断主线程的 poll
+            ::pthread_kill(fx.main_thread, SIGALRM);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             const char byte = 'x';
             (void)::write(fx.pipe.write_fd, &byte, 1);
@@ -224,7 +219,7 @@ TEST_CASE("pollany：信号打断 poll → 内部重试后仍拿到 kReady", "[p
         fx.interrupts = g_alarm_count;
     };
     auto expect_retried_after_interrupt = [](const Fx& fx) {
-        REQUIRE(fx.interrupts == 1);               // 信号确已送达，EINTR 被内部消化
+        REQUIRE(fx.interrupts == 1);
         REQUIRE(fx.result == pollany::Result::kReady);
     };
 

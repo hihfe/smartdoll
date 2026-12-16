@@ -1,6 +1,3 @@
-// ===== kws_bench.cc：唤醒词单点基准（模型加载 / 逐拍 RTF / 命中序列 / 峰值 RSS） =====
-// 不接 01/02/04 链路：按 20ms 一拍喂 WAV，统计处理耗时与命中。
-// 输入 WAV 必须 16k/mono/16bit PCM；RTF = 处理耗时 / 音频时长。
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -89,7 +86,7 @@ long elapsed_ms(std::chrono::steady_clock::time_point from,
     return long(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count());
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Args args;

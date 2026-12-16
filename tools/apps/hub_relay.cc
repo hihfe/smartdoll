@@ -38,7 +38,7 @@ std::string name_of_role(uint8_t role) {
     }
 }
 
-}  // namespace
+}
 
 Relay::Relay(Dispatcher& d, Timer& t, Ipc& ipc) : d_(d), t_(t), ipc_(ipc) {
     inbox_ = disp::open_pipe(d_, [this](const Event& ev) { on_event(ev); });
@@ -301,4 +301,4 @@ void Relay::on_event(const Event& ev) {
     });
 }
 
-}  // namespace doll::hub
+}

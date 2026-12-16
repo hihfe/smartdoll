@@ -32,4 +32,4 @@ std::optional<std::string> encode_stio_event(const Event& ev) {
     return std::nullopt;
 }
 
-}  // namespace doll::app
+}

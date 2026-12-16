@@ -1,7 +1,3 @@
-// ===== asr_bench.cc：ASR 单点基准（模型加载 / 每条 WAV RTF / 峰值 RSS） =====
-// 只做测量，不接 01/02/04 链路：模型加载耗时 / 每条 WAV 的解码耗时与 RTF /
-// 进程峰值 RSS（VmHWM）。脚本 tools/bench_sherpa.sh 负责找模型、喂 WAV 与判定 T3.3 预算。
-// 输入 WAV 必须 16k/mono/16bit PCM（doc/media.md）；不合规格直接报错，不做重采样。
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +31,6 @@ const char* const kUsage =
     "        tts_load_ms= / tts_first_block_ms= / tts_total_ms= / tts_bytes= / peak_rss_kb=\n"
     "        —— 退出码 0 = 全部成功\n";
 
-// 解析 argv；返回 0 表示继续，非 0 为退出码（-1 = 继续）。
 int parse_args(int argc, char** argv, Args& args) {
     if (const char* env_dir = std::getenv("DOLL_SHERPA_ASR_DIR")) args.asr_dir = env_dir;
     if (const char* env_type = std::getenv("DOLL_SHERPA_ASR_TYPE")) args.asr_type = env_type;
@@ -70,7 +65,6 @@ int parse_args(int argc, char** argv, Args& args) {
     return -1;
 }
 
-// /proc/self/status 的 VmHWM（峰值常驻集，kB）；读不到返回 -1。
 long peak_rss_kb() {
     std::ifstream in("/proc/self/status");
     std::string line;
@@ -80,7 +74,6 @@ long peak_rss_kb() {
     return -1;
 }
 
-// 识别文本压成单行输出（metric 行按行解析，不允许多行撕裂）。
 std::string one_line(const std::string& text) {
     std::string out = text;
     for (char& ch : out) {
@@ -94,7 +87,7 @@ long elapsed_ms(std::chrono::steady_clock::time_point from,
     return long(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count());
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Args args;

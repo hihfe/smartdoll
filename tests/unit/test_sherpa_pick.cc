@@ -1,4 +1,3 @@
-// 06 装配缝：模型目录 → SherpaAsrConfig / SherpaTtsConfig（不加载模型，纯探测）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
@@ -14,7 +13,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// 每个用例独立临时目录，析构清理；文件名固定，保证可复现。
 class TempDir {
 public:
     TempDir() {
@@ -100,7 +98,7 @@ TEST_CASE("06：sherpa KWS 缺词表时报错", "[06][pure][sherpa]") {
     expect_error(*fx);
 }
 
-}  // namespace
+}
 
 TEST_CASE("06：sherpa ASR 自动识别 paraformer 目录", "[06][pure][sherpa]") {
     struct Fx {
@@ -146,7 +144,7 @@ TEST_CASE("06：sherpa ASR 自动识别 transducer 目录并优先 int8", "[06][
     auto expect_transducer = [](const Fx& fx) {
         REQUIRE(fx.pick.error.empty());
         CHECK(fx.pick.cfg.model_type == "transducer");
-        // int8 优先于字典序更靠前的 fp32
+
         CHECK(basename(fx.pick.cfg.encoder) == "encoder-zzz.int8.onnx");
         CHECK(basename(fx.pick.cfg.decoder) == "decoder.onnx");
         CHECK(basename(fx.pick.cfg.joiner) == "joiner.int8.onnx");
@@ -240,7 +238,7 @@ TEST_CASE("06：sherpa TTS 同一 aishell3 目录优先 int8", "[06][pure][sherp
     auto run_pick = [](Fx& fx) { fx.pick = doll::app::pick_tts(fx.dir.path.string()); };
     auto expect_int8 = [](const Fx& fx) {
         REQUIRE(fx.pick.error.empty());
-        // int8 优先于字典序更靠前的 fp32
+
         CHECK(basename(fx.pick.cfg.model) == "vits-aishell3-zzz.int8.onnx");
         CHECK(!fx.pick.cfg.lexicon.empty());
         CHECK(fx.pick.cfg.dict_dir.empty());

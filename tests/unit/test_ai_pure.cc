@@ -1,7 +1,3 @@
-// 06 纯函数 / 账本 / 生命周期单测（白盒：ai_internal.h）：
-// 前端归一化与 VAD、sequence 对账、LLM 组装与流解析、TTS 出块与事件构造、
-// 任务账本发号/销账/并发、门面 live 准入。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -23,8 +19,6 @@
 #include "ai_internal.h"
 
 namespace {
-
-
 
 constexpr uint32_t kStressSeed = 20261130;
 constexpr int      kProducerCount = 64;
@@ -115,7 +109,7 @@ struct AiFacadeFixture {
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm_endpoint.addr = "test";   // 事件注入模式
+        deps.llm_endpoint.addr = "test";
         ai = ai::create(*d, *t, *ip, std::move(deps));
     }
     ~AiFacadeFixture() {
@@ -139,7 +133,7 @@ LlmRequest make_llm_request() {
     return LlmRequest{R"({"role":"user","content":"hi"})", R"({"temperature":0.2})"};
 }
 
-}  // namespace
+}
 
 TEST_CASE("06：normalize 目标格式同形时逐字节透传", "[06][pure]") {
     struct Fx {
@@ -484,7 +478,7 @@ TEST_CASE("06：VAD 模式句前静音不开始，首次有声才置为语音开
         ai::SpeechState state = make_state(kSegVad);
         std::vector<uint8_t> silence = pcm16_constant(160, 0);
         std::vector<uint8_t> voiced = pcm16_constant(160, 2000);
-        uint32_t before_speech = 1;   // 初值故意非 0：Act 没跑到就过不了断言
+        uint32_t before_speech = 1;
         uint32_t at_speech = 0;
     };
 
@@ -510,12 +504,12 @@ TEST_CASE("06：VAD 尾静音满 300ms 才切句（N-1 拍不切，N 拍切）",
     struct Fx {
         ai::SpeechState state = make_state(kSegVad);
         std::vector<uint8_t> voiced = pcm16_constant(160, 2000);
-        std::vector<uint8_t> silence = pcm16_constant(160, 0);   // 160 帧 @16k = 10ms
+        std::vector<uint8_t> silence = pcm16_constant(160, 0);
         uint32_t before_threshold = 2;
         uint32_t at_threshold = 0;
     };
 
-    constexpr uint32_t kSilenceBlocksBeforeCut = 29;   // 29 × 10ms = 290ms
+    constexpr uint32_t kSilenceBlocksBeforeCut = 29;
 
     auto build_vad_mid_speech = [] {
         auto fx = std::make_unique<Fx>();
@@ -543,15 +537,15 @@ TEST_CASE("06：VAD 中途重新有声会清空尾静音累计，需重新满 30
         ai::SpeechState state = make_state(kSegVad);
         std::vector<uint8_t> voiced = pcm16_constant(160, 2000);
         std::vector<uint8_t> silence = pcm16_constant(160, 0);
-        uint32_t resumed = 1;          // 初值故意非 0：Act 没跑到就过不了断言
+        uint32_t resumed = 1;
         uint32_t before_cut = 2;
         uint32_t at_cut = 0;
         uint64_t silence_before_resume = 0;
         uint64_t silence_after_resume = 1;
     };
 
-    constexpr uint32_t kSilenceBlocksBeforeResume = 10;   // 100ms
-    constexpr uint32_t kSilenceBlocksAfterResume = 29;    // 290ms
+    constexpr uint32_t kSilenceBlocksBeforeResume = 10;
+    constexpr uint32_t kSilenceBlocksAfterResume = 29;
 
     auto build_resumed_state = [] {
         auto fx = std::make_unique<Fx>();
@@ -643,7 +637,7 @@ TEST_CASE("06：sequence 跳号作废在攒整句并计丢块", "[06][pure]") {
     struct Fx {
         ai::SpeechState state = make_state(kSegUpstream);
         std::vector<uint8_t> buffered = pcm16_constant(32, 1000);
-        bool accepted = true;   // 初值 true：Act 没跑到就过不了断言
+        bool accepted = true;
         size_t buffered_after = 1;
         uint64_t expect_after = 0;
         uint64_t lost_after = 0;
@@ -690,7 +684,7 @@ TEST_CASE("06：encode_llm_request 把 messages/options 组装成流式报文", 
                 std::string::npos);
         REQUIRE(fx.body->find(R"("stream":true)") != std::string::npos);
         REQUIRE(fx.body->find(R"("options":{"temperature":0.2})") != std::string::npos);
-        REQUIRE(fx.body->find(R"("model")") == std::string::npos);   // 空 model 不注入
+        REQUIRE(fx.body->find(R"("model")") == std::string::npos);
     };
 
     auto fx = build_request_case();
@@ -721,8 +715,8 @@ TEST_CASE("06：encode_llm_request 注入 model 方言字段", "[06][pure]") {
 TEST_CASE("06：feed_done_scan 跨段识别 [DONE] 并清空尾缓冲", "[06][pure]") {
     struct Fx {
         std::string tail;
-        bool first = true;    // 初值与期望（false）相反
-        bool second = false;  // 初值 false：Act 没跑到就过不了断言
+        bool first = true;
+        bool second = false;
         std::string leftover = "x";
     };
 
@@ -1007,7 +1001,7 @@ TEST_CASE("06：convert_pcm 原生规格非法时返回 kEngine 不抛异常", "
 TEST_CASE("06：chunk_pcm 整除时按 period_frames 平均切块", "[06][pure]") {
     struct Fx {
         std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-        AudioFormat fmt{16000, 1, 16, 2};   // 2 帧 = 4 字节
+        AudioFormat fmt{16000, 1, 16, 2};
         std::vector<std::vector<std::byte>> blocks;
         size_t total = 0;
     };
@@ -1037,7 +1031,7 @@ TEST_CASE("06：chunk_pcm 整除时按 period_frames 平均切块", "[06][pure]"
 TEST_CASE("06：chunk_pcm 余量不足一拍时作为最后一块输出", "[06][pure]") {
     struct Fx {
         std::vector<std::byte> pcm = bytes_of({1, 2, 3, 4, 5, 6});
-        AudioFormat fmt{16000, 1, 16, 2};   // 2 帧 = 4 字节
+        AudioFormat fmt{16000, 1, 16, 2};
         std::vector<std::vector<std::byte>> blocks;
     };
 
@@ -1291,7 +1285,7 @@ TEST_CASE("06：TaskTable 取消摘除在飞任务，重复取消落空", "[06][
 TEST_CASE("06：TaskTable 迟到销账落空并计数", "[06][pure]") {
     struct Fx {
         ai::TaskTable table;
-        uint64_t before = 1;   // 初值故意非 0：Act 没跑到就过不了断言
+        uint64_t before = 1;
         uint64_t after = 0;
     };
 

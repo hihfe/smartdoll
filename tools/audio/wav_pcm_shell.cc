@@ -1,7 +1,3 @@
-// ===== wav_pcm_shell.cc：WAV 文件壳 =====
-// 采集按 period 节拍读文件、EOF 后补零；播放把块追加到 WAV，析构回填长度。
-// 规格校验在构造时完成，失败 opened() == false（工厂据此返回空壳）。
-
 #include "wav_pcm_shell.h"
 
 #include <algorithm>
@@ -36,7 +32,7 @@ bool same_core_format(const AudioFormat& a, const AudioFormat& b) {
            a.bits_per_sample == b.bits_per_sample;
 }
 
-}  // namespace
+}
 
 struct WavPcmShell::Impl {
     StreamSpec spec{};
@@ -49,10 +45,10 @@ struct WavPcmShell::Impl {
     uint64_t written = 0;
     bool     loop = false;
     uint32_t loop_gap_ms = 1000;
-    size_t   silence_left = 0;   // 回卷前的补静音字节数
+    size_t   silence_left = 0;
     Clock::time_point last{};
     std::chrono::milliseconds period{20};
-    uint64_t started_ns = 0;     // DOLL_TRACE：壳生命周期起点
+    uint64_t started_ns = 0;
 };
 
 WavPcmShell::WavPcmShell(std::string path, const StreamSpec& spec, bool loop,
@@ -101,20 +97,20 @@ bool WavPcmShell::opened() const {
 }
 
 bool WavPcmShell::wait(int timeout_ms) {
-    if (!impl_ || impl_->spec.dir != kCapture) return true;   // 播放无需节拍
-    if (timeout_ms <= 0) return true;                         // 非阻塞探询：立即返回
+    if (!impl_ || impl_->spec.dir != kCapture) return true;
+    if (timeout_ms <= 0) return true;
 
     const auto deadline = impl_->last + impl_->period;
     std::this_thread::sleep_until(deadline);
     const auto now = Clock::now();
-    impl_->last = deadline > now ? deadline : now;            // 过拍不补发，避免追赶突发
+    impl_->last = deadline > now ? deadline : now;
     return true;
 }
 
 int WavPcmShell::readi(std::span<std::byte> dst) {
     if (!impl_ || !impl_->opened || dst.empty()) return 0;
 
-    if (impl_->silence_left > 0) {                    // 回卷前补静音：让 VAD 切出上一句
+    if (impl_->silence_left > 0) {
         std::fill(dst.begin(), dst.end(), std::byte{0});
         impl_->silence_left =
             impl_->silence_left > dst.size() ? impl_->silence_left - dst.size() : 0;
@@ -124,12 +120,12 @@ int WavPcmShell::readi(std::span<std::byte> dst) {
     const size_t n = impl_->reader.read(dst);
     impl_->captured += n;
     if (n == 0) {
-        if (impl_->loop) {                            // demo：补 1s 静音后回卷重放
+        if (impl_->loop) {
             if (auto reopened = WavReader::open(impl_->path)) {
                 impl_->reader = std::move(*reopened);
                 const size_t frame_bytes =
                     size_t(impl_->spec.fmt.channels) * (impl_->spec.fmt.bits_per_sample / 8u);
-                // demo 多轮：留 gap 静音给上一轮 TTS 播完，再回卷重放。
+
                 const size_t gap_bytes =
                     size_t(impl_->loop_gap_ms) * size_t(impl_->spec.fmt.sample_rate) *
                     frame_bytes / 1000u;
@@ -154,7 +150,7 @@ int WavPcmShell::writei(std::span<const std::byte> src) {
 }
 
 void WavPcmShell::recover(int err) {
-    (void)err;   // 文件壳无 xrun 可恢复
+    (void)err;
 }
 
 bool WavPcmShell::capture_eof() const {
@@ -184,4 +180,4 @@ PcmFactory make_wav_factory(std::string in_path, std::string out_path, uint32_t 
     };
 }
 
-}  // namespace doll::audio
+}

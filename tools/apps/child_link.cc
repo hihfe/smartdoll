@@ -19,7 +19,7 @@ bool parse_fd(const char* name, int& out) {
     return true;
 }
 
-}  // namespace
+}
 
 bool read_ring_fds(RingFds& out) {
     return parse_fd("DOLL_RING_TX_MEMFD", out.tx_memfd) &&
@@ -43,4 +43,4 @@ PeerId join_hub(Ipc& ipc, const std::string& sock, PipeId events, std::string_vi
     return hub;
 }
 
-}  // namespace doll::app
+}

@@ -1,6 +1,3 @@
-// 06 客户端半边机制测：客户端桩经真实 UDS/02 请求表调 06 服务端，任务事件以 notify 回程。
-// ASR/TTS/LLM 用公开 mock 引擎（include/ai_mock.h）；数据面块走真实共享内存环。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -80,8 +77,6 @@ LlmRequest make_llm_request() {
     return LlmRequest{R"([{"role":"user","content":"你好"}])", "{}"};
 }
 
-// 同一进程内两个端点：服务端 = listen 侧，客户端 = connect 侧。
-// 数据面单测里 05→06 的块直接写到服务端 peer（绕过客户端数据环，只验 06 的归流路径）。
 struct ClientHarness {
     LoopFixture f;
     TimerPtr    t;
@@ -109,7 +104,7 @@ struct ClientHarness {
         AiDeps deps;
         deps.asr = asr;
         deps.tts = tts;
-        deps.llm_endpoint.addr = "test";   // 事件注入模式
+        deps.llm_endpoint.addr = "test";
         server = ai::create(*f.d, *t, *ip, deps);
         llm.d = f.d.get();
         llm.events = ai::inbox(*server);
@@ -176,7 +171,7 @@ struct ClientHarness {
     }
 };
 
-}  // namespace
+}
 
 TEST_CASE("06 客户端：asr_open 经 02 建流，音频块回 512 终稿", "[06][client][ipc]") {
     struct Fx {

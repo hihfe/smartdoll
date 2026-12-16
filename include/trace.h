@@ -1,9 +1,5 @@
 #pragma once
 
-// ===== trace.h：链路计时观测（DOLL_TRACE 开关） =====
-// 只写 stderr，不参与业务；未设 DOLL_TRACE（或设为 0）时零输出。
-// 行格式：[trace] <monotonic_s> <组件> <步骤> +<相对耗时ms> <明细>
-// 各进程共用 CLOCK_MONOTONIC（steady_clock），多进程日志可直接按时间戳合并。
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -52,4 +48,4 @@ inline void markf(const char* who, const char* what, uint64_t t_ns, uint64_t sin
         std::fprintf(stderr, "[trace] %.3fs %s %s %s\n", t_s, who, what, detail);
 }
 
-}  // namespace doll::trace
+}

@@ -1,10 +1,3 @@
-// ===== net.cc：03 网络域连接与客户端状态机（P2） =====
-// 契约与白盒声明：include/net.h、src/03-net/net_internal.h。
-// 归属：连接与传输帧（DNS/socket/connect/读写/HTTP 状态行/头/chunked/体边界/
-// keep-alive/读空闲超时/退避重连）归本文件；报文语义（请求体 JSON、SSE、[DONE]）归 06。
-// 决策见 doc/plans/plan-llm-http-boundary.md：不重放在飞请求；Up 前允许挂一个 pending；
-// 401/4xx 只报事实不判错；203 所有断连照发。
-
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -27,8 +20,6 @@
 
 namespace net {
 namespace {
-
-// ===== 小工具（纯查询/变换） =====
 
 bool ascii_iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
@@ -95,12 +86,12 @@ bool response_keep_alive(const HttpResponseHead& head) {
     }
     if (close) return false;
     if (keep) return true;
-    return head.http_1_1;   // HTTP/1.1 缺省可复用；1.0 缺省关
+    return head.http_1_1;
 }
 
 void close_fd(Net& net, ConnRecord& conn) {
     if (conn.fd < 0) return;
-    disp::cancel_fd(net.d, conn.fd);   // 关闭前收口在飞读写单（epoll 下必须）
+    disp::cancel_fd(net.d, conn.fd);
     ::shutdown(conn.fd, SHUT_RDWR);
     ::close(conn.fd);
     conn.fd = -1;
@@ -113,13 +104,12 @@ void cancel_timer(Timer& timer, TimerHandle& handle) {
 }
 
 void clear_write_locked(ConnRecord& conn) {
-    // 不立即改写 write_buf：在飞写单可能仍指向它，留给下一次 start_next_write 覆盖。
+
     conn.writing = false;
     conn.write_offset = 0;
     conn.wq.clear();
 }
 
-// 非阻塞 connect + poll 等可写；成功返回保持非阻塞的 fd，失败返回 -1 并带 NetErr。
 int connect_tcp(std::string_view host, uint16_t port, uint64_t timeout_ns, int32_t& err) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -159,7 +149,7 @@ int connect_tcp(std::string_view host, uint16_t port, uint64_t timeout_ns, int32
             } else if (result == pollany::Result::kTimeout) {
                 err = int32_t(NetErr::kTimeout);
             } else {
-                err = int32_t(NetErr::kBroken);   // kError（EINTR 已在 pollany 内重试）
+                err = int32_t(NetErr::kBroken);
             }
         } else {
             err = int32_t(NetErr::kBroken);
@@ -171,8 +161,6 @@ int connect_tcp(std::string_view host, uint16_t port, uint64_t timeout_ns, int32
     if (fd < 0 && err == 0) err = int32_t(NetErr::kBroken);
     return fd;
 }
-
-// ===== 编排助手（调用方持 Net::mu；命名带 locked 的也如此） =====
 
 void emit_event(Net& net, ConnRecord& conn, Event ev) {
     ev.pipe = conn.events;
@@ -211,7 +199,7 @@ void arm_read_timer_locked(Net& net, ConnRecord& conn) {
 
 void schedule_reconnect_locked(Net& net, ConnRecord& conn) {
     if (conn.closed || conn.dead || net.stopped()) return;
-    if (conn.shape == kFramed) return;   // 终端连接不主动重连：每终端一条活连接，断了等终端重连
+    if (conn.shape == kFramed) return;
     if (conn.connect_in_progress || conn.connect_th != 0) return;
     if (net.backoff.empty()) net.backoff.push_back(Backoff{0, 1'000'000'000ull});
     const size_t index = std::min<size_t>(conn.backoff_step, net.backoff.size() - 1);
@@ -389,7 +377,7 @@ void process_head_locked(Net& net, ConnRecord& conn, std::string_view input) {
         fail_stream_locked(net, conn, parsed.error());
         return;
     }
-    if (!*parsed) return;   // 头未收齐
+    if (!*parsed) return;
     HttpResponseHead head = std::move(**parsed);
     const size_t head_bytes = head.head_bytes;
     conn.http.form = body_form(head);
@@ -405,13 +393,13 @@ void process_head_locked(Net& net, ConnRecord& conn, std::string_view input) {
     conn.http.head_buf.clear();
     conn.state = ConnState::kReadingBody;
     if (conn.http.head->status >= 100 && conn.http.head->status < 200) {
-        // 1xx 一期不支持：206 报事实后按坏流收尾（重定向/HTTP2 同理交给 06 判）。
+
         fail_stream_locked(net, conn, NetErr::kBadStream);
         return;
     }
     if (conn.http.head->status >= 300 && conn.http.head->status < 400 &&
         conn.http.head->status != 304) {
-        // 重定向一期不支持：报事实后按坏流收尾（304 无体，仍可按成功收尾）。
+
         fail_stream_locked(net, conn, NetErr::kBadStream);
         return;
     }
@@ -436,23 +424,23 @@ void process_input_locked(Net& net, ConnRecord& conn, std::string_view input) {
 }
 
 void handle_eof_locked(Net& net, ConnRecord& conn) {
-    if (conn.shape == kFramed) {   // 终端：EOF = 该终端下线，注销归属并报 down
+    if (conn.shape == kFramed) {
         teardown_terminal_locked(net, conn, int32_t(NetErr::kClosed));
         return;
     }
     if (conn.in_flight) {
         if (conn.http.head && conn.http.form == BodyForm::kEof) {
             finish_response_locked(net, conn, int32_t(NetErr::kOk));
-            if (!conn.closed && conn.fd >= 0) {   // EOF 本身就是连接关闭
+            if (!conn.closed && conn.fd >= 0) {
                 close_fd(net, conn);
                 conn.up = false;
             }
             return;
         }
-        fail_stream_locked(net, conn, NetErr::kBroken);   // 截断
+        fail_stream_locked(net, conn, NetErr::kBroken);
         return;
     }
-    // 空闲断连：报事实并按退避重连（只恢复空闲连接，绝不重放请求）。
+
     emit_event(net, conn, make_down_event(conn.id, conn.terminal, int32_t(NetErr::kBroken)));
     clear_write_locked(conn);
     close_fd(net, conn);
@@ -464,7 +452,7 @@ void handle_eof_locked(Net& net, ConnRecord& conn) {
 void handle_transport_error_locked(Net& net, ConnRecord& conn, int32_t why) {
     const int32_t code = why == int32_t(NetErr::kTimeout) ? int32_t(NetErr::kTimeout)
                                                           : int32_t(NetErr::kBroken);
-    if (conn.shape == kFramed) {   // 终端：读写错误即该终端下线，不进出站重连
+    if (conn.shape == kFramed) {
         teardown_terminal_locked(net, conn, code);
         return;
     }
@@ -484,8 +472,6 @@ ConnRecord* find_locked(Net& net, ConnId id) {
     auto it = net.conns.find(id);
     return it == net.conns.end() ? nullptr : it->second.get();
 }
-
-// ===== 客户端桩（调用方持 Net::mu） =====
 
 void rewrite_conn(Event& ev, ConnId local) {
     if (auto* info = std::any_cast<NetConnInfo>(&ev.payload)) info->conn = local;
@@ -736,16 +722,14 @@ void on_client_notify(Net& net, const Event& ev) {
     post_client_event_locked(net, *conn, std::move(*decoded));
 }
 
-}  // namespace
+}
 
 RequestId client_request_locked(Net& net, ClientRpcKind kind, ConnId local, std::string body,
                                 uint64_t timeout_ns) {
     return client_request_impl(net, kind, local, std::move(body), timeout_ns);
 }
 
-}  // namespace net
-
-// ===== 资源生死（类在全局命名空间，与 Dispatcher / Ipc / Timer 同形） =====
+}
 
 Net::Net(Dispatcher& dispatcher, Timer& timer_endpoint, Ipc& ipc_endpoint)
     : d(dispatcher),
@@ -765,8 +749,6 @@ Net::~Net() { net::stop(*this); }
 void NetDeleter::operator()(Net* p) const { delete p; }
 
 namespace net {
-
-// ===== 门面 =====
 
 NetPtr create(Dispatcher& d, Timer& t, Ipc& ipc) {
     NetPtr net(new Net(d, t, ipc));
@@ -982,7 +964,7 @@ void stop(Net& net) {
     if (net.client) {
         {
             std::lock_guard lk(net.mu);
-            client_fail_all_locked(net, int32_t(NetErr::kBroken));   // 契约：停机未决请求按 kBroken 回填
+            client_fail_all_locked(net, int32_t(NetErr::kBroken));
             net.client_rpcs.clear();
             net.client_early.clear();
         }
@@ -1016,8 +998,6 @@ void stop(Net& net) {
     }
     net.rpc_ready.store(false, std::memory_order_release);
 }
-
-// ===== inbox 编排 =====
 
 void on_connect_done(Net& net, const Event& ev) {
     const auto payload = std::any_cast<NetConnectDonePayload>(ev.payload);
@@ -1070,7 +1050,7 @@ void on_write_done(Net& net, const Event& ev) {
         return;
     }
     record->write_offset += io.bytes;
-    if (record->write_offset < record->write_buf.size()) {   // 部分写：从偏移续写
+    if (record->write_offset < record->write_buf.size()) {
         submit_write_locked(net, *record);
         return;
     }
@@ -1181,8 +1161,6 @@ void on_net_event(Net& net, const Event& ev) {
     });
 }
 
-// ===== 白盒观测口 =====
-
 void set_backoff_rows(Net& net, std::span<const Backoff> rows) {
     std::lock_guard lk(net.mu);
     net.backoff.assign(rows.begin(), rows.end());
@@ -1212,4 +1190,4 @@ bool conn_in_flight(Net& net, ConnId conn) {
     return record && record->in_flight;
 }
 
-}  // namespace net
+}

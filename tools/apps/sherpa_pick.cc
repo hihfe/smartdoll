@@ -12,7 +12,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// 目录内按前缀找 .onnx：int8 优先（板端内存），同名族取字典序第一个保证确定性。
 std::string find_onnx(const fs::path& dir, const std::string& prefix) {
     std::vector<std::string> int8;
     std::vector<std::string> fp32;
@@ -70,7 +69,6 @@ bool is_known_asr_type(const std::string& type) {
     return type == "paraformer" || type == "transducer" || type == "zipformer_ctc";
 }
 
-// 板端线程数可调：默认保持 1，RK3568 这类多核板可用 2~4 提升 TTS/ASR 速度。
 int env_threads(const char* name, int fallback) {
     if (const char* env = std::getenv(name)) {
         char* end = nullptr;
@@ -110,7 +108,7 @@ void pick_vits_tts(const fs::path& root, TtsPick& pick) {
     if (model.empty()) model = find_onnx(root, "en_US-amy-low");
     if (model.empty()) model = find_onnx(root, "vits");
     if (model.empty()) model = find_onnx(root, "model");
-    if (model.empty()) model = find_onnx(root, "zh_CN");   // Piper 中文
+    if (model.empty()) model = find_onnx(root, "zh_CN");
     if (model.empty()) model = find_onnx(root, "piper");
     if (model.empty()) model = find_any_onnx(root, "vocoder");
     if (model.empty()) {
@@ -131,7 +129,7 @@ void pick_vits_tts(const fs::path& root, TtsPick& pick) {
         pick.cfg.data_dir = (root / "espeak-ng-data").string();
 }
 
-}  // namespace
+}
 
 AsrPick pick_asr(const std::string& dir, const std::string& model_type) {
     AsrPick pick;
@@ -194,7 +192,7 @@ AsrPick pick_asr(const std::string& dir, const std::string& model_type) {
 
 TtsPick pick_tts(const std::string& dir) {
     TtsPick pick;
-    // TTS 是计算密集路径；多核板默认用 1~4 线程，单核/无探测时退回 1。
+
     const unsigned cpu_count = std::thread::hardware_concurrency();
     const int default_threads =
         static_cast<int>(cpu_count == 0 ? 1u : (cpu_count < 4u ? cpu_count : 4u));
@@ -252,4 +250,4 @@ KwsPick pick_kws(const std::string& dir, const std::string& keywords_file,
     return pick;
 }
 
-}  // namespace doll::app
+}

@@ -1,5 +1,3 @@
-// 01 机制测：管道投递与消费串行、代跑回流、申请单完成项翻事件、迟到丢弃、背压计数、stop 拒绝、后端选择。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -20,7 +18,6 @@ using namespace doll::test;
 
 namespace {
 
-// 用例内临时改环境变量，析构还原：后端选择在 create() 读 env，进程级状态必须自还原
 class ScopedEnv {
 public:
     ScopedEnv(const char* key, const char* value) : key_(key) {
@@ -37,7 +34,7 @@ private:
     std::optional<std::string> saved_;
 };
 
-}  // namespace
+}
 
 TEST_CASE("01：post 任意线程到管道，按 pipe 投递", "[01]") {
     struct Fx {
@@ -66,8 +63,8 @@ TEST_CASE("01：post 任意线程到管道，按 pipe 投递", "[01]") {
 
 TEST_CASE("01：同管道消费串行（单线程裁决的结构保证）", "[01]") {
     struct Fx {
-        int kThreads = 4;        // 投递线程数
-        int kPerThread = 25;     // 每线程投递件数
+        int kThreads = 4;
+        int kPerThread = 25;
         LoopFixture f;
         std::atomic<int> active{0}, max_active{0}, seen{0};
         PipeId pipe = 0;
@@ -136,7 +133,7 @@ TEST_CASE("01：submit_op + eventfd 唤醒 → kTypeWake 翻事件", "[01]") {
         OpCtx op{};
         ssize_t write_bytes = -1;
 
-        ~Fx() { if (efd >= 0) ::close(efd); }   // fd 随夹具收口
+        ~Fx() { if (efd >= 0) ::close(efd); }
     };
 
     auto build_loop_with_eventfd_wake_op = [] {
@@ -177,7 +174,7 @@ TEST_CASE("01：submit_op + timerfd 到期 → kTypeTimeout，过期计数透传
         uint64_t expirations = 0;
         OpCtx op{};
 
-        ~Fx() { if (tfd >= 0) ::close(tfd); }   // fd 随夹具收口
+        ~Fx() { if (tfd >= 0) ::close(tfd); }
     };
 
     auto build_loop_with_armed_timerfd_wait_op = [] {
@@ -185,7 +182,7 @@ TEST_CASE("01：submit_op + timerfd 到期 → kTypeTimeout，过期计数透传
         fx->tfd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
         REQUIRE(fx->tfd >= 0);
         itimerspec its{};
-        its.it_value.tv_nsec = 20'000'000;   // 20ms
+        its.it_value.tv_nsec = 20'000'000;
         REQUIRE(::timerfd_settime(fx->tfd, 0, &its, nullptr) == 0);
         fx->op.kind = IoKind::kTimerWait;
         fx->op.fd = fx->tfd;
@@ -217,7 +214,7 @@ TEST_CASE("01：作废单的迟到完成不产事件，结账照常（丢弃计�
         OpCtx op{};
         ssize_t write_bytes = -1;
 
-        ~Fx() { if (efd >= 0) ::close(efd); }   // fd 随夹具收口
+        ~Fx() { if (efd >= 0) ::close(efd); }
     };
 
     auto build_cancelled_op_on_eventfd = [] {
@@ -229,7 +226,7 @@ TEST_CASE("01：作废单的迟到完成不产事件，结账照常（丢弃计�
         fx->op.pipe = fx->box.pipe();
         fx->op.buf = &fx->buf;
         fx->op.len = sizeof(fx->buf);
-        fx->op.cancelled = true;   // 提交即作废：迟到完成走拒绝路
+        fx->op.cancelled = true;
         return fx;
     };
     auto run_submit_cancelled_op_then_signal_eventfd = [](Fx& fx) {
@@ -240,7 +237,7 @@ TEST_CASE("01：作废单的迟到完成不产事件，结账照常（丢弃计�
     auto expect_late_completion_dropped_without_event = [](Fx& fx) {
         REQUIRE(fx.write_bytes == ssize_t(sizeof(uint64_t)));
         REQUIRE(wait_until([&] { return disp::late_drop_count(*fx.f.d) >= 1; }, ms(2000)));
-        REQUIRE(fx.box.all().empty());   // 不产生事件
+        REQUIRE(fx.box.all().empty());
     };
 
     auto fx = build_cancelled_op_on_eventfd();
@@ -254,7 +251,7 @@ TEST_CASE("01：背压——kDropCount 满水位丢弃并计数", "[01]") {
         DispatcherPtr d = disp::create();
         EventBox box{*d};
 
-        ~Fx() { disp::stop(*d); }   // 不跑 run()：停掉即收口
+        ~Fx() { disp::stop(*d); }
     };
 
     auto build_dispatcher_without_loop = [] {
@@ -279,8 +276,8 @@ TEST_CASE("01：stop 后门面一律拒绝（live）；stop 排空照投", "[01]
         DispatcherPtr d = disp::create();
         EventBox box{*d};
         OpCtx op{};
-        bool drained = false;   // stop 前的事件排空照投
-        bool task_ran = false;  // stop 后 submit 的任务：拒绝 = 不跑
+        bool drained = false;
+        bool task_ran = false;
     };
 
     auto build_dispatcher_with_event_box = [] {
@@ -291,25 +288,24 @@ TEST_CASE("01：stop 后门面一律拒绝（live）；stop 排空照投", "[01]
     };
     auto run_stop_then_reject_all_facades = [](Fx& fx) {
         disp::post(*fx.d, mk_event(1, 0, fx.box.pipe()));
-        disp::stop(*fx.d);   // drain 队列：停前的事件排空照投
+        disp::stop(*fx.d);
         fx.drained = fx.box.wait_count(1, ms(1000));
 
-        disp::post(*fx.d, mk_event(1, 0, fx.box.pipe()));            // 拒绝
-        disp::submit(*fx.d, Task{[&fx] { fx.task_ran = true; }});    // 拒绝：任务不进池
-        disp::submit_op(*fx.d, fx.op);                               // 拒绝
+        disp::post(*fx.d, mk_event(1, 0, fx.box.pipe()));
+        disp::submit(*fx.d, Task{[&fx] { fx.task_ran = true; }});
+        disp::submit_op(*fx.d, fx.op);
     };
     auto expect_drained_then_facades_rejected = [](const Fx& fx) {
         REQUIRE(fx.drained);
         REQUIRE(fx.box.all().size() == 1);
         REQUIRE(disp::queue_len(*fx.d) == 0);
-        REQUIRE_FALSE(fx.task_ran);   // submit 拒绝：任务不跑（原任务内 REQUIRE(false) 探针）
+        REQUIRE_FALSE(fx.task_ran);
     };
 
     auto fx = build_dispatcher_with_event_box();
     run_stop_then_reject_all_facades(*fx);
     expect_drained_then_facades_rejected(*fx);
 }
-
 
 TEST_CASE("01：管道消费者向另一管道连投事件保持顺序", "[01]") {
     struct Fx {
@@ -367,7 +363,6 @@ TEST_CASE("01：管道消费者向另一管道连投事件保持顺序", "[01]")
     run_rounds(*fx);
     expect_order(*fx);
 }
-
 
 TEST_CASE("01：两跳管道转发保持事件顺序", "[01]") {
     struct Fx {
@@ -547,33 +542,33 @@ TEST_CASE("01：cancel_fd 跨线程代交——在飞读单静默收口且同 fd
         fx->cancelled_op.len = fx->buf.size();
         fx->probe_op.kind = IoKind::kEventFdWake;
         fx->probe_op.fd = fx->probe_fd;
-        fx->probe_op.source = 77;                        // 非内部源 → 翻 kTypeWake 入盒
+        fx->probe_op.source = 77;
         fx->probe_op.pipe = fx->box.pipe();
         fx->probe_op.buf = fx->probe_buf.data();
         fx->probe_op.len = fx->probe_buf.size();
         return fx;
     };
     auto run_submit_cancel_then_rearm_with_probe = [](Fx& fx) {
-        disp::submit_op(*fx.f.d, fx.cancelled_op);          // 代交上环
-        disp::cancel_fd(*fx.f.d, fx.a);                     // 跨线程（测试线程 ≠ 循环线程）代交收口
+        disp::submit_op(*fx.f.d, fx.cancelled_op);
+        disp::cancel_fd(*fx.f.d, fx.a);
         fx.no_event_after_cancel = !fx.box.wait_count(1, ms(100));
-        fx.rearm_op = fx.cancelled_op;                      // 同 fd 再挂：槽已释放才成功
+        fx.rearm_op = fx.cancelled_op;
         disp::submit_op(*fx.f.d, fx.rearm_op);
-        disp::submit_op(*fx.f.d, fx.probe_op);              // FIFO 屏障：探针排在上环事件之后
+        disp::submit_op(*fx.f.d, fx.probe_op);
         const uint64_t one = 1;
         (void)::write(fx.probe_fd, &one, sizeof(one));
-        fx.probe_seen = fx.box.wait_count(1, ms(1000));     // 探针到 = 上环未被拒
+        fx.probe_seen = fx.box.wait_count(1, ms(1000));
         fx.peer_wrote = ::write(fx.b, "hello", 5);
         fx.got_read = fx.box.wait_count(2, ms(1000));
         fx.events = fx.box.all().size();
         fx.late_drops_after = disp::late_drop_count(*fx.f.d);
     };
     auto expect_silent_cancel_and_rearmed_read = [](const Fx& fx) {
-        REQUIRE(fx.no_event_after_cancel);                  // 静默收口：不投完成项事件
+        REQUIRE(fx.no_event_after_cancel);
         REQUIRE(fx.probe_seen);
         REQUIRE(fx.peer_wrote == 5);
         REQUIRE(fx.got_read);
-        REQUIRE(fx.events == 2);                            // 探针 1 + 再挂读完成 1
+        REQUIRE(fx.events == 2);
         size_t read_done = 0, wake = 0;
         for (const auto& ev : fx.box.all()) {
             if (ev.type == EventType(kTypeIoReadDone)) ++read_done;
@@ -581,7 +576,7 @@ TEST_CASE("01：cancel_fd 跨线程代交——在飞读单静默收口且同 fd
         }
         REQUIRE(wake == 1);
         REQUIRE(read_done == 1);
-        REQUIRE(fx.late_drops_after == 0);                  // 收口是结账，不是迟到拒收
+        REQUIRE(fx.late_drops_after == 0);
     };
 
     auto fx = build_loop_with_socketpair_and_probe();
@@ -682,7 +677,7 @@ TEST_CASE("01：关闭 fd 带在飞单——cancel_fd 在 close 后仍能收口"
         fx->closed_op.len = fx->buf.size();
         fx->probe_op.kind = IoKind::kEventFdWake;
         fx->probe_op.fd = fx->probe_fd;
-        fx->probe_op.source = 78;                        // 非内部源 → kTypeWake 入盒
+        fx->probe_op.source = 78;
         fx->probe_op.pipe = fx->box.pipe();
         fx->probe_op.buf = fx->probe_buf.data();
         fx->probe_op.len = fx->probe_buf.size();
@@ -695,20 +690,20 @@ TEST_CASE("01：关闭 fd 带在飞单——cancel_fd 在 close 后仍能收口"
                 if (ev.type == EventType(kTypeWake)) ++n;
             return n;
         };
-        disp::submit_op(*fx.f.d, fx.closed_op);          // 在飞
-        disp::submit_op(*fx.f.d, fx.probe_op);           // 探针①：排在读单上环之后
+        disp::submit_op(*fx.f.d, fx.closed_op);
+        disp::submit_op(*fx.f.d, fx.probe_op);
         const uint64_t one = 1;
         (void)::write(fx.probe_fd, &one, sizeof(one));
         fx.armed_before_close = wait_until([&] { return wake_count() >= 1; }, ms(1000));
         fx.closed_fd = fx.a;
-        ::close(fx.a);                                   // 关 fd（读单在飞）
+        ::close(fx.a);
         fx.a = -1;
-        disp::cancel_fd(*fx.f.d, fx.closed_fd);          // close 后收口：清陈槽，防 fd 复用误挂
-        disp::submit_op(*fx.f.d, fx.probe_op);           // 探针②：排在收口之后
+        disp::cancel_fd(*fx.f.d, fx.closed_fd);
+        disp::submit_op(*fx.f.d, fx.probe_op);
         (void)::write(fx.probe_fd, &one, sizeof(one));
         fx.probe_after_cancel = wait_until([&] { return wake_count() >= 2; }, ms(1000));
         int fds[2] = {-1, -1};
-        (void)::socketpair(AF_UNIX, SOCK_STREAM, 0, fds);   // 可能复用已关 fd 号
+        (void)::socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
         fx.a = fds[0];
         fx.b = fds[1];
         fx.new_op = fx.closed_op;
@@ -728,9 +723,9 @@ TEST_CASE("01：关闭 fd 带在飞单——cancel_fd 在 close 后仍能收口"
             ms(1000));
     };
     auto expect_stale_slot_cleared_and_new_fd_works = [](const Fx& fx) {
-        REQUIRE(fx.armed_before_close);                 // 前提：读单确实挂上了
-        REQUIRE(fx.probe_after_cancel);                 // 收口已执行
-        REQUIRE(fx.new_read_done);                      // 陈槽已清：新 fd 正常读
+        REQUIRE(fx.armed_before_close);
+        REQUIRE(fx.probe_after_cancel);
+        REQUIRE(fx.new_read_done);
     };
 
     auto fx = build_loop_with_socketpair_and_probe();
@@ -787,11 +782,11 @@ TEST_CASE("01：取消迟到——完成后 cancel 不产生重复事件与迟�
         disp::submit_op(*fx.f.d, fx.op);
         (void)::write(fx.b, "hello", 5);
         fx.got_read = fx.box.wait_type(kTypeIoReadDone, ms(1000));
-        disp::cancel_fd(*fx.f.d, fx.a);                  // 迟到取消：该单已结算
+        disp::cancel_fd(*fx.f.d, fx.a);
         disp::submit_op(*fx.f.d, fx.probe_op);
         const uint64_t one = 1;
         (void)::write(fx.probe_fd, &one, sizeof(one));
-        fx.probe_seen = fx.box.wait_count(2, ms(1000));  // 探针到 = 迟到取消已执行
+        fx.probe_seen = fx.box.wait_count(2, ms(1000));
         for (const auto& ev : fx.box.all())
             if (ev.type == EventType(kTypeIoReadDone)) ++fx.read_events;
         fx.late_drops = disp::late_drop_count(*fx.f.d);
@@ -799,8 +794,8 @@ TEST_CASE("01：取消迟到——完成后 cancel 不产生重复事件与迟�
     auto expect_single_read_and_no_late_drop = [](const Fx& fx) {
         REQUIRE(fx.got_read);
         REQUIRE(fx.probe_seen);
-        REQUIRE(fx.read_events == 1);                    // 不重复投
-        REQUIRE(fx.late_drops == 0);                     // 收口无对象，不计迟到
+        REQUIRE(fx.read_events == 1);
+        REQUIRE(fx.late_drops == 0);
     };
 
     auto fx = build_loop_with_socketpair_and_probe();
@@ -916,10 +911,10 @@ TEST_CASE("01：stop 收尾——队列排空，停后不再上环", "[01]") {
         return fx;
     };
     auto run_submit_then_stop_then_post = [](Fx& fx) {
-        disp::submit_op(*fx.f.d, fx.op);                 // 在飞/排队
-        disp::stop(*fx.f.d);                             // 停：排空队列，停后不再上环
+        disp::submit_op(*fx.f.d, fx.op);
+        disp::stop(*fx.f.d);
         fx.queue_after_stop = disp::queue_len(*fx.f.d);
-        disp::post(*fx.f.d, mk_event(900, 0, fx.box.pipe()));   // stop 后一律拒绝
+        disp::post(*fx.f.d, mk_event(900, 0, fx.box.pipe()));
         fx.queue_after_post = disp::queue_len(*fx.f.d);
     };
     auto expect_queue_drained_and_late_post_rejected = [](const Fx& fx) {

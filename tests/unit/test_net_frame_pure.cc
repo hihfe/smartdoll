@@ -1,5 +1,3 @@
-// 03 终端线格式纯函数单测：12B 大端帧头、JSON 消息/语音元数据、限长与畸形拒绝。
-// 全部用例为 Arrange-Act-Assert 三段式（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <memory>

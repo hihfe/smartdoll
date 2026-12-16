@@ -1,5 +1,3 @@
-// ===== dialog_main.cc：biz-dialog 子进程入口 =====
-// connect hub → adopt rings → 装配 06 客户端桩 → begin → 等 N 轮 → 收尾。
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -106,7 +104,7 @@ DialogSpec make_spec(const Options& opt) {
         spec.wake_src = opt.wake_src;
         spec.wake_keywords = opt.wake_keywords;
         if (spec.wake_keywords.empty() && spec.wake_keywords_buf.empty())
-            spec.wake_keywords_buf = "x :x";   // mock/占位；真机路径由 --wake-keywords 给出
+            spec.wake_keywords_buf = "x :x";
         spec.wake_threshold = opt.wake_threshold;
         spec.wake_score = opt.wake_score;
         spec.wake_cooldown_ms = opt.wake_cooldown_ms;
@@ -131,7 +129,7 @@ void notify_stio(Ipc& ipc, PeerId hub, const char* op) {
     ipc::notify(ipc, hub, std::move(message));
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Options opt;
@@ -194,8 +192,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[dialog] begin session=%llu\n", (unsigned long long)session);
     }
 
-    // 异步桩：等建流回执后再放 05 采集，避免开头音频被丢。
-    // 真机模型首次加载可能较慢；等待上限可由环境变量放大（默认 60s）。
     uint32_t ready_timeout_ms = 60'000;
     if (const char* env = std::getenv("DOLL_DLG_READY_TIMEOUT_MS")) {
         const auto value = std::strtoul(env, nullptr, 10);
@@ -238,13 +234,13 @@ int main(int argc, char** argv) {
     }
 
     if (completed) {
-        // 真 LLM 回复会被切成多句串行合成；等 TTS 队列排空再收尾，不能只等 10s。
+
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (std::chrono::steady_clock::now() < deadline) {
             if (!dlg::busy(*dialog)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        // TTS 队列空只代表 PCM 已上环；411 回执静默后才停 05，避免尾音被截。
+
         const auto drain_start = std::chrono::steady_clock::now();
         const auto drain_deadline = drain_start + std::chrono::seconds(10);
         auto last_acks = dlg::playback_acks(*dialog);
@@ -263,7 +259,7 @@ int main(int argc, char** argv) {
     }
 
     notify_stio(*ipc, hub, "stop");
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));   // 等 05 落 WAV 头
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
     IpcMessage bye{};
     bye.body = completed ? R"({"op":"bye","ok":true})" : R"({"op":"bye","ok":false})";

@@ -1,10 +1,3 @@
-// ===== txio.cc：05 事务侧实现 =====
-// 资源聚合体 TxnIo + 账本 IoTicket + DeviceShell 注入缝 + 门面。
-// 事务单：ticket 登记 + 看门狗 → defer 提交 01 线程池 → 完成 settle + 投 450/451；
-// 订阅：tmr::every 到点发起一次读（设备忙则丢拍），事件型设备投 452；
-// 超时/不可恢复错误：置死设备 + 403，之后拒新单。
-// 封装靠文件边界：应用层只 include txio.h（白盒见 txio_internal.h）。
-
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -24,7 +17,7 @@
 
 namespace {
 
-constexpr uint64_t kMinTimeoutNs = 1'000'000;   // 1ms：deadline 已过时也留一点窗口，避免立即自杀
+constexpr uint64_t kMinTimeoutNs = 1'000'000;
 
 void on_event(TxnIo&, const Event&);
 void wait_tickets_empty(TxnIo&);
@@ -32,7 +25,6 @@ void cancel_all(TxnIo&);
 
 enum class TicketKind : uint8_t { kRead, kCommand, kWatch };
 
-// 事务/订阅档案：ticket/settle 协议要求 .id/.inflight/.th
 struct IoTicket {
     IoId        id = 0;
     DeviceId    dev = 0;
@@ -40,10 +32,10 @@ struct IoTicket {
     uint32_t    action = 0;
     PipeId      reply = 0;
     TicketKind  kind = TicketKind::kRead;
-    bool        is_event = false;     // 事件型读：产物投 452
-    uint64_t    period_ns = 0;        // kWatch：订阅周期
-    uint64_t    watchdog_ns = 0;      // 看门狗阈值（超时上报 stall）
-    TimerHandle th = 0;               // 看门狗 / 订阅定时器句柄
+    bool        is_event = false;
+    uint64_t    period_ns = 0;
+    uint64_t    watchdog_ns = 0;
+    TimerHandle th = 0;
     int         inflight = 0;
     bool        cancelled = false;
 };
@@ -98,7 +90,7 @@ struct DeviceRec {
     DeviceShellPtr  shell;
     PipeId          events = 0;
     std::atomic<bool> dead{false};
-    std::atomic<bool> busy{false};    // 同设备事务串行
+    std::atomic<bool> busy{false};
 };
 
 Event timer_template(DeviceId dev, PipeId pipe, IoId id) {
@@ -119,9 +111,8 @@ OpPolicy row_for(const DeviceSpec& spec, bool is_event) {
     return row;
 }
 
-}  // namespace
+}
 
-// ===== 资源聚合体（应用层只见前向声明） =====
 class TxnIo {
 public:
     TxnIo(Dispatcher& dispatcher, Timer& timer_service, Ipc& ipc_endpoint)
@@ -138,7 +129,7 @@ public:
         wait_tickets_empty(*this);
         {
             std::lock_guard lk(devices_mu);
-            devices.clear();                 // shell 析构关闭设备
+            devices.clear();
         }
         if (inbox != kNoPipe) {
             disp::close_pipe(d, inbox);
@@ -193,10 +184,10 @@ void finish_read(TxnIo& io, IoId id, DeviceId dev, int rc, double value,
                  uint32_t code, bool is_event) {
     OpPolicy row = is_event ? kOpEventIo : kOpTxIo;
     if (rc < 0 && txio::is_fatal_periph_error(rc)) {
-        mark_dead(io, dev, rc, 0);                 // 置死即释放 busy：新单必须被拒
+        mark_dead(io, dev, rc, 0);
     } else {
         auto rec = find_device(io, dev);
-        if (rec) rec->busy.store(false, std::memory_order_release);   // 壳已返回，先让位再投回执
+        if (rec) rec->busy.store(false, std::memory_order_release);
     }
     with(settle(io.tickets, id, row, &io.timer), [&](IoTicket& tk) {
         const uint64_t now = clock_ns();
@@ -212,10 +203,10 @@ void finish_read(TxnIo& io, IoId id, DeviceId dev, int rc, double value,
 
 void finish_command(TxnIo& io, IoId id, DeviceId dev, uint32_t action, int rc) {
     if (rc < 0 && txio::is_fatal_periph_error(rc)) {
-        mark_dead(io, dev, rc, 0);                 // 置死即释放 busy
+        mark_dead(io, dev, rc, 0);
     } else {
         auto rec = find_device(io, dev);
-        if (rec) rec->busy.store(false, std::memory_order_release);   // 壳已返回，先让位再投回执
+        if (rec) rec->busy.store(false, std::memory_order_release);
     }
     with(settle(io.tickets, id, kOpTxIo, &io.timer), [&](IoTicket& tk) {
         const int32_t status = rc < 0 ? rc : 0;
@@ -263,9 +254,9 @@ IoId submit_read(TxnIo& io, const std::shared_ptr<DeviceRec>& rec, IoTicket entr
              } else {
                  rc = rec->shell->sample(channel, value);
              }
-             finish_read(io, id, dev, rc, value, code, is_event);   // id 提交前取好：延迟体不得引用表内条目
+             finish_read(io, id, dev, rc, value, code, is_event);
          });
-    if (io.stopped()) rec->busy.store(false, std::memory_order_release);   // live 拒绝兜底
+    if (io.stopped()) rec->busy.store(false, std::memory_order_release);
     return id;
 }
 
@@ -311,9 +302,7 @@ void cancel_all(TxnIo& io) {
     }
 }
 
-}  // namespace
-
-// ===== 内脏纯函数 =====
+}
 
 namespace txio {
 
@@ -379,8 +368,6 @@ TxnInfo txn_info(TxnIo& io) {
     return info;
 }
 
-// ===== 门面 =====
-
 TxnIoPtr create(Dispatcher& d, Timer& t, Ipc& ip) {
     return TxnIoPtr(new TxnIo(d, t, ip));
 }
@@ -391,7 +378,7 @@ DeviceFactory default_device_factory() {
         return make_periphery_shell(spec);
     };
 #else
-    return {};   // 无 libperiphery/设备协议时不开真壳；测试与上层经 attach 注入
+    return {};
 #endif
 }
 
@@ -447,7 +434,7 @@ IoId command(TxnIo& io, const ActuatorCommand& cmd, PipeId reply) {
          defer(io.d),
          [&io, cmd, rec, id = entry.id](IoTicket&) {
              const int rc = rec->shell->command(cmd.action, cmd.arg);
-             finish_command(io, id, cmd.dev, cmd.action, rc);   // id 提交前取好：延迟体不得引用表内条目
+             finish_command(io, id, cmd.dev, cmd.action, rc);
          });
     if (io.stopped()) rec->busy.store(false, std::memory_order_release);
     return entry.id;
@@ -497,9 +484,7 @@ bool cancel(TxnIo& io, IoId id) {
 
 void stop(TxnIo& io) { io.shutdown(); }
 
-}  // namespace txio
-
-// ===== 事件回流（TxnIo 内部；放在类外，供 lambda 前向调用） =====
+}
 
 namespace {
 
@@ -517,4 +502,4 @@ void on_event(TxnIo& io, const Event& ev) {
     }
 }
 
-}  // namespace
+}

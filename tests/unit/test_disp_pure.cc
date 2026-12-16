@@ -1,5 +1,3 @@
-// 01 纯函数单测（白盒：disp_internal.h）：translate 翻译定形 + 错误拦截、should_drop 背压判定。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <any>
@@ -26,7 +24,7 @@ OpCtx kind_op(IoKind kind, SourceId src, PipeId pipe) {
     return ctx;
 }
 
-}  // namespace
+}
 
 TEST_CASE("translate：负 res → kTypeError，内核错误就地拦截", "[01]") {
     struct Fx {
@@ -160,7 +158,6 @@ TEST_CASE("translate：timerfd 缓冲不可用退化，过期计数 = res 本身
         std::optional<Event> ev_res_ne_8;
     };
 
-    // 退化路：buf 为空、或 res ≠ 8（缓冲不可信）时不动缓冲，透传 res 当过期计数
     auto build_timerfd_without_trustworthy_buffer = [] {
         auto fx = std::make_unique<Fx>();
         fx->expirations = 3;
@@ -179,9 +176,9 @@ TEST_CASE("translate：timerfd 缓冲不可用退化，过期计数 = res 本身
     auto expect_expirations_taken_from_res = [](const Fx& fx) {
         REQUIRE(fx.ev_buf_empty.has_value());
         REQUIRE(fx.ev_buf_empty->type == EventType(kTypeTimeout));
-        REQUIRE(std::any_cast<uint64_t>(fx.ev_buf_empty->payload) == 8u);   // buf 空：取 res
+        REQUIRE(std::any_cast<uint64_t>(fx.ev_buf_empty->payload) == 8u);
         REQUIRE(fx.ev_res_ne_8.has_value());
-        REQUIRE(std::any_cast<uint64_t>(fx.ev_res_ne_8->payload) == 4u);   // res ≠ 8：buf 不读，仍取 res
+        REQUIRE(std::any_cast<uint64_t>(fx.ev_res_ne_8->payload) == 4u);
     };
 
     auto fx = build_timerfd_without_trustworthy_buffer();
@@ -239,7 +236,7 @@ TEST_CASE("should_drop：kBlock 永不丢", "[01]") {
 
     auto build_block_qos_event = [] {
         auto fx = std::make_unique<Fx>();
-        fx->ev.def = &kTypeIoReadDone;   // Qos::kBlock
+        fx->ev.def = &kTypeIoReadDone;
         return fx;
     };
     auto run_should_drop_block_at_two_levels = [](Fx& fx) {
@@ -258,7 +255,7 @@ TEST_CASE("should_drop：kBlock 永不丢", "[01]") {
 
 TEST_CASE("should_drop：kDropCount 满水位丢新", "[01]") {
     struct Fx {
-        EventDef row{1002, kBiz, Qos::kDropCount};   // 行形本地造，只验 Qos 判定
+        EventDef row{1002, kBiz, Qos::kDropCount};
         Event ev{};
         bool drop_below = false;
         bool drop_at = false;
@@ -288,7 +285,7 @@ TEST_CASE("should_drop：kDropCount 满水位丢新", "[01]") {
 
 TEST_CASE("should_drop：kKeepLatest 退化形同 kDropCount（丢旧留新启用前）", "[01]") {
     struct Fx {
-        EventDef row{1003, kBiz, Qos::kKeepLatest};   // 行形本地造（当前无行使用，钉退化形）
+        EventDef row{1003, kBiz, Qos::kKeepLatest};
         Event ev{};
         bool drop_below = false;
         bool drop_at = false;

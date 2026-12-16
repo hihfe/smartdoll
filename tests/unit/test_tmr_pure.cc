@@ -1,5 +1,3 @@
-// 04 纯函数单测（白盒：tmr_internal.h）：续期、跳积压、模板交付、内部火警事件定形。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <any>
@@ -16,7 +14,7 @@ TimerSpec at_spec(uint64_t abs) {
     return TimerSpec{TimerSpec::kAt, abs, 0, 0};
 }
 
-}  // namespace
+}
 
 TEST_CASE("04：next_due 按计划时刻续期（不按实际时刻）", "[04]") {
     struct Fx {
@@ -40,7 +38,7 @@ TEST_CASE("04：next_due 按计划时刻续期（不按实际时刻）", "[04]")
     };
     auto expect_due_advanced_by_one_interval = [](const Fx& fx) {
         REQUIRE(fx.next_from_plan == 150);
-        REQUIRE(fx.next_from_drift == 173);   // 漂移不影响：按计划时刻加
+        REQUIRE(fx.next_from_drift == 173);
     };
 
     auto fx = build_every_50_with_plan_and_drift_marks();
@@ -85,13 +83,13 @@ TEST_CASE("04：should_skip 积压判定", "[04]") {
         fx.skip_backlog = tmr::should_skip(fx.every50, fx.due, fx.now_backlog, fx.exp_backlog);
     };
     auto expect_backlog_verdicts = [](const Fx& fx) {
-        // 一次性永不跳
+
         REQUIRE_FALSE(fx.skip_once);
-        // 周期：迟到不足一拍照常到（不跳）
+
         REQUIRE_FALSE(fx.skip_within_beat);
-        // 落后超一拍 → 跳
+
         REQUIRE(fx.skip_behind_beat);
-        // 过期计数 > 1 = 积压信号 → 跳
+
         REQUIRE(fx.skip_backlog);
     };
 
@@ -133,10 +131,10 @@ TEST_CASE("04：skip_beats 并到最近未来拍", "[04]") {
         fx.skip_once = tmr::skip_beats(fx.once, fx.due, fx.now_once_past);
     };
     auto expect_beats_merged_to_future = [](const Fx& fx) {
-        REQUIRE(fx.skip_owed == 250);      // 150/200 两拍欠
-        REQUIRE(fx.skip_on_beat == 200);   // 严格未来拍
-        REQUIRE(fx.skip_not_due == 100);   // 未到期不动
-        REQUIRE(fx.skip_once == 100);      // 一次性不跳
+        REQUIRE(fx.skip_owed == 250);
+        REQUIRE(fx.skip_on_beat == 200);
+        REQUIRE(fx.skip_not_due == 100);
+        REQUIRE(fx.skip_once == 100);
     };
 
     auto fx = build_due_marks_for_four_skip_cases();
@@ -170,7 +168,7 @@ TEST_CASE("04：deliver_template 原样拷贝只刷 ts_ns", "[04]") {
         REQUIRE(fx.out.pipe == 42);
         REQUIRE(fx.out.ts_ns == 999);
         REQUIRE(std::any_cast<int>(fx.out.payload) == 123);
-        REQUIRE(fx.tpl.ts_ns == 1);   // 模板本体不动
+        REQUIRE(fx.tpl.ts_ns == 1);
     };
 
     auto fx = build_event_template_with_all_fields();

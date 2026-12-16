@@ -1,8 +1,3 @@
-// ===== dlg.cc：biz-dialog 实现 =====
-// 资源聚合体 Dialog + 内脏自由函数：纯函数（拼句/拼 messages）与编排（状态机、换封、打断）。
-// 所有会话状态在对话管道消费线程内串行裁决（门面 begin/end 用同一把锁排队）。
-// 数据面换封：入站带 hub 角色标签（relay.h），出站由对话进程打目标角色标签；
-// 无标签的入站块按负载形状兜底识别（进程内测试用）。
 #include "dlg_internal.h"
 #include "log.h"
 
@@ -30,7 +25,6 @@ using json = nlohmann::json;
 
 constexpr std::string_view kFallbackSay = "我有点没听清，再说一次好吗？";
 
-// ===== 一轮的计时点（ASR→LLM→TTS→播放） =====
 struct TurnTiming {
     uint32_t turn = 0;
     uint64_t speech_begin = 0;
@@ -48,7 +42,6 @@ struct TurnTiming {
     bool     has_tts_pcm = false;
 };
 
-// ===== 会话档案（纯数据，不带方法） =====
 struct DialogSession {
     SessionId   id = 0;
     DialogSpec  spec;
@@ -69,18 +62,16 @@ struct DialogSession {
     uint32_t    mic_seq = 0;
     bool        turn_active = false;
     bool        llm_done = false;
-    uint64_t    asr_guard_until = 0;   // TTS 结束后的回声保护窗
+    uint64_t    asr_guard_until = 0;
     TurnTiming  timing;
 };
 
 DialogSession* find_by_id(Dialog&, SessionId);
 DialogSession* find_by_task(Dialog&, TaskId);
 void end_internal(Dialog&, SessionId, int32_t);
-SessionId begin_locked(Dialog&, const Route&);   // 调用方已持 g.mu
+SessionId begin_locked(Dialog&, const Route&);
 
-}  // namespace
-
-// ===== 纯函数 =====
+}
 
 size_t codepoints(std::string_view text) {
     size_t count = 0;
@@ -101,7 +92,7 @@ bool is_sentence_end(char c) {
 
 bool is_cjk_sentence_end(std::string_view text, size_t at) {
     const auto* p = reinterpret_cast<const unsigned char*>(text.data() + at);
-    // 。= E3 80 82 / ！= EF BC 81 / ？= EF BC 9F / ；= EF BC 9B
+
     if (p[0] == 0xE3 && at + 2 < text.size() && p[1] == 0x80 && p[2] == 0x82) return true;
     if (p[0] == 0xEF && at + 2 < text.size() && p[1] == 0xBC &&
         (p[2] == 0x81 || p[2] == 0x9F || p[2] == 0x9B))
@@ -119,7 +110,7 @@ size_t cut_at_codepoints(std::string_view text, size_t limit) {
     return text.size();
 }
 
-}  // namespace
+}
 
 std::optional<std::string> next_sentence(SentenceState& state, std::string_view delta,
                                          uint32_t max_chars) {
@@ -168,8 +159,6 @@ std::string build_messages(const DialogSpec& spec, const std::deque<Turn>& histo
     return messages.dump();
 }
 
-// ===== 资源聚合体（声明；方法体在编排函数之后，纯数据成员先立） =====
-
 class Dialog {
 public:
     Dialog(Dispatcher&, Timer&, Ipc&, DialogSpec, PipeId);
@@ -190,9 +179,9 @@ public:
     DialogSpec  spec;
     std::map<SessionId, DialogSession> sessions;
     SessionId   next_id = 1;
-    TaskId      kws = 0;          // 常驻唤醒流任务（0 = 未开）
+    TaskId      kws = 0;
     bool        kws_ready = false;
-    uint32_t    wake_seq = 0;     // 唤醒流块序号（KWS 不校验，仅占位）
+    uint32_t    wake_seq = 0;
     std::atomic<bool> live{true};
     std::mutex  mu;
     std::atomic<uint64_t> drops{0};
@@ -217,9 +206,7 @@ DialogSession* find_by_task(Dialog& g, TaskId task) {
     return nullptr;
 }
 
-}  // namespace
-
-// ===== 事件构造 / 投递 =====
+}
 
 namespace {
 
@@ -339,7 +326,6 @@ std::vector<std::byte> tag_payload(Dialog& g, uint8_t role,
     return relay::tagged(role, payload);
 }
 
-// 上行：裸 PCM → [role=ai] + VoiceBlockHeader + PCM
 std::vector<std::byte> asr_block(Dialog& g, DialogSession& s,
                                  std::span<const std::byte> pcm) {
     VoiceBlockHeader header{};
@@ -356,7 +342,6 @@ std::vector<std::byte> asr_block(Dialog& g, DialogSession& s,
     return tag_payload(g, relay::kRoleAi, body);
 }
 
-// 上行：空闲麦克风 → 唤醒流（src = wake_src，与 asr_src 分流）。
 std::vector<std::byte> wake_block(Dialog& g, std::span<const std::byte> pcm) {
     VoiceBlockHeader header{};
     header.peer = g.spec.wake_src;
@@ -463,8 +448,6 @@ void barge_in(Dialog& g, DialogSession& s) {
     to_listening(g, s);
 }
 
-// ===== 编排：收件分流 =====
-
 void on_data_block(Dialog& g, const Event& ev) {
     auto view = std::any_cast<DataBlockView>(ev.payload);
     const std::span<const std::byte> raw(static_cast<const std::byte*>(view.data), view.len);
@@ -479,7 +462,7 @@ void on_data_block(Dialog& g, const Event& ev) {
         std::memcpy(&header, payload.data(), sizeof header);
         const size_t expected = sizeof(header) + header.pcm_len;
         if (expected == payload.size()) {
-            // v1 本地路单扬声器：多会话共享 05 播放；按 route.spk 分流留待多设备阶段。
+
             const auto pcm = payload.subspan(sizeof(header));
             if (doll::trace::enabled()) {
                 for (auto& [id, session] : g.sessions) {
@@ -502,7 +485,7 @@ void on_data_block(Dialog& g, const Event& ev) {
             write_to_hub(g, out);
         }
     } else {
-        // 空闲（无会话）且唤醒已开：麦克风转 KWS；有会话：转 ASR（未建流则丢弃）。
+
         if (g.sessions.empty() && g.kws != 0) {
             const auto out = wake_block(g, payload);
             if (write_to_hub(g, out)) ++g.wake_seq;
@@ -511,7 +494,7 @@ void on_data_block(Dialog& g, const Event& ev) {
                 (void)id;
                 if (!session.asr_ready || session.asr == 0) continue;
                 const auto out = asr_block(g, session, payload);
-                if (write_to_hub(g, out)) ++session.mic_seq;   // 写成功才推进 seq，丢拍不造跳号
+                if (write_to_hub(g, out)) ++session.mic_seq;
             }
         }
     }
@@ -527,14 +510,14 @@ void on_asr_open_ack(Dialog& g, const Event& ev) {
     DialogSession* s = find_by_task(g, task);
     if (s != nullptr && s->asr == task) {
         s->asr_ready = true;
-        // 建流完成才起空闲钟：真机模型加载慢（可达分钟级）不应被判空闲超时。
+
         arm_idle(g, *s);
     }
 }
 
 void on_wake_hit(Dialog& g, const Event& ev) {
     const auto& hit = std::any_cast<const WakeHit&>(ev.payload);
-    if (!g.kws_ready || !g.sessions.empty()) return;   // 会话内不再唤醒
+    if (!g.kws_ready || !g.sessions.empty()) return;
     const SessionId id = begin_locked(g, g.spec.wake_route);
     if (id != 0 && doll::trace::enabled())
         doll::trace::markf("dlg", "wake_hit", doll::trace::now_ns(), hit.t_ns,
@@ -644,8 +627,8 @@ void on_tts_done(Dialog& g, const Event& ev) {
 
 void on_ai_error(Dialog& g, const Event& ev) {
     const auto& error = std::any_cast<const AiErrorInfo&>(ev.payload);
-    if (error.task == 0) return;   // 建单失败：门面返回 0 的路径已处置
-    if (g.kws != 0 && error.task == g.kws) {   // 唤醒流故障：关唤醒，保留显式会话能力
+    if (error.task == 0) return;
+    if (g.kws != 0 && error.task == g.kws) {
         g.kws = 0;
         g.kws_ready = false;
         doll::log::markf("dlg", "wake_disabled", "task=%llu err=%d",
@@ -757,7 +740,7 @@ void on_peer_down(Dialog& g) {
     g.sessions.clear();
 }
 
-}  // namespace
+}
 
 Dialog::Dialog(Dispatcher& dispatcher, Timer& timer_, Ipc& ipc_, DialogSpec spec_, PipeId events_)
     : events(events_), d(dispatcher), timer(timer_), ipc(ipc_), spec(std::move(spec_)) {
@@ -832,11 +815,9 @@ void end_internal(Dialog& g, SessionId id, int32_t why) {
     g.table().erase(id);
 }
 
-}  // namespace
+}
 
 void DialogDeleter::operator()(Dialog* p) const { delete p; }
-
-// ===== 门面 =====
 
 DialogPtr create(Dispatcher& d, Timer& t, Ipc& ipc, const DialogSpec& spec, PipeId events) {
     DialogSpec normalized = spec;
@@ -892,7 +873,7 @@ SessionId begin_locked(Dialog& g, const Route& route) {
     DialogSession& stored = g.sessions.at(s.id);
     stored.asr_src = pick_asr_src(g, route.mic, s.id);
     const AsrSpec asr_spec{stored.asr_src, route.fmt, kSegVad, "zh"};
-    stored.asr_ready = !ai::is_client(*g.ai);   // 进程内本体建流是同步的；桩等 502
+    stored.asr_ready = !ai::is_client(*g.ai);
     stored.asr = ai::asr_open(*g.ai, asr_spec, g.inbox);
     if (stored.asr == 0) {
         stored.state = kDlgIdle;
@@ -901,13 +882,12 @@ SessionId begin_locked(Dialog& g, const Route& route) {
         return 0;
     }
     emit_state(g, stored);
-    // 桩模式等 502 建流回执再起空闲钟（真机模型加载慢，就绪前不计空闲）；
-    // 进程内本体建流是同步的，直接起钟。
+
     if (stored.asr_ready) arm_idle(g, stored);
     return s.id;
 }
 
-}  // namespace
+}
 
 SessionId begin(Dialog& g, const Route& route) {
     std::lock_guard lk(g.mu);
@@ -929,7 +909,7 @@ bool start_wake(Dialog& g) {
     spec.score = g.spec.wake_score;
     spec.cooldown_ms = g.spec.wake_cooldown_ms;
     g.kws = ai::kws_open(*g.ai, spec, g.inbox);
-    if (!ai::is_client(*g.ai)) g.kws_ready = true;   // 进程内本体同步建流
+    if (!ai::is_client(*g.ai)) g.kws_ready = true;
     return g.kws != 0;
 }
 
@@ -940,8 +920,6 @@ void end(Dialog& g, SessionId id, int32_t why) {
 }
 
 void stop(Dialog& g) { g.shutdown(); }
-
-// ===== 白盒观测 =====
 
 std::optional<DialogInfo> info(Dialog& g, SessionId id) {
     std::lock_guard lk(g.mu);
@@ -980,4 +958,4 @@ uint64_t playback_acks(Dialog& g) { return g.playback_acks.load(std::memory_orde
 
 void set_tag_out(Dialog& g, bool enabled) { g.tag_out = enabled; }
 
-}  // namespace dlg
+}

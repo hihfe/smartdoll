@@ -1,7 +1,3 @@
-// 06 机制测（01 事件循环 + 02 环回 + 04 定时 + 06 门面全真跑，ASR/TTS/LLM 三引擎换 mock）：
-// ASR 切句/丢块/取消/失败、LLM 流式/首增量超时/断连/坏流/取消、TTS 出块/取消/失败、
-// 同引擎串行与 64 流 × 1000 拍并发对账、stop 在飞任务 kBroken 结案。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <unistd.h>
@@ -37,7 +33,7 @@ constexpr auto kWait = std::chrono::milliseconds(3000);
 constexpr auto kStressWait = std::chrono::milliseconds(20000);
 constexpr uint32_t kStreamCount = 64;
 constexpr uint32_t kBlocksPerStream = 1000;
-constexpr size_t kStressBlockSamples = 8;   // 8 × 2B = 16B/拍；1000 拍恰为整句上限
+constexpr size_t kStressBlockSamples = 8;
 
 VoiceMeta meta_for(uint32_t sequence, bool is_final) {
     VoiceMeta meta{};
@@ -133,7 +129,7 @@ struct MockTts : TtsEngine {
 
 struct MockKws : KwsEngine {
     std::atomic<int> calls{0};
-    std::atomic<int> trigger_at{1};   // 第 N 次 accept 起触发
+    std::atomic<int> trigger_at{1};
     std::atomic<int> err{0};
     std::atomic<int> resets{0};
     std::string keyword = "小希";
@@ -175,7 +171,7 @@ struct AiHarness {
         if (with_asr) deps.asr = asr;
         if (with_tts) deps.tts = tts;
         if (with_kws) deps.kws = kws;
-        deps.llm_endpoint.addr = "test";   // 非空 + net=nullptr = 事件注入模式
+        deps.llm_endpoint.addr = "test";
         deps.data_peer = with_data_peer ? peer : 0;
         ai = ai::create(*f.d, *t, *ip, std::move(deps));
         llm.d = f.d.get();
@@ -184,7 +180,7 @@ struct AiHarness {
 
     ~AiHarness() {
         ai::stop(*ai);
-        tts->gate.store(true);   // 放行可能还在 gate 上的 mock TTS
+        tts->gate.store(true);
         ai.reset();
         ipc::stop(*ip);
         ::unlink(path.c_str());
@@ -215,7 +211,6 @@ TtsSpec make_tts_spec(uint32_t route) {
     return TtsSpec{route, AudioFormat{16000, 1, 16, 4}, "default"};
 }
 
-// 长块回归：40s 单声道 16bit ≈ 1.28MB，超过 1MiB 环容量，必须靠背压写满。
 constexpr uint32_t kLongTtsSeconds = 40;
 constexpr uint32_t kLongTtsRate = 16000;
 constexpr uint32_t kLongTtsPeriodFrames = 1600;
@@ -225,7 +220,6 @@ TtsSpec make_long_tts_spec(uint32_t route) {
     return TtsSpec{route, AudioFormat{kLongTtsRate, 1, 16, kLongTtsPeriodFrames}, "default"};
 }
 
-// 拉取态读者：TTS 写环期间持续取块并归还，模拟 05 播放线程，验证环满时不会丢块。
 struct TtsDrainer {
     AiHarness& h;
     std::atomic<bool> stop{false};
@@ -234,7 +228,7 @@ struct TtsDrainer {
     std::thread thread;
 
     explicit TtsDrainer(AiHarness& harness) : h(harness) {
-        (void)ipc::take_data(*h.ip, h.peer, 0);   // 先转拉取态，块只经 take_data 交付
+        (void)ipc::take_data(*h.ip, h.peer, 0);
         thread = std::thread([this] { drain(); });
     }
     ~TtsDrainer() {
@@ -298,7 +292,7 @@ std::vector<PcmBlock> pcm_blocks_of(AiHarness& h) {
     return out;
 }
 
-}  // namespace
+}
 
 TEST_CASE("06：上游切句两句话各产一次边界与一次 AsrFinal（seg_seq 0/1）", "[06][mech]") {
     struct Fx {
@@ -405,7 +399,7 @@ TEST_CASE("06：入流 sequence 跳号报 kLost，整句作废不产 AsrFinal", 
     };
     auto run_feed_with_gap = [](Fx& fx) {
         fx.h->feed(7, 0, false);
-        fx.h->feed(7, 2, true);   // seq 1 被丢
+        fx.h->feed(7, 2, true);
         fx.got_error = wait_until([&] { return fx.h->box.count(kTypeAiError) == 1; }, kWait);
         if (auto ev = fx.h->find(kTypeAiError))
             fx.error = std::any_cast<AiErrorInfo>(ev->payload);
@@ -1268,7 +1262,7 @@ TEST_CASE("06：TTS 引擎原生 8k 输出归一化为目标 16k", "[06][mech]")
         fx->h = std::make_unique<AiHarness>();
         fx->h->tts->native = AudioFormat{8000, 1, 16, 0};
         fx->h->tts->block_count.store(1);
-        fx->h->tts->block_bytes.store(8);   // 4 帧 @8k
+        fx->h->tts->block_bytes.store(8);
         return fx;
     };
     auto run_collect = [](Fx& fx) {
@@ -1287,7 +1281,7 @@ TEST_CASE("06：TTS 引擎原生 8k 输出归一化为目标 16k", "[06][mech]")
         REQUIRE(fx.blocks[0].header.meta.sample_rate == 16000);
         REQUIRE(fx.blocks[0].header.meta.sequence == 0);
         REQUIRE(fx.blocks[0].header.meta.is_final == 1);
-        REQUIRE(fx.blocks[0].header.pcm_len == 16);   // 4 帧 @8k -> 8 帧 @16k
+        REQUIRE(fx.blocks[0].header.pcm_len == 16);
         REQUIRE(fx.blocks[0].payload.size() == 16);
     };
 
@@ -1299,7 +1293,7 @@ TEST_CASE("06：TTS 引擎原生 8k 输出归一化为目标 16k", "[06][mech]")
 TEST_CASE("06：TTS 输出按 period_frames 重切块", "[06][mech]") {
     struct Fx {
         std::unique_ptr<AiHarness> h;
-        TtsSpec spec{7, AudioFormat{16000, 1, 16, 4}, ""};   // 4 帧 = 8 字节
+        TtsSpec spec{7, AudioFormat{16000, 1, 16, 4}, ""};
         TaskId task = 0;
         bool done_seen = false;
         std::vector<PcmBlock> blocks;
@@ -1310,7 +1304,7 @@ TEST_CASE("06：TTS 输出按 period_frames 重切块", "[06][mech]") {
         fx->h = std::make_unique<AiHarness>();
         fx->h->tts->native = AudioFormat{16000, 1, 16, 0};
         fx->h->tts->block_count.store(1);
-        fx->h->tts->block_bytes.store(16);   // 8 帧 @16k -> 2 拍
+        fx->h->tts->block_bytes.store(16);
         return fx;
     };
     auto run_collect = [](Fx& fx) {
@@ -1589,7 +1583,7 @@ TEST_CASE("06：排队中的 ASR 任务取消后不再推理", "[06][mech]") {
         REQUIRE(fx.cancelled);
         REQUIRE(fx.got_two_finals);
         REQUIRE(fx.finals == 2);
-        REQUIRE(fx.calls == 2);   // 排队单被取消后没有进引擎
+        REQUIRE(fx.calls == 2);
         REQUIRE(fx.streams == 2);
         REQUIRE(fx.late == 0);
     };
@@ -1743,7 +1737,7 @@ TEST_CASE("06：KWS 命中投 515，冷却内抑制重复，冷却后可再触�
         REQUIRE(fx.info.has_value());
         REQUIRE(fx.info->blocks == 3u);
         REQUIRE(fx.info->hits == 2u);
-        REQUIRE(fx.h->kws->resets.load() == 3);   // 命中（含被冷却压掉的）后都清解码态
+        REQUIRE(fx.h->kws->resets.load() == 3);
     };
 
     auto fx = build_kws();
@@ -1828,7 +1822,7 @@ TEST_CASE("06：ASR 流不得复用唤醒流 src（后开者拒单）", "[06][me
         REQUIRE(fx.error.has_value());
         REQUIRE(std::any_cast<AiErrorInfo>(fx.error->payload).err ==
                 int32_t(AiErr::kRejected));
-        REQUIRE(fx.streams == 0u);   // 拒单不留下 ASR 流（否则永远收不到块）
+        REQUIRE(fx.streams == 0u);
     };
 
     auto fx = build_with_kws();

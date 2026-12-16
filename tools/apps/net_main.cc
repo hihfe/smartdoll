@@ -1,6 +1,3 @@
-// ===== net_main.cc：03 网络子进程入口（HTTP 客户端 + 可选 mock SSE） =====
-// 装配：01+02+04 → net::create → serve → join hub（role=net）→ 事件循环。
-// --mock：不建 TCP；对 send_http 回脚本 SSE，供 --engine mock / 无 LLM URL 的 e2e 使用。
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,7 +52,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
     return !opt.sock.empty();
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     Options opt;
@@ -77,7 +74,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "doll-net: join hub failed (%s)\n", opt.sock.c_str());
         return 1;
     }
-    net::bind_hub(*net, hub);   // 终端语音回程的 02 数据面对端
+    net::bind_hub(*net, hub);
 
     PipeId terminal_events = kNoPipe;
     if (opt.listen_port != 0) {
@@ -86,7 +83,7 @@ int main(int argc, char** argv) {
             if (!body) return;
             auto envelope = nlohmann::json::parse(*body, nullptr, false);
             if (envelope.is_discarded()) return;
-            envelope["dst"] = "dialog";   // 终端 201/202/203 经 hub 转 M2
+            envelope["dst"] = "dialog";
             IpcMessage message{};
             message.body = envelope.dump();
             ipc::notify(*ipc, hub, std::move(message));

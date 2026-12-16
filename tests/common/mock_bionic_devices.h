@@ -1,8 +1,5 @@
 #pragma once
 
-// tests/common：07 仿生五服务的具体设备假壳（一期 mock，不依赖硬件）。
-// 型号按 doc/bom.md：MPR121 触摸（0x5B，事件型）、DRV2605L 振动（0x5A，事务型），
-// 体温/加热/呼吸/动作按事务型占位地址；每个壳独立，测试可分别驱动/观察。
 #include <memory>
 
 #include "bio.h"
@@ -31,7 +28,6 @@ struct MockBionicDevices {
         return txio::attach(io, spec, events, fake_factory(shell));
     }
 
-    // 挂六台设备并回填服务绑定；events 收 05 的 403（设备死）。
     BioDevices attach_all(TxnIo& io, PipeId events) {
         BioDevices devices{};
         devices.touch  = attach(touch, touch_spec(), io, events);
@@ -44,4 +40,4 @@ struct MockBionicDevices {
     }
 };
 
-}  // namespace doll::test
+}

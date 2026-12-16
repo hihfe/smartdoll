@@ -1,6 +1,3 @@
-// 06 AI 域实现：语音前端归一化/切句、LLM 报文组装与流解析、TTS 出块、任务账本与编排。
-// 引擎全部经 ai.h 注入缝（一期 mock，真机 sherpa-onnx / 03 文本流后补）。
-// 机械动作走 with（live / 分流表），业务住自由函数；类只做资源聚合体。
 #include "ai_internal.h"
 #include "log.h"
 
@@ -22,7 +19,7 @@
 
 namespace ai {
 
-void on_ai_event(Ai&, const Event&);   // inbox 消费者（类构造函数登记，定义在下方）
+void on_ai_event(Ai&, const Event&);
 
 namespace {
 
@@ -60,7 +57,6 @@ bool is_json_envelope(std::string_view text) {
     return text.find('"') != std::string_view::npos;
 }
 
-// UTF-8 解码：成功时 i 指向下一码点；非法序列返回 false 并至少前进 1 字节。
 bool decode_utf8(std::string_view text, size_t& i, uint32_t& cp) {
     const size_t start = i;
     const auto byte = [&](size_t at) { return static_cast<unsigned char>(text[at]); };
@@ -112,17 +108,16 @@ bool is_tts_space(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0xA0 || cp == 0x3000;
 }
 
-// 只保留中文 TTS（VITS）能稳定处理的字符；emoji/符号会让 sherpa 直接合成失败。
 bool is_tts_speakable(uint32_t cp) {
-    if (cp >= 0x20 && cp <= 0x7E) return true;                     // ASCII 可打印
-    if (cp >= 0x00C0 && cp <= 0x024F) return true;                  // 拉丁扩展
-    if (cp >= 0x2000 && cp <= 0x206F) return true;                  // 通用标点
-    if (cp >= 0x3000 && cp <= 0x303F) return true;                  // 中日韩标点
-    if (cp >= 0x3040 && cp <= 0x30FF) return true;                  // 假名
-    if (cp >= 0x3400 && cp <= 0x4DBF) return true;                  // CJK 扩展 A
-    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;                  // CJK 基本区
-    if (cp >= 0xF900 && cp <= 0xFAFF) return true;                  // CJK 兼容
-    if (cp >= 0xFF00 && cp <= 0xFFEF) return true;                  // 全角字符
+    if (cp >= 0x20 && cp <= 0x7E) return true;
+    if (cp >= 0x00C0 && cp <= 0x024F) return true;
+    if (cp >= 0x2000 && cp <= 0x206F) return true;
+    if (cp >= 0x3000 && cp <= 0x303F) return true;
+    if (cp >= 0x3040 && cp <= 0x30FF) return true;
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
+    if (cp >= 0xFF00 && cp <= 0xFFEF) return true;
     return false;
 }
 
@@ -196,9 +191,7 @@ bool json_value_is_null(std::string_view obj, std::string_view key) {
     return obj.substr(pos, 4) == "null";
 }
 
-}  // namespace
-
-// ===== TaskTable =====
+}
 
 TaskId TaskTable::add(uint8_t kind, PipeId events, uint32_t tag, PeerId peer) {
     return add_with_id(0, kind, events, tag, peer);
@@ -213,7 +206,7 @@ TaskId TaskTable::add_with_id(TaskId hint, uint8_t kind, PipeId events, uint32_t
     entry.peer = peer;
     entry.tag = tag;
     std::lock_guard lk(mu_);
-    if (hint != 0 && rows_.contains(hint)) return 0;   // 客户端 hint 冲突：拒单
+    if (hint != 0 && rows_.contains(hint)) return 0;
     rows_.emplace(entry.id, entry);
     return entry.id;
 }
@@ -284,8 +277,6 @@ uint64_t TaskTable::late_drops() const { return late_.load(std::memory_order_rel
 
 void TaskTable::note_late() { late_.fetch_add(1, std::memory_order_relaxed); }
 
-// ===== 纯函数：语音前端 =====
-
 std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte> pcm,
                                                       const VoiceMeta& meta,
                                                       const AudioFormat& target) {
@@ -347,7 +338,7 @@ std::expected<std::vector<uint8_t>, int32_t> normalize(std::span<const std::byte
 }
 
 std::vector<uint8_t> enhance(std::span<const uint8_t> pcm) {
-    return std::vector<uint8_t>(pcm.begin(), pcm.end());   // AEC/AGC/降噪桩位：一期恒等
+    return std::vector<uint8_t>(pcm.begin(), pcm.end());
 }
 
 std::string sanitize_tts_text(std::string_view text) {
@@ -358,7 +349,7 @@ std::string sanitize_tts_text(std::string_view text) {
     while (i < text.size()) {
         const size_t start = i;
         uint32_t cp = 0;
-        if (!decode_utf8(text, i, cp)) continue;   // 非法字节：跳过
+        if (!decode_utf8(text, i, cp)) continue;
         if (is_tts_space(cp)) {
             if (!out.empty()) pending_space = true;
             continue;
@@ -392,7 +383,7 @@ uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_fi
 
     if (state.spec.seg_mode == kSegUpstream) {
         if (!pcm16.empty() && state.seg_buf.size() + pcm16.size() > kSegMaxPcmBytes)
-            return 3;   // 本拍不入缓冲：编排层切句并报 kTooLong
+            return 3;
         state.seg_buf.insert(state.seg_buf.end(), pcm16.begin(), pcm16.end());
         if (!state.in_speech) {
             state.in_speech = true;
@@ -412,7 +403,7 @@ uint32_t vad_step(SpeechState& state, std::span<const uint8_t> pcm16, bool is_fi
     }
 
     const bool voiced = seg_is_voiced(pcm16, state.energy_threshold);
-    if (!state.in_speech && !voiced) return 0;   // 句前静音不入缓冲
+    if (!state.in_speech && !voiced) return 0;
     if (!pcm16.empty() && state.seg_buf.size() + pcm16.size() > kSegMaxPcmBytes)
         return 3;
     state.seg_buf.insert(state.seg_buf.end(), pcm16.begin(), pcm16.end());
@@ -452,8 +443,6 @@ bool accept_sequence(SpeechState& state, uint64_t sequence) {
     return true;
 }
 
-// ===== 纯函数：LLM 适配 =====
-
 std::expected<std::string, int32_t> encode_llm_request(const LlmRequest& request, uint8_t dialect,
                                                        std::string_view model) {
     const std::string_view messages = trim_view(request.messages);
@@ -461,7 +450,7 @@ std::expected<std::string, int32_t> encode_llm_request(const LlmRequest& request
         request.options.empty() ? std::string_view("{}") : trim_view(request.options);
     if (!is_json_envelope(messages) || !is_json_envelope(options))
         return std::unexpected(error_code(int32_t(AiErr::kBadStream)));
-    (void)dialect;   // 一期只有 OpenAI 形；多方言 = 新增一个纯函数分支（契约不变）
+    (void)dialect;
     const auto parsed_messages = nlohmann::json::parse(messages, nullptr, false);
     const auto parsed_options = nlohmann::json::parse(options, nullptr, false);
     if (parsed_messages.is_discarded() || parsed_options.is_discarded())
@@ -516,7 +505,7 @@ std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState& st
         state.acc.erase(0, newline + 1);
         std::string_view view = trim_view(line);
         if (view.empty() || view.front() == ':') continue;
-        if (!view.starts_with("data:")) continue;   // SSE event/id 行不产增量
+        if (!view.starts_with("data:")) continue;
         view.remove_prefix(5);
         view = trim_view(view);
         if (view == "[DONE]") {
@@ -530,11 +519,10 @@ std::expected<std::vector<LlmDelta>, int32_t> decode_llm_chunk(LlmParseState& st
         if (const std::string usage = decode_llm_usage(view); !usage.empty())
             state.usage = usage;
         const size_t content_at = view.find("\"content\"");
-        if (content_at == std::string_view::npos) continue;   // usage / finish 行：无增量
+        if (content_at == std::string_view::npos) continue;
         auto text = extract_json_string(view, "content");
         if (!text) {
-            // 思考型模型先以 content:null 流 reasoning_content；空正文不是坏流，
-            // 跳过继续等后续正文增量。
+
             if (json_value_is_null(view, "content")) continue;
             return std::unexpected(text.error());
         }
@@ -560,7 +548,7 @@ bool feed_done_scan(std::string& tail, std::string_view text) {
         }
         pos = nl + 1;
     }
-    tail.erase(0, pos);   // 只留未换行的半行
+    tail.erase(0, pos);
     return false;
 }
 
@@ -569,8 +557,6 @@ bool is_net_peer_down(std::string_view body) {
     return parsed.is_object() && parsed.value("op", "") == "peer_down" &&
            parsed.value("role", "") == "net";
 }
-
-// ===== 纯函数：TTS 出块 / 事件构造 =====
 
 std::vector<std::byte> pack_tts_block(uint32_t route, VoiceMeta meta,
                                       std::span<const std::byte> pcm) {
@@ -702,11 +688,8 @@ Event make_internal(EventType type, const EventDef& def, PipeId pipe, std::any p
     return ev;
 }
 
-}  // namespace
+}
 
-// ===== 资源聚合体 =====
-
-// 同引擎 FIFO 闸门：票号在提交点发放，线程按票号依次进引擎（防推理交错且保序）。
 struct EngineGate {
     std::mutex mu;
     std::condition_variable cv;
@@ -730,7 +713,7 @@ struct EngineGate {
     }
 };
 
-void deliver(Ai&, PeerId target_peer, PipeId event_pipe, const Event&);   // 本地事件 / 远程 notify
+void deliver(Ai&, PeerId target_peer, PipeId event_pipe, const Event&);
 
 class Ai {
 public:
@@ -751,7 +734,7 @@ public:
     ~Ai() {
         shutdown();
         wait_runs();
-        deps.asr.reset();   // 代跑归零后才拆引擎：在飞任务不再可能解引用
+        deps.asr.reset();
         deps.tts.reset();
         deps.kws.reset();
         if (inbox != kNoPipe) disp::close_pipe(d, inbox);
@@ -835,7 +818,7 @@ public:
     Timer&      timer;
     Ipc&        ipc;
     AiDeps      deps;
-    std::unique_ptr<ClientState> client;   // 非空 = 客户端半边
+    std::unique_ptr<ClientState> client;
     std::atomic<bool> live{true};
     std::atomic<bool> rpc_ready{false};
     TaskTable   tasks;
@@ -849,13 +832,13 @@ public:
     std::mutex llm_mu;
     std::map<TaskId, LlmParseState> llm_parses;
 
-    std::mutex asr_mu;      // 同引擎串行（防推理交错）
+    std::mutex asr_mu;
     std::mutex tts_mu;
-    std::mutex kws_mu;      // 单解码流：唤醒推理串行
+    std::mutex kws_mu;
     EngineGate asr_gate;
     EngineGate tts_gate;
     ConnId     llm_conn = 0;
-    std::string llm_last_body;   // 白盒观测：最近一次组装出的请求体
+    std::string llm_last_body;
     std::atomic<uint64_t> write_drops{0};
     std::atomic<uint64_t> notify_encode_drops{0};
     std::atomic<uint64_t> data_drops{0};
@@ -909,12 +892,12 @@ struct GateGuard {
     }
 };
 
-}  // namespace
+}
 
 void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
              std::vector<uint8_t> pcm, AudioFormat fmt) {
     GateGuard guard{ai.deps.asr ? &ai.asr_gate : nullptr, ticket};
-    if (!ai.tasks.has(task)) return;   // 排队期间被取消：不再白烧一次推理
+    if (!ai.tasks.has(task)) return;
     AsrRunDone done{task, seg_seq, 0, {}, 0.0f};
     if (!ai.deps.asr) {
         done.err = int32_t(AiErr::kEngine);
@@ -933,11 +916,8 @@ void run_asr(Ai& ai, TaskId task, uint32_t seg_seq, uint64_t ticket,
 }
 
 constexpr auto     kTtsWriteRetry  = std::chrono::milliseconds(1);
-constexpr uint64_t kTtsWriteWaitNs = 5'000'000'000ull;   // 单帧等空位上限；到期计一次丢块并按超时收口
+constexpr uint64_t kTtsWriteWaitNs = 5'000'000'000ull;
 
-// 环满时按背压重试：消费者（hub→dialog→05）继续取块后自动继续；
-// stop/取消/超时立即收口，避免 TTS 代跑线程无限阻塞。
-// 三种终止原因要分开：无对端/取消 = 静默丢块（mock 或收尾），超时 = 失败（缺块即残句）。
 enum class TtsWrite : uint8_t { kOk, kNoPeer, kCancelled, kTimeout };
 
 TtsWrite write_tts_frame(Ai& ai, TaskId task, std::span<const std::byte> frame) {
@@ -971,7 +951,7 @@ void write_tts_chunks(Ai& ai, TaskId task, const TtsSpec& spec, const AudioForma
         if (written != TtsWrite::kOk) {
             ai.write_drops.fetch_add(1, std::memory_order_relaxed);
             if (written == TtsWrite::kTimeout)
-                error = int32_t(AiErr::kEngine);   // 环满超时：缺块即残句，按 TTS 失败收口
+                error = int32_t(AiErr::kEngine);
             return;
         }
     }
@@ -979,7 +959,7 @@ void write_tts_chunks(Ai& ai, TaskId task, const TtsSpec& spec, const AudioForma
 
 void run_tts(Ai& ai, TaskId task, uint64_t ticket, std::string text, TtsSpec spec) {
     GateGuard guard{ai.deps.tts ? &ai.tts_gate : nullptr, ticket};
-    if (!ai.tasks.has(task)) return;   // 排队期间被取消：不再白烧一次合成
+    if (!ai.tasks.has(task)) return;
     const uint64_t drops_before = ai.write_drops.load(std::memory_order_relaxed);
     int32_t error = 0;
     if (!ai.deps.tts) {
@@ -1084,8 +1064,6 @@ struct WakeFrameResult {
     int32_t  error = 0;
 };
 
-// 锁内（调用方持 wakes_mu）：归一化 + 逐拍推理 + 冷却判定；只产出结果，不投递。
-// pre-roll 若要做，在返回 hit 前把环形缓冲回放进 ASR 流，仍只改这一处。
 std::optional<WakeFrameResult> feed_wake_locked(Ai& ai, uint32_t src, const VoiceMeta& meta,
                                                 std::span<const std::byte> pcm) {
     const auto it = ai.wakes.find(src);
@@ -1129,7 +1107,6 @@ std::optional<WakeFrameResult> feed_wake_locked(Ai& ai, uint32_t src, const Voic
     return result;
 }
 
-// 锁外：按结果投递 515 / 错误，并收口故障唤醒流。
 void deliver_wake_result(Ai& ai, const WakeFrameResult& result) {
     if (result.error != 0) {
         ai.erase_wake_by_task(result.task);
@@ -1329,7 +1306,7 @@ void finish_llm_task(Ai& ai, TaskId task, int32_t status, std::string usage) {
 void on_net_http_head(Ai& ai, const Event& ev) {
     const auto& head = std::any_cast<const HttpHead&>(ev.payload);
     if (head.conn != ai.llm_conn) return;
-    if (head.status >= 200 && head.status < 300) return;   // 2xx：等正文/收尾
+    if (head.status >= 200 && head.status < 300) return;
     const auto entry = find_active_llm_task(ai);
     if (!entry) {
         ai.tasks.note_late();
@@ -1382,7 +1359,7 @@ void on_net_down(Ai& ai, const Event& ev) {
     const auto& info = std::any_cast<const NetConnInfo&>(ev.payload);
     if (info.conn != ai.llm_conn) return;
     const auto entry = find_active_llm_task(ai);
-    if (!entry) return;   // 空闲断连：忽略
+    if (!entry) return;
     finish_llm_task(ai, entry->id, ai_err_of_net(info.why), "");
 }
 
@@ -1400,7 +1377,7 @@ void on_llm_fst_timer(Ai& ai, TaskId task) {
 
 void start_failure(Ai& ai, PeerId peer, PipeId pipe, TaskId task, int32_t err,
                    const char* what) {
-    if (peer != 0) return;   // RPC 调用方由响应 ok=false 统一回错，避免双报
+    if (peer != 0) return;
     deliver(ai, 0, pipe, make_ai_error_event(task, err, what, pipe, clock_ns()));
 }
 
@@ -1414,7 +1391,7 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
         }
         const TaskId task = ai.tasks.add_with_id(hint, kTaskAsr, event_pipe, spec.src,
                                                  remote_peer);
-        if (task == 0) {           // hint 冲突：不登记流
+        if (task == 0) {
             start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
                           "task hint busy");
             return 0;
@@ -1422,7 +1399,7 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
         bool inserted = false;
         bool wake_busy = false;
         {
-            std::lock_guard wlk(ai.wakes_mu);   // 与 start_kws 同序：先 wakes 后 streams，不嵌套
+            std::lock_guard wlk(ai.wakes_mu);
             wake_busy = ai.wakes.contains(spec.src);
         }
         if (!wake_busy) {
@@ -1448,7 +1425,7 @@ TaskId start_asr(Ai& ai, const AsrSpec& spec, PipeId event_pipe, PeerId remote_p
                 inserted = ai.streams.emplace(spec.src, std::move(state)).second;
             }
         }
-        if (!inserted) {          // 并发同 src：后来者回滚账本，保持一 src 一单
+        if (!inserted) {
             ai.tasks.take(task);
             start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kRejected),
                           "src busy");
@@ -1468,7 +1445,7 @@ TaskId start_kws(Ai& ai, const KwsSpec& spec, PipeId event_pipe, PeerId remote_p
         }
         const TaskId task = ai.tasks.add_with_id(hint, kTaskKws, event_pipe, spec.src,
                                                  remote_peer);
-        if (task == 0) {           // hint 冲突：不登记流
+        if (task == 0) {
             start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
                           "task hint busy");
             return 0;
@@ -1476,7 +1453,7 @@ TaskId start_kws(Ai& ai, const KwsSpec& spec, PipeId event_pipe, PeerId remote_p
         bool inserted = false;
         {
             std::lock_guard lk(ai.wakes_mu);
-            // 单唤醒流：KwsEngine 只有一个在线解码流；后到者拒绝。src 不得与 ASR 流复用。
+
             bool src_busy = false;
             {
                 std::lock_guard slk(ai.streams_mu);
@@ -1492,7 +1469,7 @@ TaskId start_kws(Ai& ai, const KwsSpec& spec, PipeId event_pipe, PeerId remote_p
                 inserted = ai.wakes.emplace(spec.src, std::move(state)).second;
             }
         }
-        if (!inserted) {           // 并发/重复唤醒流：回滚账本
+        if (!inserted) {
             ai.tasks.take(task);
             start_failure(ai, remote_peer, event_pipe, task, int32_t(AiErr::kRejected),
                           "wake stream busy");
@@ -1524,7 +1501,7 @@ void rollback_llm_task(Ai& ai, TaskId task) {
 
 bool begin_llm_send(Ai& ai, TaskId task, std::string body, PeerId remote_peer,
                     PipeId event_pipe) {
-    if (!ai.deps.net) {          // 测试事件注入模式
+    if (!ai.deps.net) {
         ai.llm_conn = 1;
         return true;
     }
@@ -1551,7 +1528,7 @@ TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId re
                           "llm unavailable");
             return 0;
         }
-        // 单发约束：一期只允许一个在飞 LLM；后来者拒绝，先到者不受影响。
+
         if (ai.tasks.has_kind(kTaskLlm)) {
             start_failure(ai, remote_peer, event_pipe, hint, int32_t(AiErr::kRejected),
                           "llm busy");
@@ -1573,7 +1550,7 @@ TaskId start_llm(Ai& ai, const LlmRequest& request, PipeId event_pipe, PeerId re
             std::lock_guard lk(ai.llm_mu);
             ai.llm_parses[task] = LlmParseState{};
         }
-        // 先挂超时再发：测试注入/快速对端可能在 send 内就回流首增量。
+
         if (timeout_ns != 0) {
             const TimerHandle handle = tmr::after(
                 ai.timer, timeout_ns,
@@ -1667,7 +1644,7 @@ void on_rpc(Ai& ai, const Event& ev) {
                 outcome.succeeded ? encode_rpc_ok(outcome.task) : encode_rpc_fail());
 }
 
-}  // namespace
+}
 
 void on_ai_event(Ai& ai, const Event& ev) {
     with(ev, {
@@ -1699,8 +1676,6 @@ void on_ai_event(Ai& ai, const Event& ev) {
     });
 }
 
-// ===== 门面 =====
-
 AiPtr create(Dispatcher& d, Timer& t, Ipc& ipc, AiDeps deps) {
     return AiPtr(new Ai(d, t, ipc, std::move(deps)));
 }
@@ -1715,7 +1690,7 @@ void stop(Ai& ai) { ai.shutdown(); }
 AiPtr open_client(Dispatcher& d, Timer& t, Ipc& ipc, PipeId app_events) {
     auto state = std::make_unique<ClientState>();
     state->app_events = app_events;
-    // 客户端任务号在服务端自增号段之外，再掺一个随机前缀避免多客户端撞号。
+
     const uint64_t prefix = uint64_t(std::random_device{}()) << 16;
     state->next_task.store((1ull << 63) | prefix | 1ull, std::memory_order_relaxed);
     return make_client_ai(d, t, ipc, std::move(state));
@@ -1731,7 +1706,7 @@ TaskId asr_open(Ai& ai, const AsrSpec& spec, PipeId events) {
     if (client_of(ai)) {
         const TaskId task = client_next_task(ai);
         if (task == 0) return 0;
-        // 建流 RPC 超时：真机模型加载慢（可达分钟级）时由 env 放大（默认 60s）。
+
         uint64_t timeout_ns = 60'000'000'000ull;
         if (const char* env = std::getenv("DOLL_AI_RPC_TIMEOUT_MS")) {
             const auto ms = std::strtoull(env, nullptr, 10);
@@ -1749,7 +1724,7 @@ TaskId kws_open(Ai& ai, const KwsSpec& spec, PipeId events) {
     if (client_of(ai)) {
         const TaskId task = client_next_task(ai);
         if (task == 0) return 0;
-        // 建流 RPC 超时：KWS 模型首次装载可能较慢，与 asr_open 同口径。
+
         uint64_t timeout_ns = 60'000'000'000ull;
         if (const char* env = std::getenv("DOLL_AI_RPC_TIMEOUT_MS")) {
             const auto ms = std::strtoull(env, nullptr, 10);
@@ -1812,8 +1787,6 @@ bool cancel(Ai& ai, TaskId task) {
     });
 }
 
-// ===== 白盒观测口 =====
-
 std::optional<SpeechInfo> speech_info(Ai& ai, uint32_t src) {
     std::lock_guard lk(ai.streams_mu);
     const auto it = ai.streams.find(src);
@@ -1867,4 +1840,4 @@ void feed_audio(Ai& ai, uint32_t src, const VoiceMeta& meta, std::span<const std
                                    std::move(feed)));
 }
 
-}  // namespace ai
+}

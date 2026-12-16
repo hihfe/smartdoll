@@ -1,7 +1,3 @@
-// 02 跨进程数据面机制测：父进程建环，fork 后子进程 adopt 继承的 fd；
-// 验证父写子读、子写父读、DataReady 零拷贝、take_data 优先 rx 环、seq 跳号 DataLost、断连收尾。
-// fork 编排在 Act 内完成；子进程不跑 Catch2 断言，用退出码回报结果，父进程统一断言。
-// 全部用例为 Arrange-Act-Assert 三段式，每段一个具名函数（规范见 doc/testing.md）。
 #include <catch2/catch_test_macros.hpp>
 
 #include <sys/wait.h>
@@ -25,11 +21,10 @@ namespace {
 
 std::atomic<int> g_sock{0};
 
-constexpr int kWaitMs = 5000;                       // 父/子每步等待上限
-constexpr int kConnectRetryMs = 3000;               // 子进程等父进程 listen 的上限
+constexpr int kWaitMs = 5000;
+constexpr int kConnectRetryMs = 3000;
 constexpr uint64_t kTakeTimeoutNs = 3'000'000'000ull;
 
-// 子进程退出码：父进程据此定位失败步骤（子进程内不做 Catch2 断言）
 enum ChildExit : int {
     kChildOk = 0,
     kChildConnectFailed = 10,
@@ -121,8 +116,6 @@ bool reap_within(pid_t child, int& status) {
     return exited;
 }
 
-// ===== 子进程侧：connect → adopt/install → 按模式收发 =====
-
 int run_child_events(Ipc& ip, EventBox& box, PeerId hub) {
     send_text(ip, hub, "ready");
     if (!wait_data(box)) return kChildNoBlock;
@@ -139,7 +132,7 @@ int run_child_events(Ipc& ip, EventBox& box, PeerId hub) {
 }
 
 int run_child_pull(Ipc& ip, EventBox& box, PeerId hub, ipc::ShmRing&& tx, ipc::ShmRing&& rx) {
-    // 拉取态与事件路按环二选一：rx 不挂读单，父进程先写、子进程再拉
+
     if (ipc::install_ring(ip, hub, ipc::RingDir::kTx, std::move(tx), box.pipe(), false) == 0)
         return kChildInstallFailed;
     if (ipc::install_ring(ip, hub, ipc::RingDir::kRx, std::move(rx), box.pipe(), false) == 0)
@@ -212,8 +205,6 @@ int run_child(ChildMode mode, const std::string& path, int parent_to_child_memfd
     return result;
 }
 
-// ===== 父进程侧：listen → 装环 → 按模式驱动子进程 → 收尾 =====
-
 struct ParentOutcome {
     bool peer_up = false;
     bool rings_installed = false;
@@ -261,7 +252,7 @@ void drive_pull_mode(Ipc& ip, EventBox& box, PeerId child, ParentOutcome& out) {
 void drive_seq_gap_mode(Ipc& ip, EventBox& box, PeerId child, ParentOutcome& out) {
     ipc::write_data(ip, child, bytes_of("block-0"));
     out.saw_ready = out.saw_ready && wait_notify(box, "consumed");
-    ipc::skip_ring_seq(ip, child, 2);                    // 下一 seq 直接跳到 3（丢 1、2）
+    ipc::skip_ring_seq(ip, child, 2);
     ipc::write_data(ip, child, bytes_of("block-3"));
     out.saw_report = wait_until([&] { return find_notify(box, "report:").has_value(); }, ms(kWaitMs));
     out.report = first_report(box);
@@ -327,7 +318,7 @@ XprocOutcome run_xproc(ChildMode mode) {
         const int code = run_child(mode, path, parent_to_child.memfd_fd(),
                                    parent_to_child.wake_fd(), child_to_parent.memfd_fd(),
                                    child_to_parent.wake_fd());
-        ::_exit(code);                                  // 跳过父进程侧对象析构与缓冲
+        ::_exit(code);
     }
     XprocOutcome out;
     out.forked = child > 0;
@@ -341,7 +332,7 @@ XprocOutcome run_xproc(ChildMode mode) {
     return out;
 }
 
-}  // namespace
+}
 
 TEST_CASE("02：fork 继承环——父写子读、子写父读（双向 DataReady + 干净收尾）", "[02][xproc]") {
     struct Fx {

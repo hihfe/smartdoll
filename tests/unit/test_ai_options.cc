@@ -1,4 +1,3 @@
-// doll-ai 启动参数：--asr-type 与 env 的优先级、缺值/未知参数/缺 --sock 的错误路径。
 #include <catch2/catch_test_macros.hpp>
 
 #include <initializer_list>
@@ -17,7 +16,7 @@ std::vector<std::string_view> make_args(std::initializer_list<const char*> items
     return args;
 }
 
-}  // namespace
+}
 
 TEST_CASE("06：--asr-type 覆盖 DOLL_SHERPA_ASR_TYPE", "[06][pure][options]") {
     struct Fx {

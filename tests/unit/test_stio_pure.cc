@@ -1,6 +1,3 @@
-// 05 纯函数单测（白盒：stio_internal.h）：门面生命周期（attach 发号/登记、重复流、detach、
-// start 准入、stop 幂等与 live 拒绝、开壳失败）与 411/412 事件构造。
-// 资源夹具不起事件循环（attach/stop 不依赖循环）；全部用例为 Arrange-Act-Assert 三段式。
 #include <catch2/catch_test_macros.hpp>
 
 #include <any>
@@ -18,7 +15,6 @@ using stio::StreamInfo;
 
 namespace {
 
-// 门面资源夹具：不跑事件循环，只造 01/02/04/05 的 RAII 资源（析构自底向上停）。
 struct StioFixture {
     DispatcherPtr d = disp::create();
     TimerPtr      t = tmr::create(*d);
@@ -43,7 +39,7 @@ PcmFactory fake_factory() {
     };
 }
 
-}  // namespace
+}
 
 TEST_CASE("05：attach 分配递增 id 并登记 events/target", "[05]") {
     struct Fx {
@@ -145,7 +141,7 @@ TEST_CASE("05：detach 摘除流，重复 detach 安全", "[05]") {
         fx.id = stio::attach(*fx.r->io, make_spec(kCapture), 31, 4, factory);
         stio::detach(*fx.r->io, fx.id);
         fx.after_detach = stio::stream_info(*fx.r->io, fx.id);
-        stio::detach(*fx.r->io, fx.id);                 // 重复：应无害
+        stio::detach(*fx.r->io, fx.id);
         fx.after_second_detach = stio::stream_info(*fx.r->io, fx.id);
         fx.count = stio::stream_count(*fx.r->io);
     };
@@ -213,7 +209,7 @@ TEST_CASE("05：stop 后 attach 返 0、start false、detach 无害", "[05]") {
         stio::stop(*fx.r->io);
         fx.reattached = stio::attach(*fx.r->io, make_spec(kCapture), 51, 6, factory);
         fx.started_after_stop = stio::start(*fx.r->io, fx.id);
-        stio::detach(*fx.r->io, fx.id);                 // live 拒绝后的摘除：无害
+        stio::detach(*fx.r->io, fx.id);
         fx.count = stio::stream_count(*fx.r->io);
     };
     auto expect_live_gate_closed = [](const Fx& fx) {
@@ -245,7 +241,7 @@ TEST_CASE("05：stop 幂等，重复 stop 不改变结果", "[05]") {
         const PcmFactory factory = fake_factory();
         fx.id = stio::attach(*fx.r->io, make_spec(kCapture), 61, 7, factory);
         stio::stop(*fx.r->io);
-        stio::stop(*fx.r->io);                          // 第二次：应直接返回
+        stio::stop(*fx.r->io);
         fx.started_after_stop = stio::start(*fx.r->io, fx.id);
         fx.count = stio::stream_count(*fx.r->io);
     };
