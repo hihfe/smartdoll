@@ -4,9 +4,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -35,6 +41,11 @@ constexpr uint32_t kBackpressurePeriodFrames = 2048;
 constexpr size_t   kBackpressureBlockBytes   = 4096;
 constexpr int      kBackpressureFeedCount    = 400;
 
+constexpr size_t   kPartialWriteChunkBytes = 3;
+constexpr auto     kEarlyAckWindow = std::chrono::milliseconds(50);
+// 16kHz/mono/16bit：160 帧 = 10ms = 320B，640B 为 2 个周期的整块 PCM。
+constexpr uint32_t kAlsaPlaybackFrames = 160;
+constexpr size_t   kAlsaPlaybackBytes = 640;
 constexpr int      kStressBlocks       = 2000;
 constexpr uint32_t kStressSeed         = 20261129;
 constexpr uint32_t kStressPeriodFrames = 4;
@@ -102,6 +113,101 @@ std::optional<StreamBlockAck> ack_of(const Event& ev) {
     if (ev.type != kTypeAudioPlayed) return std::nullopt;
     return std::any_cast<StreamBlockAck>(ev.payload);
 }
+
+std::vector<std::byte> read_file_bytes(const std::string& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    std::vector<char> raw((std::istreambuf_iterator<char>(stream)),
+                          std::istreambuf_iterator<char>());
+    std::vector<std::byte> bytes(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) bytes[i] = std::byte(uint8_t(raw[i]));
+    return bytes;
+}
+
+class PartialWritePcmShell final : public PcmShell {
+public:
+    explicit PartialWritePcmShell(size_t max_bytes_per_write)
+        : max_bytes_per_write_(max_bytes_per_write) {}
+
+    void hold_after_first_chunk() {
+        std::lock_guard lk(mu_);
+        hold_after_first_ = true;
+    }
+    bool wait_for_second_write(std::chrono::milliseconds timeout) {
+        std::unique_lock lk(mu_);
+        return cv_.wait_for(lk, timeout, [&] { return waiting_second_; });
+    }
+    void release_writes() {
+        {
+            std::lock_guard lk(mu_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    bool wait(int) override { return true; }
+    int readi(std::span<std::byte>) override { return 0; }
+    int writei(std::span<const std::byte> input) override {
+        std::unique_lock lk(mu_);
+        if (hold_after_first_ && !chunks_.empty() && !released_) {
+            waiting_second_ = true;
+            cv_.notify_all();
+            cv_.wait(lk, [&] { return released_; });
+        }
+        const size_t take = std::min(input.size(), max_bytes_per_write_);
+        chunks_.emplace_back(input.begin(), input.begin() + take);
+        return int(take);
+    }
+    void recover(int) override {}
+
+    size_t write_calls() const {
+        std::lock_guard lk(mu_);
+        return chunks_.size();
+    }
+    std::vector<std::byte> joined() const {
+        std::lock_guard lk(mu_);
+        std::vector<std::byte> out;
+        for (const auto& chunk : chunks_) out.insert(out.end(), chunk.begin(), chunk.end());
+        return out;
+    }
+
+private:
+    size_t max_bytes_per_write_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool hold_after_first_ = false;
+    bool waiting_second_ = false;
+    bool released_ = false;
+    std::vector<std::vector<std::byte>> chunks_;
+};
+
+class ZeroOncePcmShell final : public PcmShell {
+public:
+    bool wait(int) override { return true; }
+    int readi(std::span<std::byte>) override { return 0; }
+    int writei(std::span<const std::byte> input) override {
+        std::lock_guard lk(mu_);
+        ++calls_;
+        if (calls_ == 1) return 0;
+        landed_.assign(input.begin(), input.end());
+        return int(input.size());
+    }
+    void recover(int) override {}
+
+    size_t write_calls() const {
+        std::lock_guard lk(mu_);
+        return calls_;
+    }
+    std::vector<std::byte> landed() const {
+        std::lock_guard lk(mu_);
+        return landed_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    size_t calls_ = 0;
+    std::vector<std::byte> landed_;
+};
 
 }
 
@@ -277,6 +383,210 @@ TEST_CASE("05：播放 writei 落壳并以 411 回执对账 seq", "[05]") {
     auto fx = build_playback_stream();
     run_play_two_blocks(*fx);
     expect_landed_and_acked_in_order(*fx);
+}
+
+TEST_CASE("05：播放壳短写分段续写，整块写完才回 411", "[05]") {
+    struct Fx {
+        std::unique_ptr<StioHarness> h;
+        std::shared_ptr<PartialWritePcmShell> shell;
+        DeviceId id = 0;
+        std::vector<std::byte> block;
+        bool started = false;
+        bool wrote = false;
+        bool second_started = false;
+        bool early_ack = false;
+        bool played = false;
+        std::vector<std::byte> landed;
+        size_t write_calls = 0;
+        std::vector<StreamBlockAck> acks;
+
+        ~Fx() {
+            if (shell) shell->release_writes();
+        }
+    };
+
+    // 回归：旧播放循环只调用一次 writei 就释放块，短写时后半块丢失。
+    auto build_partial_playback_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<StioHarness>();
+        const StreamSpec spec = make_spec(kPlayback, kCapturePeriodFrames);
+        fx->shell = std::make_shared<PartialWritePcmShell>(kPartialWriteChunkBytes);
+        auto shell = fx->shell;
+        fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
+                              [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
+        fx->block = pattern_block(kPlayBlockBytes, 0x51);
+        return fx;
+    };
+    auto run_write_block_with_partial_shell = [](Fx& fx) {
+        fx.shell->hold_after_first_chunk();
+        fx.started = stio::start(*fx.h->io, fx.id);
+        fx.wrote = ipc::write_data(*fx.h->ip, fx.h->peer, fx.block);
+        fx.second_started = fx.shell->wait_for_second_write(kDeliveryWait);
+        fx.early_ack = wait_until([&] { return fx.h->box.count(kTypeAudioPlayed) > 0; },
+                                  kEarlyAckWindow);
+        fx.shell->release_writes();
+        fx.played = fx.h->box.wait_type(kTypeAudioPlayed, kDeliveryWait);
+        fx.landed = fx.shell->joined();
+        fx.write_calls = fx.shell->write_calls();
+        for (auto& e : fx.h->box.all())
+            if (auto ack = ack_of(e)) fx.acks.push_back(*ack);
+    };
+    auto expect_full_block_written_before_ack = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.id != 0);
+        REQUIRE(fx.started);
+        REQUIRE(fx.wrote);
+        REQUIRE(fx.second_started);
+        REQUIRE_FALSE(fx.early_ack);
+        REQUIRE(fx.played);
+        INFO("每次最多写 " << kPartialWriteChunkBytes << "B，块大小 " << fx.block.size()
+             << "B，调用次数=" << fx.write_calls);
+        const size_t expected_calls =
+            (fx.block.size() + kPartialWriteChunkBytes - 1) / kPartialWriteChunkBytes;
+        REQUIRE(fx.write_calls >= expected_calls);
+        const auto diff = first_diff(fx.landed, fx.block);
+        INFO(diff_context(diff, fx.landed.size(), fx.block.size()));
+        REQUIRE_FALSE(diff.has_value());
+        REQUIRE(fx.acks.size() == 1);
+        REQUIRE(fx.acks[0].seq == 0);
+    };
+
+    auto fx = build_partial_playback_stream();
+    run_write_block_with_partial_shell(*fx);
+    expect_full_block_written_before_ack(*fx);
+}
+
+TEST_CASE("05：播放壳返回 0 字节时丢弃计数且不投 411，后续块继续", "[05]") {
+    struct Fx {
+        std::unique_ptr<StioHarness> h;
+        std::shared_ptr<ZeroOncePcmShell> shell;
+        DeviceId id = 0;
+        std::vector<std::byte> first;
+        std::vector<std::byte> second;
+        bool started = false;
+        bool wrote = false;
+        bool dropped_seen = false;
+        uint64_t dropped = 0;
+        bool played = false;
+        size_t write_calls = 0;
+        std::vector<std::byte> landed;
+        std::vector<StreamBlockAck> acks;
+    };
+
+    // 回归：旧实现对 writei 返回 0 直接 return true，块被静默吞掉且无 dropped 计数；
+    // 新契约：0 字节 = 未消费整块，dropped++，不投 411，后续块继续。
+    auto build_zero_once_playback_stream = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<StioHarness>();
+        const StreamSpec spec = make_spec(kPlayback, kCapturePeriodFrames);
+        fx->shell = std::make_shared<ZeroOncePcmShell>();
+        auto shell = fx->shell;
+        fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
+                              [shell](const StreamSpec&) -> PcmShellPtr { return shell; });
+        fx->first = pattern_block(kPlayBlockBytes, 0x21);
+        fx->second = pattern_block(kPlayBlockBytes, 0x41);
+        return fx;
+    };
+    auto run_zero_write_then_second_block = [](Fx& fx) {
+        fx.started = stio::start(*fx.h->io, fx.id);
+        const bool wrote_first = ipc::write_data(*fx.h->ip, fx.h->peer, fx.first);
+        fx.dropped_seen = wait_until([&] {
+            auto info = stio::stream_info(*fx.h->io, fx.id);
+            return info && info->dropped > 0;
+        }, kDeliveryWait);
+        if (auto info = stio::stream_info(*fx.h->io, fx.id)) fx.dropped = info->dropped;
+        const bool wrote_second = ipc::write_data(*fx.h->ip, fx.h->peer, fx.second);
+        fx.wrote = wrote_first && wrote_second;
+        fx.played = fx.h->box.wait_type(kTypeAudioPlayed, kDeliveryWait);
+        for (auto& e : fx.h->box.all())
+            if (auto ack = ack_of(e)) fx.acks.push_back(*ack);
+        fx.write_calls = fx.shell->write_calls();
+        fx.landed = fx.shell->landed();
+    };
+    auto expect_zero_dropped_and_next_acked = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.id != 0);
+        REQUIRE(fx.started);
+        REQUIRE(fx.wrote);
+        REQUIRE(fx.dropped_seen);
+        REQUIRE(fx.dropped == 1);
+        REQUIRE(fx.played);
+        REQUIRE(fx.write_calls >= 2);
+        const auto diff = first_diff(fx.landed, fx.second);
+        INFO(diff_context(diff, fx.landed.size(), fx.second.size()));
+        REQUIRE_FALSE(diff.has_value());
+        REQUIRE(fx.acks.size() == 1);
+        REQUIRE(fx.acks[0].seq == 1);
+    };
+
+    auto fx = build_zero_once_playback_stream();
+    run_zero_write_then_second_block(*fx);
+    expect_zero_dropped_and_next_acked(*fx);
+}
+
+TEST_CASE("05：默认 ALSA 播放壳按原样落盘整块 PCM，不叠加默认增益", "[05]") {
+    struct Fx {
+        std::unique_ptr<StioHarness> h;
+        DeviceId id = 0;
+        std::string path;
+        std::vector<std::byte> block;
+        bool started = false;
+        bool wrote = false;
+        bool played = false;
+        size_t ack_count = 0;
+        std::vector<std::byte> landed;
+        bool had_gain = false;
+        std::string old_gain;
+
+        Fx() {
+            if (const char* value = std::getenv("DOLL_ALSA_GAIN")) {
+                had_gain = true;
+                old_gain = value;
+                ::unsetenv("DOLL_ALSA_GAIN");
+            }
+        }
+        ~Fx() {
+            if (had_gain) ::setenv("DOLL_ALSA_GAIN", old_gain.c_str(), 1);
+            if (!path.empty()) ::unlink(path.c_str());
+        }
+    };
+
+    // 回归：旧默认软件增益 8 会把 ±8000 级 PCM 放大削波，落盘内容与输入不一致。
+    auto build_alsa_file_playback = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<StioHarness>();
+        fx->path = "/tmp/doll-stio-alsa-" + std::to_string(::getpid()) + "-" +
+                   std::to_string(g_stio_sock.fetch_add(1)) + ".raw";
+        const StreamSpec spec{kPlayback, "file:" + fx->path,
+                              AudioFormat{16000, 1, 16, kAlsaPlaybackFrames}};
+        fx->id = stio::attach(*fx->h->io, spec, fx->h->box.pipe(), fx->h->peer,
+                              stio::default_pcm_factory());
+        fx->block = pattern_block(kAlsaPlaybackBytes, 0x33);
+        return fx;
+    };
+    auto run_play_then_stop = [](Fx& fx) {
+        fx.started = stio::start(*fx.h->io, fx.id);
+        fx.wrote = ipc::write_data(*fx.h->ip, fx.h->peer, fx.block);
+        fx.played = fx.h->box.wait_type(kTypeAudioPlayed, kDeliveryWait);
+        fx.ack_count = fx.h->box.count(kTypeAudioPlayed);
+        stio::stop(*fx.h->io);
+        fx.landed = read_file_bytes(fx.path);
+    };
+    auto expect_exact_pcm_landed = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.id != 0);
+        REQUIRE(fx.started);
+        REQUIRE(fx.wrote);
+        REQUIRE(fx.played);
+        REQUIRE(fx.ack_count == 1);
+        const auto diff = first_diff(fx.landed, fx.block);
+        INFO(diff_context(diff, fx.landed.size(), fx.block.size()));
+        REQUIRE_FALSE(diff.has_value());
+    };
+
+    auto fx = build_alsa_file_playback();
+    run_play_then_stop(*fx);
+    expect_exact_pcm_landed(*fx);
 }
 
 TEST_CASE("05：播放 writei 失败 recover + 412，流不中断", "[05]") {

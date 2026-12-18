@@ -210,6 +210,10 @@ add_executable(test_ai_options unit/test_ai_options.cc)
 target_link_libraries(test_ai_options PRIVATE ${DOLL_TEST_LIBS} doll_apps)
 doll_discover(test_ai_options)
 
+add_executable(test_alsa_config unit/test_alsa_config.cc)
+target_link_libraries(test_alsa_config PRIVATE ${DOLL_TEST_LIBS} doll_apps)
+doll_discover(test_alsa_config)
+
 add_executable(test_ai_client_pure unit/test_ai_client_pure.cc)
 target_link_libraries(test_ai_client_pure PRIVATE ${DOLL_TEST_LIBS} ai06)
 target_include_directories(test_ai_client_pure PRIVATE
@@ -336,6 +340,22 @@ add_test(NAME e2e_dialog_llm_wire
 set_tests_properties(e2e_dialog_llm_wire PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     TIMEOUT 90)
+
+add_test(NAME e2e_dialog_speaker
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_speaker.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-speaker-out)
+set_tests_properties(e2e_dialog_speaker PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 90)
+
+add_test(NAME e2e_dialog_speaker_hw
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_speaker_hw.sh
+                 $<TARGET_FILE:doll-hub> ${CMAKE_BINARY_DIR}/e2e-speaker-hw-out)
+set_tests_properties(e2e_dialog_speaker_hw PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 90
+    SKIP_RETURN_CODE 77
+    LABELS "integration;alsa")
 
 add_test(NAME e2e_dialog_llm_real
          COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/dialog_llm_real.sh

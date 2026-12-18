@@ -209,7 +209,7 @@ target_include_directories(doll_wav PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 
 add_library(doll_apps STATIC tools/apps/child_link.cc tools/apps/hub_relay.cc
                              tools/apps/stio_events.cc tools/apps/sherpa_pick.cc
-                             tools/apps/ai_options.cc)
+                             tools/apps/ai_options.cc tools/apps/alsa_config.cc)
 target_link_libraries(doll_apps PUBLIC doll_contracts disp tmr ipc)
 target_include_directories(doll_apps PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/apps)
 

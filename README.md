@@ -144,7 +144,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **490 个 CTest 条目**（451 个 `TEST_CASE`，每个目标再整跑一次 epoll；见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
+当前共 **520 个 CTest 条目**（476 个 `TEST_CASE`，每个目标再整跑一次 epoll；见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -168,30 +168,37 @@ DOLL_LLM_API_KEY=sk-... \
 ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
 ```
 
-板上真声卡（RK809）默认仍走 WAV 壳；要出声/收音加 ALSA 参数：
+板上/外接声卡默认仍走 WAV 壳；要出声/收音加 ALSA 参数。BOM 的 AP-0316 USB 声卡
+（内置 3W 功放接 3525 扬声器）与采集需指向同一张卡，硬件 AEC 才有效：
 
 ```bash
-# 只把播放换到声卡：ASR 仍读 WAV，TTS 从耳机/喇叭出
+# AP-0316 USB 只把播放换到扬声器：ASR 仍读 WAV，TTS 从扬声器出
+# 实体机 RK3568 上 aplay -l 为 card 3: audio [SM15 M1 USB audio]，故 CARD=audio；
+# 按实际声卡名/编号替换（也可写 plughw:3,0）
+./build/tools/doll-hub --in data/hello.wav --out /tmp/unused.wav \
+    --engine real --pcm-out 'plughw:CARD=audio,DEV=0' --turns 1 --once
+
+# USB 声卡全双工（采集和播放都走同一张卡）
+./build/tools/doll-hub --in data/hello.wav --out /tmp/reply.wav \
+    --engine real --pcm-in 'plughw:CARD=audio,DEV=0' \
+    --pcm-out 'plughw:CARD=audio,DEV=0' --turns 1 --once
+
+# 旧 RK809 板载声卡：只播放 / 全双工
 ./build/tools/doll-hub --in data/hello.wav --out /tmp/unused.wav \
     --engine real --pcm-out default --turns 1 --once
-
-# 采集和播放都走声卡（全双工）
 ./build/tools/doll-hub --in data/hello.wav --out /tmp/reply.wav \
     --engine real --alsa --turns 1 --once
-
-# 耳机/喇叭回声大时关 barge-in，避免 TTS 被自己的声音打断
-./build/tools/doll-hub --in data/hello.wav --out /tmp/reply.wav \
-    --engine real --alsa --no-barge-in --turns 1 --once
-
-# 指定 PCM/声卡：--pcm-in hw:0,0 --pcm-out hw:0,0
 ```
 
-`doll-stio` 启动时会尝试设置 RK809 的 mixer：`Playback Path`（默认 `HP`）、
-`Capture MIC Path`（默认 `Main Mic`），并把 `Master` 播放音量拉到最大，
-并默认给播放 PCM 加 8 倍软件增益（`DOLL_ALSA_GAIN`，默认 8.0，设 1.0 为不放大）。
-可用 env 覆盖：`DOLL_ALSA_CARD`（默认 `hw:0`）、`DOLL_ALSA_PLAYBACK_PATH`、
-`DOLL_ALSA_CAPTURE_PATH`。
-USB 声卡通常没有这些 board 控件，设置失败会静默跳过。
+`doll-stio` 会从 `--pcm-in/--pcm-out` 的 `CARD=...` 或数字 `hw:N` 推导 mixer 控制卡；
+播放音量按 `Master` → `PCM` → `Speaker` → `Headphone` 依次查找并解除静音，也支持
+`DOLL_ALSA_CARD`（如 `CARD=AP0316` 或 `hw:1`）、`DOLL_ALSA_PLAYBACK_CONTROL` 覆盖。
+RK809 的 `Playback Path`（默认 `HP`）与 `Capture MIC Path`（默认 `Main Mic`）仍按
+`DOLL_ALSA_PLAYBACK_PATH` / `DOLL_ALSA_CAPTURE_PATH` 设置；USB 声卡没有这些 board
+控件时静默跳过。播放默认软件增益改为 1.0（USB 内置功放不削波，`DOLL_ALSA_GAIN` 可调），
+采集默认 2.0（`DOLL_ALSA_CAPTURE_GAIN`）。播放短写按偏移续写完整块，停止时 `drain`
+排空 ALSA 缓冲再关闭。已在 RK3568 实体机（`plughw:CARD=audio,DEV=0`）验证：
+模拟引擎播放 800ms、真 ASR/真 LLM/真 TTS 播放 14473ms，两次 `doll-hub` 均 `exit=0`。
 
 耳机麦克风/耳机出声：`DOLL_ALSA_PLAYBACK_PATH=HP`，
 `DOLL_ALSA_CAPTURE_PATH='Hands Free Mic'`。RK809 的 `hw:0,0` 采集只接受 2 声道起，
@@ -210,6 +217,7 @@ tools/board_voice_test.sh --turns 1 --output hp --mic headset
 ```
 
 `--output` 支持 `hp` / `spk` / `both` / `hp-no-mic`，`--mic` 支持 `headset` / `main`；
+AP-0316 USB 声卡加 `--pcm 'plughw:CARD=audio,DEV=0'`（按实际声卡名，自动推导控制卡，默认增益 1.0）；
 其他参数（模型、反代、真引擎）不用传。
 
 `doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-net`（03 HTTP 客户端）、
@@ -225,8 +233,8 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 消费（语音并入 ASR、消息路由）仍待接线。
 
 加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
-句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下四个脚本
-默认开启并校验这些步骤（当前 `tests/e2e/` 下五个脚本设置 `DOLL_TRACE=1`），详见 [doc/timing.md](doc/timing.md)。
+句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下相关脚本
+默认开启并校验这些步骤，详见 [doc/timing.md](doc/timing.md)。
 
 加 `DOLL_LOG_FILE=/tmp/doll.log` 可把关键信息（错误收口、断连、重连、定时到期、轮次归档、
 进程退出）写入日志文件，hub 与四个子进程共用一个文件、行不撕裂；不设则零输出，详见
@@ -446,7 +454,8 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
 - [x] 唤醒词：sherpa KWS 常驻流 + 515 → 空闲开会话（mock/真机可选）
 - [x] 主进程拉起与等待（hub 星型转发 + 多进程 mock/real e2e）
 - [ ] 主进程崩溃重启 / SCM_RIGHTS 重连
-- [ ] 真机接入：ALSA 声卡、硬件 BOM（sherpa-onnx 已可选接入）
+- [x] ALSA 扬声器播放路径（AP-0316 USB：RK3568 实体机模拟引擎与真 ASR/LLM/TTS 播放均通过）
+- [ ] 真机接入：ALSA 麦克风真机联调、其余硬件 BOM（sherpa-onnx 已可选接入）
 
 ## 许可证
 

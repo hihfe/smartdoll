@@ -65,7 +65,7 @@ DOLL_DISP_BACKEND=auto|uring|epoll ./build/tools/doll-hub ...
 - Board LLM proxy: `tools/fetch_caddy.sh --arch aarch64` + `tools/package_llm_proxy.sh --arch aarch64` produces `out/llm-proxy-board/`. The old Python proxy is gone; `tools/caddy/` is the only proxy config/launcher. Caddy injects the API key, so `doll-hub` must not carry `DOLL_LLM_API_KEY` (hub forwards its whole environment to children). Regression: `ctest -R e2e_llm_proxy_caddy`.
 - On the board, run `doll-*` with `LD_LIBRARY_PATH=/opt/doll/lib` for `libsherpa-onnx-c-api.so`/`libonnxruntime.so`; without it `doll-ai`/`doll-dialog` fail at startup.
 - RK809 headset: `DOLL_ALSA_PLAYBACK_PATH=HP`, `DOLL_ALSA_CAPTURE_PATH='Hands Free Mic'`; for `arecord` use `-D default` (the raw `hw:0,0` capture requires ≥2 channels).
-- Board voice self-test: `tools/board_voice_test.sh --turns 1 --output hp --mic headset` (same script is deployed at `/opt/doll/board_voice_test.sh`). Only turns/output/mic/gain are exposed; real engine/models/proxy are defaults.
+- Board voice self-test: `tools/board_voice_test.sh --turns 1 --output hp --mic headset` (same script is deployed at `/opt/doll/board_voice_test.sh`). Also exposes `--pcm <dev>` for USB sound cards (e.g. `plughw:CARD=audio,DEV=0`; default gain 1.0 for USB, 4.0 for onboard); real engine/models/proxy are defaults.
 - Diagnostics: `DOLL_TRACE=1` prints pipeline timings; `DOLL_LOG_FILE=/tmp/doll.log` enables file logging (off by default).
 - aarch64/RK3568 cross builds: `tools/build_arm64.sh all` → `build-arm64/`. Cross builds disable tests and use epoll. Do not use Ubuntu's `g++-13-aarch64-linux-gnu`—its libstdc++ requires glibc 2.39 symbols the board (2.35) lacks; see `cmake/toolchain-aarch64.cmake`.
 

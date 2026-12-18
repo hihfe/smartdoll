@@ -242,7 +242,8 @@ int main(int argc, char** argv) {
         }
 
         const auto drain_start = std::chrono::steady_clock::now();
-        const auto drain_deadline = drain_start + std::chrono::seconds(10);
+        // 排空上限跟随本轮超时：固定短上限会在长 TTS 回复播放中途 stop，截掉尾部。
+        const auto drain_deadline = drain_start + std::chrono::milliseconds(opt.timeout_ms);
         auto last_acks = dlg::playback_acks(*dialog);
         auto last_progress = drain_start;
         while (std::chrono::steady_clock::now() < drain_deadline) {

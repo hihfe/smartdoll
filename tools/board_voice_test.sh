@@ -4,6 +4,7 @@
 # 常用：
 #   tools/board_voice_test.sh --turns 1 --output hp --mic headset
 #   tools/board_voice_test.sh --turns 1 --output spk --mic headset
+#   tools/board_voice_test.sh --turns 1 --pcm 'plughw:CARD=audio,DEV=0'
 #   tools/board_voice_test.sh --turns 1 --output both --mic main --gain 2.0
 #
 # 其余参数固定为板端默认：真引擎、真模型、本地 Caddy 反代、/opt/doll/lib。
@@ -23,7 +24,8 @@ HEALTH_URL="${DOLL_PROXY_HEALTH:-http://127.0.0.1:8080/healthz}"
 TURNS=1
 OUTPUT=hp
 MIC=headset
-GAIN="${DOLL_ALSA_GAIN:-4.0}"
+PCM="${DOLL_ALSA_PCM:-}"
+GAIN="${DOLL_ALSA_GAIN:-}"
 GAP_MS=6000
 TIMEOUT_S=240
 BARGE_IN=0
@@ -38,7 +40,8 @@ options:
   --turns N       对话轮次，默认 1
   --output MODE   输出：hp|headphone（默认）、spk|speaker、both、hp-no-mic
   --mic MODE      麦克风：headset（默认，Hands Free Mic）、main（Main Mic）
-  --gain F        播放软件增益，默认 4.0
+  --pcm DEV       USB 声卡同一张卡的 capture/playback，如 plughw:CARD=audio,DEV=0
+  --gain F        播放软件增益，默认 USB 1.0，板载 4.0
   --gap-ms N      采集回卷前静音，默认 6000
   --timeout S     hub 超时，默认 240
   --barge-in      开启 barge-in（默认关闭，避免扬声器回声打断）
@@ -79,6 +82,11 @@ while (($#)); do
         --mic)
             [[ $# -ge 2 ]] || fail "--mic 缺参数"
             MIC="$2"
+            shift 2
+            ;;
+        --pcm)
+            [[ $# -ge 2 ]] || fail "--pcm 缺参数"
+            PCM="$2"
             shift 2
             ;;
         --gain)
@@ -143,6 +151,24 @@ if [[ "$CLEAN" -eq 1 ]]; then
     sleep 0.3
 fi
 
+if [[ -z "$GAIN" ]]; then
+    if [[ -n "$PCM" ]]; then
+        GAIN=1.0
+    else
+        GAIN=4.0
+    fi
+fi
+
+if [[ -n "$PCM" && -z "${DOLL_ALSA_CARD:-}" ]]; then
+    if [[ "$PCM" =~ CARD=([^,]+) ]]; then
+        DOLL_ALSA_CARD="CARD=${BASH_REMATCH[1]}"
+    elif [[ "$PCM" =~ ^(plughw|hw):([0-9]+) ]]; then
+        DOLL_ALSA_CARD="hw:${BASH_REMATCH[2]}"
+    else
+        DOLL_ALSA_CARD="hw:0"
+    fi
+fi
+
 export LD_LIBRARY_PATH="$DOLL_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export DOLL_ALSA_CARD="${DOLL_ALSA_CARD:-hw:0}"
 export DOLL_ALSA_PLAYBACK_PATH="$PLAYBACK_PATH"
@@ -170,6 +196,7 @@ check_env
 
 echo "== board voice test =="
 echo "turns=$TURNS output=$OUTPUT ($PLAYBACK_PATH) mic=$MIC ($CAPTURE_PATH)"
+echo "pcm=${PCM:-default} card=$DOLL_ALSA_CARD"
 echo "gain=$GAIN gap_ms=$GAP_MS timeout_s=$TIMEOUT_S barge_in=$BARGE_IN"
 echo "asr=$ASR_DIR"
 echo "tts=$TTS_DIR"
@@ -185,7 +212,6 @@ ARGS=(
     --in "$INPUT_WAV"
     --out "$OUT_WAV"
     --engine real
-    --alsa
     --turns "$TURNS"
     --once
     --timeout "$TIMEOUT_S"
@@ -195,6 +221,11 @@ ARGS=(
     --llm-url "$LLM_URL"
     --llm-model "$LLM_MODEL"
 )
+if [[ -n "$PCM" ]]; then
+    ARGS+=(--pcm-in "$PCM" --pcm-out "$PCM")
+else
+    ARGS+=(--alsa)
+fi
 if [[ "$BARGE_IN" -eq 0 ]]; then
     ARGS+=(--no-barge-in)
 fi

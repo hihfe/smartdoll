@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 
+#include "alsa_config.h"
 #include "disp.h"
 #include "ipc.h"
 #include "stio.h"
@@ -199,29 +200,71 @@ bool set_mixer_playback_max(const char* card, const char* control) {
         snd_mixer_selem_id_alloca(&id);
         snd_mixer_selem_id_set_name(id, control);
         snd_mixer_selem_id_set_index(id, 0);
-        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id);
-            elem != nullptr && snd_mixer_selem_has_playback_volume(elem)) {
-            long min = 0;
-            long max = 0;
-            if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) == 0)
-                ok = snd_mixer_selem_set_playback_volume_all(elem, max) == 0;
+        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id)) {
+            if (snd_mixer_selem_has_playback_volume(elem)) {
+                long min = 0;
+                long max = 0;
+                if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) == 0)
+                    ok = snd_mixer_selem_set_playback_volume_all(elem, max) == 0;
+            }
+            if (snd_mixer_selem_has_playback_switch(elem) &&
+                snd_mixer_selem_set_playback_switch_all(elem, 1) == 0)
+                ok = true;
         }
     }
     snd_mixer_close(mixer);
     return ok;
 }
 
-void setup_alsa_mixer(const Options& opt) {
-    const char* card = env_or("DOLL_ALSA_CARD", "hw:0");
-    if (!opt.pcm_out.empty()) {
-        (void)set_mixer_enum(card, "Playback Path",
-                             env_or("DOLL_ALSA_PLAYBACK_PATH", "HP"));
-        (void)set_mixer_playback_max(card, "Master");
+bool apply_mixer_playback_max(const char* card) {
+    const char* configured = std::getenv("DOLL_ALSA_PLAYBACK_CONTROL");
+    if (configured != nullptr && *configured != '\0')
+        return set_mixer_playback_max(card, configured);
+    for (const char* control : {"Master", "PCM", "Speaker", "Headphone"})
+        if (set_mixer_playback_max(card, control)) return true;
+    return false;
+}
+
+bool is_virtual_pcm(const std::string& pcm) {
+    return pcm.starts_with("file:") || pcm == "null";
+}
+
+std::string resolve_mixer_card(const std::string& requested_card) {
+    constexpr std::string_view kCardPrefix = "CARD=";
+    const char* card_name = requested_card.c_str();
+    if (requested_card.starts_with(kCardPrefix)) card_name += kCardPrefix.size();
+    else if (requested_card.starts_with("hw:")) return requested_card;
+    const int index = snd_card_get_index(card_name);
+    return index >= 0 ? "hw:" + std::to_string(index) : std::string{};
+}
+
+std::string resolve_setup_card(const Options& opt) {
+    const bool needs_playback = !opt.pcm_out.empty() && !is_virtual_pcm(opt.pcm_out);
+    const bool needs_capture = !opt.pcm_in.empty() && !is_virtual_pcm(opt.pcm_in);
+    std::string card = env_or("DOLL_ALSA_CARD", "");
+    if (card.empty()) {
+        if (!needs_playback && !needs_capture) return {};
+        const std::string& pcm = needs_playback ? opt.pcm_out : opt.pcm_in;
+        card = doll::app::alsa_control_device(pcm, "hw:0");
     }
-    if (!opt.pcm_in.empty()) {
-        (void)set_mixer_enum(card, "Capture MIC Path",
+    return resolve_mixer_card(card);
+}
+
+void apply_mixer_profile(const std::string& card, const Options& opt) {
+    if (!opt.pcm_out.empty() && !is_virtual_pcm(opt.pcm_out)) {
+        (void)set_mixer_enum(card.c_str(), "Playback Path",
+                             env_or("DOLL_ALSA_PLAYBACK_PATH", "HP"));
+        (void)apply_mixer_playback_max(card.c_str());
+    }
+    if (!opt.pcm_in.empty() && !is_virtual_pcm(opt.pcm_in)) {
+        (void)set_mixer_enum(card.c_str(), "Capture MIC Path",
                              env_or("DOLL_ALSA_CAPTURE_PATH", "Main Mic"));
     }
+}
+
+void setup_alsa_mixer(const Options& opt) {
+    const std::string card = resolve_setup_card(opt);
+    if (!card.empty()) apply_mixer_profile(card, opt);
 }
 
 void handle_notify(Runtime& rt, const Event& ev, const Options& opt,
