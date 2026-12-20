@@ -283,12 +283,12 @@ TEST_CASE("should_drop：kDropCount 满水位丢新", "[01]") {
     expect_drop_count_drops_at_high_water(*fx);
 }
 
-TEST_CASE("should_drop：kKeepLatest 退化形同 kDropCount（丢旧留新启用前）", "[01]") {
+TEST_CASE("should_drop：kKeepLatest 不丢新（旧块由入队逐旧）", "[01]") {
     struct Fx {
         EventDef row{1003, kBiz, Qos::kKeepLatest};
         Event ev{};
-        bool drop_below = false;
-        bool drop_at = false;
+        bool drop_below = true;
+        bool drop_at = true;
     };
 
     auto build_keep_latest_qos_event = [] {
@@ -300,14 +300,14 @@ TEST_CASE("should_drop：kKeepLatest 退化形同 kDropCount（丢旧留新启�
         fx.drop_below = disp::should_drop(fx.ev, disp::kQueueHighWater - 1);
         fx.drop_at = disp::should_drop(fx.ev, disp::kQueueHighWater);
     };
-    auto expect_keep_latest_degrades_to_drop_count = [](const Fx& fx) {
+    auto expect_keep_latest_keeps_new_event = [](const Fx& fx) {
         REQUIRE_FALSE(fx.drop_below);
-        REQUIRE(fx.drop_at);
+        REQUIRE_FALSE(fx.drop_at);
     };
 
     auto fx = build_keep_latest_qos_event();
     run_should_drop_keep_latest_at_two_levels(*fx);
-    expect_keep_latest_degrades_to_drop_count(*fx);
+    expect_keep_latest_keeps_new_event(*fx);
 }
 
 TEST_CASE("should_drop：def 空按 kBlock", "[01]") {

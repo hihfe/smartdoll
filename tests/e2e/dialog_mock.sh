@@ -37,6 +37,12 @@ for step in speech_begin asr_final llm_first tts_request tts_begin tts_first_pcm
         exit 1
     fi
 done
+for ready in "bionic ready" "txio ready"; do
+    if ! grep -q "$ready" "$TRACE"; then
+        echo "e2e_dialog_mock: missing child trace: $ready" >&2
+        exit 1
+    fi
+done
 # 日志文件：四个子进程与 hub 写同一文件，按 pid 区分且行不撕裂
 if [[ ! -s "$LOG" ]]; then
     echo "e2e_dialog_mock: log file missing or empty: $LOG" >&2

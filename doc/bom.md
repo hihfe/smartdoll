@@ -21,9 +21,10 @@
 
 - 接法：`doll-hub --alsa --pcm-in/--pcm-out 'plughw:CARD=...,DEV=0'`；05 流式侧 `StreamSpec.pcm` 同名，`stio` 代码不改。
 - `DOLL_ALSA_PLAYBACK_PATH` / `DOLL_ALSA_CAPTURE_PATH` 是 RK809 mixer enum，USB 声卡通常没有；`DOLL_ALSA_CARD` 可指向 USB card 以拉 `Master` 音量。
-- `DOLL_ALSA_GAIN` / `DOLL_ALSA_CAPTURE_GAIN` 默认按 RK809 调，USB 声卡需实测重调。
+- `DOLL_ALSA_GAIN` 播放默认 1.0；`DOLL_ALSA_CAPTURE_GAIN` 采集默认 2.0（RK809），AP-0316 + 6027 实测需 12.0（板端脚本 `--mic usb` 自动使用，可覆盖）。
 - AP-0316 的 AEC 参考在模组内部；capture/playback 必须都走同一张 USB card，不能 mic 走 AP-0316、扬声器走板载 RK809，否则 AEC 失效。
-- 待验证：`arecord -l` / `aplay -l`；16kHz mono 是否原生（否则 `plughw`）；全双工时延/xrun；USB 热插拔；硬件 AEC 下 barge-in；与 LRA/马达共地的底噪。
+- 已验证（2026-12-20）：`arecord -l` / `aplay -l` 识别 `card 3: audio [SM15 M1 USB audio]`；16kHz mono 经 `plughw` 自动转换；全双工采集/播放同时工作；6027 麦克风拾音 → 真 ASR → 真 LLM → 真 TTS → USB 扬声器完整链路通过（采集 40.5s 零丢块，1 次播放 xrun 自愈）；本机扬声器回声被硬件 AEC 明显抑制。
+- 待验证：USB 热插拔；硬件 AEC 下 barge-in；与 LRA/马达共地的底噪。
 
 ## 仿生（07 设备服务）
 

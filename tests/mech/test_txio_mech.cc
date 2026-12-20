@@ -24,6 +24,10 @@ constexpr uint64_t kWatchPeriodNs = 5'000'000;
 constexpr uint32_t kDeviceWatchdogNs = 20'000'000;
 constexpr uint32_t kStressDeviceCount = 64;
 constexpr uint32_t kStressSeed = 20261204;
+constexpr uint32_t kEventPresent = 1;
+constexpr uint32_t kFirstEdgeCode = 0x22;
+constexpr uint32_t kSecondEdgeCode = 0x33;
+constexpr size_t kExpectedEdgeEvents = 2;
 
 struct TxnHarness {
     LoopFixture f;
@@ -59,6 +63,36 @@ DeviceSpec transaction_spec(uint32_t watchdog_ns = 0) {
 
 DeviceSpec event_spec() {
     return DeviceSpec{kEvent, kGpio, "/dev/gpio-test", 7, 0};
+}
+
+size_t count_events_after_quiet_window(TxnHarness& h, EventType type, size_t baseline,
+                                       std::chrono::milliseconds window) {
+    const auto deadline = Clock::now() + window;
+    while (Clock::now() < deadline) {
+        if (h.box.count(type) > baseline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return h.box.count(type);
+}
+
+struct EdgeWatchRig {
+    std::unique_ptr<TxnHarness> h = std::make_unique<TxnHarness>();
+    std::shared_ptr<FakeDeviceShell> fake;
+    DeviceId dev = 0;
+    IoId req = 0;
+    bool has_first_event = false;
+    bool is_cancelled = false;
+};
+
+void start_edge_watch_and_cancel(EdgeWatchRig& rig) {
+    rig.fake = std::make_shared<FakeDeviceShell>();
+    rig.fake->event_rc.store(kEventPresent);
+    rig.fake->event_code.store(kSecondEdgeCode);
+    rig.dev = rig.h->attach(event_spec(), rig.fake);
+    rig.req = txio::watch_edge(*rig.h->io, rig.dev, rig.h->box.pipe());
+    rig.has_first_event = rig.h->box.wait_type(kTypeDeviceEvent, kWait);
+    rig.fake->event_rc.store(0);
+    rig.is_cancelled = txio::cancel(*rig.h->io, rig.req);
 }
 
 }
@@ -165,12 +199,8 @@ TEST_CASE("05 txio：watch 周期订阅持续投 450，cancel 后停拍", "[05][
         fx.cancelled = txio::cancel(*fx.h->io, fx.req);
         wait_until([&] { return txio::txn_info(*fx.h->io).tickets == 0; }, kWait);
         fx.before_cancel = fx.h->box.count(kTypeSensorSample);
-        const auto deadline = Clock::now() + kQuietWindow;
-        while (Clock::now() < deadline) {
-            if (fx.h->box.count(kTypeSensorSample) > fx.before_cancel) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        fx.after_cancel = fx.h->box.count(kTypeSensorSample);
+        fx.after_cancel = count_events_after_quiet_window(*fx.h, kTypeSensorSample,
+                                                          fx.before_cancel, kQuietWindow);
     };
     auto expect_samples_stop_after_cancel = [](const Fx& fx) {
         REQUIRE(fx.req != 0);
@@ -222,6 +252,131 @@ TEST_CASE("05 txio：事件型设备 watch 轮询投 452 而非 450", "[05][txio
     auto fx = build_event_device();
     run_event_watch(*fx);
     expect_device_event_only(*fx);
+}
+
+TEST_CASE("05 txio：watch_edge 对事务型设备返回 0", "[05][txio]") {
+    struct Fx {
+        std::unique_ptr<TxnHarness> h;
+        DeviceId dev = 0;
+        IoId req = 0;
+    };
+
+    auto build_transaction_device = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<TxnHarness>();
+        fx->dev = fx->h->attach(transaction_spec(), std::make_shared<FakeDeviceShell>());
+        return fx;
+    };
+    auto run_watch_edge_on_transaction_device = [](Fx& fx) {
+        fx.req = txio::watch_edge(*fx.h->io, fx.dev, fx.h->box.pipe());
+    };
+    auto expect_rejected = [](const Fx& fx) {
+        REQUIRE(fx.req == 0);
+    };
+
+    auto fx = build_transaction_device();
+    run_watch_edge_on_transaction_device(*fx);
+    expect_rejected(*fx);
+}
+
+TEST_CASE("05 txio：watch_edge 连续边沿投 452 且带原始 code", "[05][txio]") {
+    struct Fx {
+        std::unique_ptr<TxnHarness> h;
+        std::shared_ptr<FakeDeviceShell> fake;
+        DeviceId dev = 0;
+        IoId req = 0;
+        bool has_two_events = false;
+        DeviceEventInfo info{};
+    };
+
+    auto build_event_device = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<TxnHarness>();
+        fx->fake = std::make_shared<FakeDeviceShell>();
+        fx->fake->event_rc.store(kEventPresent);
+        fx->fake->event_code.store(kFirstEdgeCode);
+        fx->dev = fx->h->attach(event_spec(), fx->fake);
+        return fx;
+    };
+    auto run_watch_edge = [](Fx& fx) {
+        fx.req = txio::watch_edge(*fx.h->io, fx.dev, fx.h->box.pipe());
+        fx.has_two_events = wait_until(
+            [&] { return fx.h->box.count(kTypeDeviceEvent) >= kExpectedEdgeEvents; }, kWait);
+        fx.fake->event_rc.store(0);
+        if (auto ev = fx.h->find(kTypeDeviceEvent))
+            fx.info = std::any_cast<DeviceEventInfo>(ev->payload);
+        (void)txio::cancel(*fx.h->io, fx.req);
+    };
+    auto expect_repeated_device_event = [](const Fx& fx) {
+        REQUIRE(fx.req != 0);
+        INFO("等待 " << kExpectedEdgeEvents << " 条设备事件上限 " << kWait.count() << "ms");
+        REQUIRE(fx.has_two_events);
+        REQUIRE(fx.info.dev == fx.dev);
+        REQUIRE(fx.info.code == kFirstEdgeCode);
+    };
+
+    auto fx = build_event_device();
+    run_watch_edge(*fx);
+    expect_repeated_device_event(*fx);
+}
+
+TEST_CASE("05 txio：watch_edge cancel 后停投事件", "[05][txio]") {
+    struct Fx {
+        EdgeWatchRig rig;
+        size_t events_before_cancel = 0;
+        size_t events_after_cancel = 0;
+    };
+
+    auto build_event_device = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_watch_edge_then_cancel = [](Fx& fx) {
+        start_edge_watch_and_cancel(fx.rig);
+        fx.events_before_cancel = fx.rig.h->box.count(kTypeDeviceEvent);
+        fx.events_after_cancel = count_events_after_quiet_window(
+            *fx.rig.h, kTypeDeviceEvent, fx.events_before_cancel, kQuietWindow);
+    };
+    auto expect_no_events_after_cancel = [](const Fx& fx) {
+        REQUIRE(fx.rig.req != 0);
+        INFO("等待首事件上限 " << kWait.count() << "ms");
+        REQUIRE(fx.rig.has_first_event);
+        REQUIRE(fx.rig.is_cancelled);
+        INFO("静默窗 " << kQuietWindow.count() << "ms 内事件数：取消前 "
+                       << fx.events_before_cancel << "，取消后 " << fx.events_after_cancel);
+        REQUIRE(fx.events_after_cancel == fx.events_before_cancel);
+    };
+
+    auto fx = build_event_device();
+    run_watch_edge_then_cancel(*fx);
+    expect_no_events_after_cancel(*fx);
+}
+
+TEST_CASE("05 txio：watch_edge cancel 后账本清空", "[05][txio]") {
+    struct Fx {
+        EdgeWatchRig rig;
+        bool are_tickets_empty = false;
+    };
+
+    auto build_event_device = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_watch_edge_then_cancel = [](Fx& fx) {
+        start_edge_watch_and_cancel(fx.rig);
+        fx.are_tickets_empty =
+            wait_until([&] { return txio::txn_info(*fx.rig.h->io).tickets == 0; }, kWait);
+    };
+    auto expect_ticket_table_cleared = [](const Fx& fx) {
+        REQUIRE(fx.rig.req != 0);
+        INFO("等待首事件上限 " << kWait.count() << "ms");
+        REQUIRE(fx.rig.has_first_event);
+        REQUIRE(fx.rig.is_cancelled);
+        INFO("等待账本清空上限 " << kWait.count() << "ms");
+        REQUIRE(fx.are_tickets_empty);
+    };
+
+    auto fx = build_event_device();
+    run_watch_edge_then_cancel(*fx);
+    expect_ticket_table_cleared(*fx);
 }
 
 TEST_CASE("05 txio：看门狗超时置死 + 403，迟到完成丢弃且拒新单", "[05][txio]") {

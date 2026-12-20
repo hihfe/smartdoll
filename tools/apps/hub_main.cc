@@ -429,6 +429,16 @@ int main(int argc, char** argv) {
     children[relay::kRoleDlg] =
         ChildSlot{bin("DOLL_DLG_BIN", "doll-dialog"), dlg_args, std::nullopt, std::nullopt, -1};
 
+    std::vector<std::string> txio_args{"--sock", opt.sock, "--mock-devices"};
+    children[relay::kRoleTxio] =
+        ChildSlot{bin("DOLL_TXIO_BIN", "doll-txio"), std::move(txio_args), std::nullopt,
+                  std::nullopt, -1};
+
+    std::vector<std::string> bionic_args{"--sock", opt.sock};
+    children[relay::kRoleBionic] =
+        ChildSlot{bin("DOLL_BIONIC_BIN", "doll-bionic"), std::move(bionic_args), std::nullopt,
+                  std::nullopt, -1};
+
     ipc::listen(*ipc, opt.sock, router.inbox());
     router.set_bound_hook([&](uint8_t role, PeerId peer) {
         auto it = children.find(role);

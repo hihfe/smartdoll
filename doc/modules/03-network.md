@@ -292,7 +292,7 @@ sequenceDiagram
     Note over NET: 读完成走 rearm
 ```
 
-**装配（当前落地）**：`doll-net --listen <port>`（hub 参数 `--terminal-port <port>`）监听终端 TCP；201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面（`NetVoiceBlock`）；M2 侧的终端业务消费（语音并入 ASR、消息路由）仍待接线。
+**装配（当前落地）**：`doll-net --listen <port>`（hub 参数 `--terminal-port <port>`）监听终端 TCP；201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面（`NetVoiceBlock`）；M2 侧消费终端消息信封（`command=begin/end` 建/结终端会话、`203` 下线归档）并把 `NetVoiceBlock` 语音并入 ASR，TTS 语音块按终端路回封 `NetVoiceBlock` 经数据面发回终端。
 
 ### 出站文本流流水线（LLM 形）
 
@@ -398,7 +398,7 @@ net::send_voice(net, T1, meta, pcm_bytes);   // TTS 产物回终端（PCM 不进
 - **连接**：读写申请单经 01 代交（单提交者约定），每连接常驻一张读单（`with(rearm(…))` 结构形）；`getaddrinfo`/`connect` 阻塞走 `disp::submit` 代跑、完成 `post()` 回流（`with(defer(…))` 结构形，同 05 代跑机制），不占申请单账本；出站断连自动重连（指数退避：档位 = `Backoff` 行，见 [../policy.md](../policy.md)，挂 04 的 `tmr::after`，到期 `kTypeNetReconnect` 回 `inbox`），`ConnId` 重连复用（同 02 的 `PeerId` 语义），`close_conn` 停止重连；终端侧不主动重连，每终端一条活连接、新连接顶掉旧的（旧的照发 `kTypeNetDown`）。
 - **语音双路**：终端语音（经本层）与本地声卡（05 流式）并存，业务选路；03 不混音、不做语音路由。语音大块一律 `NetVoiceBlock` 走 02 数据面（双向），不经 RPC、不进 JSON。
 - **错误两层**：不写分支——错误源的归属与处置是 `ErrPolicy` 行（见 [../policy.md](../policy.md)）：传输层（断连、读写失败、对端崩溃）走 01 的 `kTypeError` → 03 归纳成 `kTypeNetDown`，协议层就地处置（帧头非法断连、超长断连、JSON 解析失败丢帧 + 计数）；`intercept` 切面查行，库错误不抛上层。
-- **背压**：不写分支、写行——满时策略 = 契约块的 `EventDef` 行、环满策略 = [../media.md](../media.md) 块 qos 声明制（下表即行的文档形；理由写在表里，策略值只在行里出现一次）；socket 发送缓冲满按事件行分策略（**待落地**：当前每连接 `wq` 无界、单飞排队，只保证不丢不拒，未按行阻塞/丢弃）：
+- **背压**：不写分支、写行——满时策略 = 契约块的 `EventDef` 行、环满策略 = [../media.md](../media.md) 块 qos 声明制（下表即行的文档形；理由写在表里，策略值只在行里出现一次）；socket 发送缓冲满按事件行分策略（队列满水位：`kBlock` 回 `kBusy` 背压拒绝，语音 `kQosRealtime` 丢旧留新并计数）：
 
 | 行 | 策略 | 为什么 |
 |---|---|---|

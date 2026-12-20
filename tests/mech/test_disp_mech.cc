@@ -1,11 +1,15 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <any>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -278,6 +282,7 @@ TEST_CASE("01：stop 后门面一律拒绝（live）；stop 排空照投", "[01]
         OpCtx op{};
         bool drained = false;
         bool task_ran = false;
+        PipeId opened_after_stop = 1;
     };
 
     auto build_dispatcher_with_event_box = [] {
@@ -288,16 +293,20 @@ TEST_CASE("01：stop 后门面一律拒绝（live）；stop 排空照投", "[01]
     };
     auto run_stop_then_reject_all_facades = [](Fx& fx) {
         disp::post(*fx.d, mk_event(1, 0, fx.box.pipe()));
+        const PipeId old_pipe = fx.box.pipe();
         disp::stop(*fx.d);
         fx.drained = fx.box.wait_count(1, ms(1000));
 
-        disp::post(*fx.d, mk_event(1, 0, fx.box.pipe()));
+        fx.opened_after_stop = disp::open_pipe(*fx.d, [](const Event&) {});
+        disp::close_pipe(*fx.d, old_pipe);
+        disp::post(*fx.d, mk_event(1, 0, old_pipe));
         disp::submit(*fx.d, Task{[&fx] { fx.task_ran = true; }});
         disp::submit_op(*fx.d, fx.op);
     };
     auto expect_drained_then_facades_rejected = [](const Fx& fx) {
         REQUIRE(fx.drained);
         REQUIRE(fx.box.all().size() == 1);
+        REQUIRE(fx.opened_after_stop == kNoPipe);
         REQUIRE(disp::queue_len(*fx.d) == 0);
         REQUIRE_FALSE(fx.task_ran);
     };
@@ -925,4 +934,166 @@ TEST_CASE("01：stop 收尾——队列排空，停后不再上环", "[01]") {
     auto fx = build_loop_with_socketpair();
     run_submit_then_stop_then_post(*fx);
     expect_queue_drained_and_late_post_rejected(*fx);
+}
+
+TEST_CASE("01：keep-latest 满水位丢旧留新并计数", "[01]") {
+    struct Fx {
+        DispatcherPtr d = disp::create();
+        EventDef row{1004, kBiz, Qos::kKeepLatest};
+        PipeId pipe = kNoPipe;
+        std::vector<uint32_t> seen;
+        std::mutex mu;
+        std::thread loop;
+        size_t dropped = 0;
+        bool drained = false;
+    };
+
+    auto build_dispatcher_with_bounded_sink = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->pipe = disp::open_pipe(*fx->d, [raw = fx.get()](const Event& ev) {
+            std::lock_guard lk(raw->mu);
+            raw->seen.push_back(std::any_cast<uint32_t>(ev.payload));
+        });
+        for (uint32_t i = 0; i <= uint32_t(disp::kQueueHighWater); ++i)
+            disp::post(*fx->d, Event{i + 2000, i, fx->pipe, 0, i, &fx->row});
+        return fx;
+    };
+    auto run_loop_until_drained = [](Fx& fx) {
+        fx.dropped = disp::drop_count(*fx.d);
+        fx.loop = std::thread([raw = &fx] { disp::run(*raw->d); });
+        fx.drained = wait_until(
+            [&] {
+                std::lock_guard lk(fx.mu);
+                return fx.seen.size() == disp::kQueueHighWater;
+            },
+            ms(3000));
+        disp::stop(*fx.d);
+        if (fx.loop.joinable()) fx.loop.join();
+    };
+    auto expect_oldest_evicted_newest_kept = [](const Fx& fx) {
+        REQUIRE(fx.drained);
+        REQUIRE(fx.dropped == 1u);
+        REQUIRE(fx.seen.size() == disp::kQueueHighWater);
+        REQUIRE(fx.seen.front() == 1u);
+        REQUIRE(fx.seen.back() == uint32_t(disp::kQueueHighWater));
+    };
+
+    auto fx = build_dispatcher_with_bounded_sink();
+    run_loop_until_drained(*fx);
+    expect_oldest_evicted_newest_kept(*fx);
+}
+
+TEST_CASE("01：kBlock 满水位阻塞投递方，排空后放行", "[01]") {
+    struct Fx {
+        DispatcherPtr d = disp::create();
+        EventDef row{1005, kBiz, Qos::kBlock};
+        PipeId pipe = kNoPipe;
+        std::atomic<size_t> seen{0};
+        std::atomic<bool> producer_done{false};
+        bool blocked_observed = false;
+        bool released = false;
+        std::thread producer;
+        std::thread loop;
+    };
+
+    auto build_full_blocking_queue = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->pipe = disp::open_pipe(*fx->d, [raw = fx.get()](const Event&) {
+            raw->seen.fetch_add(1, std::memory_order_relaxed);
+        });
+        for (size_t i = 0; i < disp::kQueueHighWater; ++i)
+            disp::post(*fx->d, Event{2000, 0, fx->pipe, 0, uint32_t(i), &fx->row});
+        return fx;
+    };
+    auto run_loop_to_release_blocked_producer = [](Fx& fx) {
+        fx.producer = std::thread([raw = &fx] {
+            disp::post(*raw->d, Event{2000, 0, raw->pipe, 0, uint32_t(disp::kQueueHighWater),
+                                      &raw->row});
+            raw->producer_done.store(true, std::memory_order_release);
+        });
+        fx.blocked_observed = wait_until(
+            [&] { return disp::blocked_producer_count(*fx.d) == 1; }, ms(2000));
+        fx.loop = std::thread([raw = &fx] { disp::run(*raw->d); });
+        fx.released = wait_until(
+            [&] {
+                return fx.producer_done.load(std::memory_order_acquire) &&
+                       fx.seen.load(std::memory_order_relaxed) == disp::kQueueHighWater + 1;
+            },
+            ms(5000));
+        fx.producer.join();
+        disp::stop(*fx.d);
+        if (fx.loop.joinable()) fx.loop.join();
+    };
+    auto expect_blocked_then_released = [](const Fx& fx) {
+        REQUIRE(fx.blocked_observed);
+        REQUIRE(fx.released);
+        REQUIRE(fx.producer_done.load());
+        REQUIRE(fx.seen.load() == disp::kQueueHighWater + 1);
+    };
+
+    auto fx = build_full_blocking_queue();
+    run_loop_to_release_blocked_producer(*fx);
+    expect_blocked_then_released(*fx);
+}
+
+TEST_CASE("01：同 fd 重复挂读单不抛异常，第二张合成 kTypeError", "[01]") {
+    struct Fx {
+        ScopedEnv epoll{"DOLL_DISP_BACKEND", "epoll"};
+        int read_fd = -1;
+        int write_fd = -1;
+        LoopFixture f;
+        EventBox box{*f.d};
+        std::array<char, 16> buf1{};
+        std::array<char, 16> buf2{};
+        OpCtx op1{};
+        OpCtx op2{};
+        bool got_read = false;
+        bool got_error = false;
+        size_t read_count = 0;
+        size_t error_count = 0;
+
+        ~Fx() {
+            if (read_fd >= 0) ::close(read_fd);
+            if (write_fd >= 0) ::close(write_fd);
+        }
+    };
+
+    auto build_two_read_ops_on_same_fd = [] {
+        auto fx = std::make_unique<Fx>();
+        int fds[2] = {-1, -1};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        fx->read_fd = fds[0];
+        fx->write_fd = fds[1];
+        fx->op1.kind = IoKind::kSocketRead;
+        fx->op1.fd = fx->read_fd;
+        fx->op1.source = 31;
+        fx->op1.pipe = fx->box.pipe();
+        fx->op1.buf = fx->buf1.data();
+        fx->op1.len = fx->buf1.size();
+        fx->op2 = fx->op1;
+        fx->op2.source = 32;
+        fx->op2.buf = fx->buf2.data();
+        return fx;
+    };
+    auto run_double_arm_same_fd_then_complete = [](Fx& fx) {
+        disp::submit_op(*fx.f.d, fx.op1);
+        disp::submit_op(*fx.f.d, fx.op2);
+        fx.got_error = fx.box.wait_type(kTypeError, ms(1000));
+        (void)::write(fx.write_fd, "hi", 2);
+        fx.got_read = fx.box.wait_type(kTypeIoReadDone, ms(1000));
+        for (const auto& ev : fx.box.all()) {
+            if (ev.type == EventType(kTypeIoReadDone)) ++fx.read_count;
+            if (ev.type == EventType(kTypeError)) ++fx.error_count;
+        }
+    };
+    auto expect_second_arm_reported_as_error = [](const Fx& fx) {
+        REQUIRE(fx.got_error);
+        REQUIRE(fx.got_read);
+        REQUIRE(fx.error_count == 1u);
+        REQUIRE(fx.read_count == 1u);
+    };
+
+    auto fx = build_two_read_ops_on_same_fd();
+    run_double_arm_same_fd_then_complete(*fx);
+    expect_second_arm_reported_as_error(*fx);
 }

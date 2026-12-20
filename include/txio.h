@@ -36,6 +36,7 @@ DeviceId attach(TxnIo&, const DeviceSpec&, PipeId events,
 IoId read(TxnIo&, DeviceId, uint32_t channel, PipeId reply);
 IoId command(TxnIo&, const ActuatorCommand&, PipeId reply);
 IoId watch(TxnIo&, DeviceId, uint32_t channel, uint64_t period_ns, PipeId reply);
+IoId watch_edge(TxnIo&, DeviceId, PipeId reply);
 
 bool cancel(TxnIo&, IoId);
 void stop(TxnIo&);

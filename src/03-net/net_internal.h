@@ -90,6 +90,13 @@ enum class ConnState : uint8_t {
     kClosed,
 };
 
+constexpr size_t kWriteQueueHighWater = 1024;
+
+struct QueuedWrite {
+    std::string data;
+    Qos         qos = Qos::kBlock;
+};
+
 struct ConnRecord {
     ConnId      id = 0;
     ConnId      server_conn = 0;
@@ -116,7 +123,9 @@ struct ConnRecord {
     std::string              write_buf;
     size_t                   write_offset = 0;
     bool                     writing = false;
-    std::deque<std::string>  wq;
+    std::deque<QueuedWrite>  wq;
+    size_t                   wq_limit = kWriteQueueHighWater;
+    size_t                   write_drops = 0;
 
     bool        connect_in_progress = false;
     TimerHandle connect_th = 0;
@@ -249,5 +258,13 @@ size_t conn_count(Net&);
 bool   conn_up(Net&, ConnId);
 int    conn_fd(Net&, ConnId);
 bool   conn_in_flight(Net&, ConnId);
+
+bool enqueue_write(Net&, ConnRecord&, std::string, Qos);
+void start_next_write(Net&, ConnRecord&);
+
+size_t terminal_write_queue(Net&, TerminalId);
+size_t terminal_write_drops(Net&, TerminalId);
+std::vector<uint32_t> terminal_queued_voice_sequences(Net&, TerminalId);
+void set_terminal_write_limit(Net&, TerminalId, size_t);
 
 }

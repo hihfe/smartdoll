@@ -18,6 +18,7 @@
 namespace {
 
 constexpr uint64_t kMinTimeoutNs = 1'000'000;
+constexpr uint64_t kEdgePollNs = 1'000'000;
 
 void on_event(TxnIo&, const Event&);
 void wait_tickets_empty(TxnIo&);
@@ -463,6 +464,13 @@ IoId watch(TxnIo& io, DeviceId dev, uint32_t channel, uint64_t period_ns, PipeId
          });
     if (!io.tickets.find(entry.id)) return 0;
     return entry.id;
+}
+
+IoId watch_edge(TxnIo& io, DeviceId dev, PipeId reply) {
+    if (io.stopped()) return 0;
+    auto rec = find_device(io, dev);
+    if (!rec || rec->dead.load(std::memory_order_acquire) || rec->spec.kind != kEvent) return 0;
+    return watch(io, dev, 0, kEdgePollNs, reply);
 }
 
 bool cancel(TxnIo& io, IoId id) {

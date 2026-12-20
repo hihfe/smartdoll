@@ -68,6 +68,7 @@ struct HeartState {
     std::string rate_name = "calm";
     double   scale = 1.0;
     bool     paused = false;
+    uint64_t anchor_ns = 0;
     TimerHandle beat = 0;
 };
 
@@ -109,6 +110,9 @@ struct HeartRateRow {
     uint32_t    effect;
 };
 
+constexpr uint32_t kHeartSoftwareEffect = 4;
+constexpr uint64_t kHeartRenderTickNs   = 20'000'000;
+
 std::optional<TouchPoint> normalize_touch(const DeviceEventInfo&, const TouchState&);
 bool   debounce(const TouchState&, const TouchPoint&, uint64_t now_ns);
 double breath_curve(const BreathCurve&, double scale, uint64_t anchor_ns, uint64_t now_ns);
@@ -116,6 +120,8 @@ double temp_convert(double raw);
 bool   hysteresis(double now_c, double target_c, double window_c, bool heating);
 std::expected<const Move*, int32_t> lookup_move(const std::map<std::string, Move>&, const SvcReq&);
 uint64_t heart_period_ns(uint32_t bpm);
+double heart_envelope(uint64_t elapsed_ns, uint64_t period_ns, double amp, double scale);
+uint64_t heart_tick_period_ns(const HeartRateRow&);
 std::optional<HeartRateRow> lookup_rate(const std::map<std::string, HeartRateRow>&, const SvcReq&);
 
 PipeId   inbox(Bio&);

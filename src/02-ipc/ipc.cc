@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <array>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -110,12 +111,18 @@ struct PeerRecord {
     PipeId events = 0;
     int    fd = -1;
     bool   dead = false;
+    bool   connector = false;
+    std::string path;
+    uint32_t backoff_step = 0;
+    TimerHandle reconnect_th = 0;
+    std::atomic<uint64_t> next_tx_seq{1};
 
     OpCtx  read_op{};
     std::array<std::byte, kReadChunk> read_buf{};
     std::vector<std::byte> inbound_acc;
 
     std::mutex wmu;
+    std::condition_variable wcv;
     std::vector<std::byte> write_buf;
     std::deque<std::vector<std::byte>> wq;
     bool writing = false;
@@ -201,11 +208,17 @@ struct RequestTable {
 class Ipc {
 public:
     Ipc(Dispatcher& dispatcher, Timer& timer_endpoint)
-        : d(dispatcher), timer(timer_endpoint) {}
+        : d(dispatcher), timer(timer_endpoint),
+          backoff{{0, 1'000'000'000ull},
+                  {1, 2'000'000'000ull},
+                  {2, 4'000'000'000ull},
+                  {3, 8'000'000'000ull},
+                  {4, 30'000'000'000ull}} {}
 
     PipeId      inbox = kNoPipe;
     Dispatcher& d;
     Timer&      timer;
+    std::vector<Backoff> backoff;
 
     std::mutex  mu;
     std::unordered_map<PeerId, std::unique_ptr<PeerRecord>> peers;
@@ -442,6 +455,8 @@ uint64_t ShmRing::consumed() const {
                 : 0;
 }
 
+constexpr size_t kSendQueueHighWater = 1024;
+
 namespace {
 
 PeerRecord* lookup_peer(Ipc& ip, PeerId id) {
@@ -462,7 +477,46 @@ OpCtx make_read_op(Ipc& ip, PeerRecord& rec) {
     return op;
 }
 
-PeerId register_peer(Ipc& ip, int fd, PipeId events) {
+struct BackoffChoice {
+    uint64_t delay_ns = 0;
+    uint32_t next_step = 0;
+};
+
+BackoffChoice choose_backoff(std::span<const Backoff> rows, uint32_t step) {
+    if (rows.empty()) return BackoffChoice{1'000'000'000ull, 0};
+    const size_t index = std::min<size_t>(step, rows.size() - 1);
+    const uint32_t next_step =
+        uint32_t(std::min<size_t>(size_t(step) + 1, rows.size() - 1));
+    return BackoffChoice{rows[index].interval_ns, next_step};
+}
+
+Event make_reconnect_template(Ipc& ip, PeerId pid) {
+    Event tpl{};
+    tpl.type = kTypeIpcReconnect;
+    tpl.source = 0;
+    tpl.pipe = ip.inbox;
+    tpl.ts_ns = clock_ns();
+    tpl.payload = IpcReconnectPayload{pid};
+    tpl.def = &kTypeIpcReconnect;
+    return tpl;
+}
+
+void schedule_reconnect(Ipc& ip, PeerId pid) {
+    PeerRecord* rec = lookup_peer(ip, pid);
+    if (!rec || !rec->connector || ip.stopped() || rec->reconnect_th != 0) return;
+    BackoffChoice choice;
+    {
+        std::lock_guard lk(ip.mu);
+        if (ip.backoff.empty()) ip.backoff.push_back(Backoff{0, 1'000'000'000ull});
+        choice = choose_backoff(ip.backoff, rec->backoff_step);
+        rec->backoff_step = choice.next_step;
+    }
+    rec->reconnect_th =
+        tmr::after(ip.timer, choice.delay_ns, make_reconnect_template(ip, pid));
+}
+
+PeerId register_peer(Ipc& ip, int fd, PipeId events, bool connector = false,
+                     std::string path = {}) {
     PeerId id = 0;
     OpCtx op{};
     {
@@ -472,6 +526,8 @@ PeerId register_peer(Ipc& ip, int fd, PipeId events) {
         rec->id = id;
         rec->events = events;
         rec->fd = fd;
+        rec->connector = connector;
+        rec->path = std::move(path);
         op = make_read_op(ip, *rec);
         rec->read_op = op;
         ip.peers.emplace(id, std::move(rec));
@@ -500,9 +556,16 @@ bool queue_frame(Ipc& ip, PeerId to, std::vector<std::byte> frame) {
         if (it == ip.peers.end() || it->second->dead) return false;
         rec = it->second.get();
     }
-    std::lock_guard lk(rec->wmu);
-    if (rec->fd < 0) return false;
-    if (rec->writing) { rec->wq.push_back(std::move(frame)); return true; }
+    std::unique_lock lk(rec->wmu);
+    if (rec->fd < 0 || rec->dead) return false;
+    if (rec->writing) {
+        rec->wcv.wait(lk, [&] {
+            return rec->dead || rec->fd < 0 || rec->wq.size() < kSendQueueHighWater;
+        });
+        if (rec->dead || rec->fd < 0) return false;
+        rec->wq.push_back(std::move(frame));
+        return true;
+    }
     rec->write_buf = std::move(frame);
     rec->writing = true;
     rec->write_off = 0;
@@ -511,6 +574,9 @@ bool queue_frame(Ipc& ip, PeerId to, std::vector<std::byte> frame) {
 }
 
 bool send_msg(Ipc& ip, PeerId to, IpcMessage msg) {
+    PeerRecord* rec = lookup_peer(ip, to);
+    if (!rec || rec->dead) return false;
+    msg.head.seq = rec->next_tx_seq.fetch_add(1, std::memory_order_relaxed);
     return queue_frame(ip, to, encode_frame(msg));
 }
 
@@ -530,7 +596,7 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
         if (it == ip.peers.end() || it->second->dead) return;
         rec = it->second.get();
         rec->dead = true;
-        ip.rx_ring.erase(pid);
+        if (!rec->connector) ip.rx_ring.erase(pid);
     }
     doll::log::markf("ipc", "peer_close", "peer=%llu why=%d", (unsigned long long)pid, int(why));
     {
@@ -538,6 +604,7 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
         rec->wq.clear();
         rec->writing = false;
         rec->write_off = 0;
+        rec->wcv.notify_all();
     }
     if (rec->fd >= 0) {
         disp::cancel_fd(ip.d, rec->fd);
@@ -557,7 +624,9 @@ void close_peer(Ipc& ip, PeerId pid, int32_t why) {
     ev.pipe = rec->events;
     ev.payload = IpcBrokenPayload{pid, why};
     ev.def = &kTypeIpcBroken;
-    disp::post(ip.d, ev);
+    disp::post(ip.d, std::move(ev));
+
+    if (rec->connector) schedule_reconnect(ip, pid);
 }
 
 void dispatch_frame(Ipc& ip, PeerId from, PipeId events, const IpcMessage& msg, uint64_t now) {
@@ -640,8 +709,11 @@ void on_write_done(Ipc& ip, const Event& ev) {
     rec->write_buf = std::move(rec->wq.front());
     rec->wq.pop_front();
     rec->writing = true;
+    rec->wcv.notify_all();
     submit_write(ip, *rec);
 }
+
+void on_reconnect(Ipc& ip, PeerId pid);
 
 std::optional<DataBlockView> take_one(Ipc& ip, RingRecord& rr) {
     DataBlockView block_view = rr.ring.peek();
@@ -737,6 +809,52 @@ void on_broken(Ipc& ip, const Event& ev) {
     close_peer(ip, ev.source, io.err);
 }
 
+int try_connect_path(const std::string& path) {
+    sockaddr_un addr{};
+    if (path.size() >= sizeof(addr.sun_path)) return -1;
+    addr.sun_family = AF_UNIX;
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    return fd;
+}
+
+void install_reconnected_fd(Ipc& ip, PeerRecord& rec, int fd) {
+    OpCtx op{};
+    {
+        std::lock_guard lk(ip.mu);
+        if (ip.stopped()) {
+            ::close(fd);
+            return;
+        }
+        rec.fd = fd;
+        rec.dead = false;
+        rec.inbound_acc.clear();
+        rec.backoff_step = 0;
+        op = make_read_op(ip, rec);
+        rec.read_op = op;
+    }
+    disp::submit_op(ip.d, op);
+}
+
+void on_reconnect(Ipc& ip, PeerId pid) {
+    PeerRecord* rec = lookup_peer(ip, pid);
+    if (!rec || !rec->connector || ip.stopped()) return;
+    rec->reconnect_th = 0;
+    if (!rec->dead) return;
+    const int fd = try_connect_path(rec->path);
+    if (fd < 0) {
+        schedule_reconnect(ip, pid);
+        return;
+    }
+    install_reconnected_fd(ip, *rec, fd);
+}
+
 void on_timeout(Ipc& ip, RequestId id) {
     with(settle(ip.pending, id, kOpIpcRequest, &ip.timer), [&](RequestEntry& e) {
         disp::post(ip.d, make_timeout_event(id, e.reply, clock_ns()));
@@ -751,6 +869,9 @@ void on_ipc_event(Ipc& ip, const Event& ev) {
         {kTypeError,        [&](const Event& e){ on_broken(ip, e); }},
         {kTypeIpcTimeout,   [&](const Event& e){
             on_timeout(ip, std::any_cast<IpcTimeoutPayload>(e.payload).id);
+        }},
+        {kTypeIpcReconnect, [&](const Event& e){
+            on_reconnect(ip, std::any_cast<IpcReconnectPayload>(e.payload).peer);
         }},
     });
 }
@@ -872,7 +993,7 @@ PeerId connect(Ipc& ip, const std::string& path, PipeId events) {
             return 0;
         }
         ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        return register_peer(ip, fd, events);
+        return register_peer(ip, fd, events, true, path);
     });
 }
 
@@ -977,6 +1098,10 @@ void close_connections(Ipc& ip) {
     {
         std::lock_guard lk(ip.mu);
         for (auto& [_, rec] : ip.peers) {
+            if (rec->reconnect_th) {
+                tmr::cancel(ip.timer, rec->reconnect_th);
+                rec->reconnect_th = 0;
+            }
             if (rec->fd >= 0) {
                 disp::cancel_fd(ip.d, rec->fd);
                 ::shutdown(rec->fd, SHUT_RDWR);
@@ -984,6 +1109,13 @@ void close_connections(Ipc& ip) {
                 rec->fd = -1;
             }
             rec->dead = true;
+            {
+                std::lock_guard wl(rec->wmu);
+                rec->wq.clear();
+                rec->writing = false;
+                rec->write_off = 0;
+                rec->wcv.notify_all();
+            }
         }
         for (auto& [_, rr] : ip.rings) disp::cancel_fd(ip.d, rr->ring.wake_fd());
         ip.rings.clear();
@@ -1004,6 +1136,32 @@ void stop(Ipc& ip) {
     close_inbox(ip);
     fail_pending_requests(ip);
     close_connections(ip);
+}
+
+void set_backoff_rows(Ipc& ip, std::span<const Backoff> rows) {
+    std::lock_guard lk(ip.mu);
+    ip.backoff.assign(rows.begin(), rows.end());
+    if (ip.backoff.empty()) ip.backoff.push_back(Backoff{0, 10'000'000ull});
+}
+
+struct BlockCtx {
+    Ipc*        ip;
+    DataBlockView* view;
+};
+
+Aspect block(Ipc& ip, DataBlockView& view) {
+    auto* ctx = new BlockCtx{&ip, &view};
+    Aspect aspect{};
+    aspect.state = ctx;
+    aspect.enter = nullptr;
+    aspect.exit = [](void* state) {
+        auto* ctx = static_cast<BlockCtx*>(state);
+        release(*ctx->ip, *ctx->view);
+        delete ctx;
+    };
+    aspect.name = "block";
+    aspect.subject = &view;
+    return aspect;
 }
 
 std::vector<PeerId> peer_ids(Ipc& ip) {

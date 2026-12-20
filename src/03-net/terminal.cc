@@ -116,23 +116,11 @@ void arm_terminal_read(Net& net, ConnRecord& conn) {
     disp::submit_op(net.d, conn.read_op);
 }
 
-void queue_terminal_write_locked(Net& net, ConnRecord& conn, std::vector<std::byte> bytes) {
-    if (conn.fd < 0 || conn.closed) return;
-    conn.wq.push_back(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-    if (conn.writing) return;
-    conn.write_buf = std::move(conn.wq.front());
-    conn.wq.pop_front();
-    conn.write_offset = 0;
-    conn.writing = true;
-    OpCtx op{};
-    op.kind = IoKind::kSocketWrite;
-    op.fd = conn.fd;
-    op.source = SourceId(conn.id);
-    op.pipe = net.inbox;
-    op.buf = conn.write_buf.data();
-    op.len = conn.write_buf.size();
-    op.row = &kOpUringIo;
-    disp::submit_op(net.d, op);
+bool queue_terminal_write_locked(Net& net, ConnRecord& conn, std::vector<std::byte> bytes,
+                                 Qos qos) {
+    if (conn.fd < 0 || conn.closed) return false;
+    std::string data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return enqueue_write(net, conn, std::move(data), qos);
 }
 
 void close_terminal_locked(Net& net, ConnRecord& conn, int32_t why) {
@@ -151,7 +139,7 @@ void close_terminal_locked(Net& net, ConnRecord& conn, int32_t why) {
     close_terminal_fd(net, conn);
 }
 
-void send_voice_frame_locked(Net& net, ConnRecord& conn, TerminalId terminal, VoiceMeta meta,
+bool send_voice_frame_locked(Net& net, ConnRecord& conn, TerminalId terminal, VoiceMeta meta,
                              std::span<const std::byte> pcm) {
     Frame frame;
     frame.head.audio_len = uint32_t(pcm.size());
@@ -159,7 +147,7 @@ void send_voice_frame_locked(Net& net, ConnRecord& conn, TerminalId terminal, Vo
     frame.head.json_len = uint32_t(frame.json.size());
     frame.head.total_len = uint32_t(12 + frame.head.json_len + frame.head.audio_len);
     frame.audio.assign(pcm.begin(), pcm.end());
-    queue_terminal_write_locked(net, conn, encode_frame(frame));
+    return queue_terminal_write_locked(net, conn, encode_frame(frame), Qos::kKeepLatest);
 }
 
 ConnRecord* find_conn_locked(Net& net, ConnId id) {
@@ -453,7 +441,8 @@ SendOutcome send_message_outcome(Net& net, const OutgoingMessage& message) {
     frame.json = encode_message_json(message);
     frame.head.json_len = uint32_t(frame.json.size());
     frame.head.total_len = 12 + frame.head.json_len;
-    queue_terminal_write_locked(net, *conn, encode_frame(frame));
+    if (!queue_terminal_write_locked(net, *conn, encode_frame(frame), Qos::kBlock))
+        return SendOutcome::kBusy;
     return SendOutcome::kOk;
 }
 
@@ -473,7 +462,8 @@ SendOutcome send_voice_outcome(Net& net, TerminalId terminal, VoiceMeta meta,
     }
     ConnRecord* conn = terminal_conn_locked(net, terminal);
     if (!conn || conn->closed) return SendOutcome::kRejected;
-    send_voice_frame_locked(net, *conn, terminal, meta, pcm);
+    if (!send_voice_frame_locked(net, *conn, terminal, meta, pcm))
+        return SendOutcome::kBusy;
     return SendOutcome::kOk;
 }
 
@@ -517,12 +507,47 @@ void on_voice_data(Net& net, const Event& ev) {
             if (ConnRecord* conn = terminal_conn_locked(net, header.peer);
                 conn && !conn->closed) {
                 const auto* pcm = static_cast<const std::byte*>(view.data) + sizeof(header);
-                send_voice_frame_locked(net, *conn, header.peer, header.meta,
-                                        std::span<const std::byte>(pcm, header.pcm_len));
+                (void)send_voice_frame_locked(net, *conn, header.peer, header.meta,
+                                              std::span<const std::byte>(pcm, header.pcm_len));
             }
         }
     }
     ipc::release(net.ipc, view);
+}
+
+size_t terminal_write_queue(Net& net, TerminalId terminal) {
+    std::lock_guard lk(net.mu);
+    ConnRecord* conn = terminal_conn_locked(net, terminal);
+    return conn ? conn->wq.size() : 0;
+}
+
+size_t terminal_write_drops(Net& net, TerminalId terminal) {
+    std::lock_guard lk(net.mu);
+    ConnRecord* conn = terminal_conn_locked(net, terminal);
+    return conn ? conn->write_drops : 0;
+}
+
+std::vector<uint32_t> terminal_queued_voice_sequences(Net& net, TerminalId terminal) {
+    std::lock_guard lk(net.mu);
+    std::vector<uint32_t> out;
+    ConnRecord* conn = terminal_conn_locked(net, terminal);
+    if (!conn) return out;
+    for (const QueuedWrite& item : conn->wq) {
+        const auto bytes = std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(item.data.data()), item.data.size());
+        auto frame = decode_frame(bytes);
+        if (!frame) continue;
+        TerminalId target = 0;
+        auto meta = decode_voice_json(frame->json, target);
+        if (meta) out.push_back(meta->sequence);
+    }
+    return out;
+}
+
+void set_terminal_write_limit(Net& net, TerminalId terminal, size_t limit) {
+    std::lock_guard lk(net.mu);
+    ConnRecord* conn = terminal_conn_locked(net, terminal);
+    if (conn) conn->wq_limit = limit == 0 ? 1 : limit;
 }
 
 }

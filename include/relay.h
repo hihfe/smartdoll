@@ -13,11 +13,13 @@ constexpr uint8_t kRoleStio = 2;
 constexpr uint8_t kRoleAi   = 3;
 constexpr uint8_t kRoleDlg  = 4;
 constexpr uint8_t kRoleNet  = 5;
+constexpr uint8_t kRoleTxio = 6;
+constexpr uint8_t kRoleBionic = 7;
 
 constexpr size_t kTagBytes = 1;
 
 inline bool known_role(uint8_t role) {
-    return role >= kRoleHub && role <= kRoleNet;
+    return role >= kRoleHub && role <= kRoleBionic;
 }
 
 inline std::vector<std::byte> tagged(uint8_t role, std::span<const std::byte> payload) {

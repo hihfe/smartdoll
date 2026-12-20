@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "relay.h"
+#include "net.h"
 #include "trace.h"
 #include "with.h"
 
@@ -448,6 +449,89 @@ void barge_in(Dialog& g, DialogSession& s) {
     to_listening(g, s);
 }
 
+bool has_terminal_route(const Dialog& g, TerminalId terminal) {
+    for (const auto& [id, session] : g.sessions) {
+        (void)id;
+        if (session.route.kind == kRouteTerminal && session.route.terminal == terminal)
+            return true;
+    }
+    return false;
+}
+
+void trace_tts_first_pcm(Dialog& g, size_t bytes) {
+    if (!doll::trace::enabled()) return;
+    for (auto& [id, session] : g.sessions) {
+        (void)id;
+        if (!session.timing.has_tts_begin || session.timing.has_tts_pcm) continue;
+        session.timing.has_tts_pcm = true;
+        session.timing.tts_pcm = doll::trace::now_ns();
+        const double asr_to_pcm =
+            session.timing.asr_final
+                ? double(session.timing.tts_pcm - session.timing.asr_final) / 1e6
+                : -1.0;
+        doll::trace::markf("dlg", "tts_first_pcm", session.timing.tts_pcm,
+                           session.timing.tts_begin,
+                           "turn=%u bytes=%zu asr_to_pcm=%.1fms", session.timing.turn,
+                           bytes, asr_to_pcm);
+        break;
+    }
+}
+
+void forward_terminal_voice(Dialog& g, const VoiceBlockHeader& header,
+                            std::span<const std::byte> pcm) {
+    NetVoiceBlock block{};
+    block.peer = header.peer;
+    block.meta = header.meta;
+    block.pcm_len = uint32_t(pcm.size());
+    std::vector<std::byte> body(sizeof(block) + pcm.size());
+    std::memcpy(body.data(), &block, sizeof block);
+    if (!pcm.empty()) std::memcpy(body.data() + sizeof block, pcm.data(), pcm.size());
+    const auto out = tag_payload(g, relay::kRoleNet, body);
+    write_to_hub(g, out);
+}
+
+void forward_tts_block(Dialog& g, const VoiceBlockHeader& header,
+                       std::span<const std::byte> pcm) {
+    trace_tts_first_pcm(g, pcm.size());
+    if (has_terminal_route(g, header.peer)) {
+        forward_terminal_voice(g, header, pcm);
+        return;
+    }
+    const auto out = tag_payload(g, relay::kRoleStio, pcm);
+    write_to_hub(g, out);
+}
+
+void handle_net_voice_block(Dialog& g, std::span<const std::byte> payload) {
+    if (payload.size() < sizeof(NetVoiceBlock)) return;
+    NetVoiceBlock header{};
+    std::memcpy(&header, payload.data(), sizeof header);
+    const size_t pcm_bytes = payload.size() - sizeof header;
+    if (header.pcm_len != pcm_bytes) return;
+    const auto pcm = payload.subspan(sizeof header);
+    for (auto& [id, session] : g.sessions) {
+        (void)id;
+        if (!session.asr_ready || session.asr == 0) continue;
+        if (session.route.kind != kRouteTerminal || session.route.terminal != header.peer)
+            continue;
+        const auto out = asr_block(g, session, pcm);
+        if (write_to_hub(g, out)) ++session.mic_seq;
+    }
+}
+
+void forward_mic_block(Dialog& g, std::span<const std::byte> payload) {
+    if (g.sessions.empty() && g.kws != 0) {
+        const auto out = wake_block(g, payload);
+        if (write_to_hub(g, out)) ++g.wake_seq;
+        return;
+    }
+    for (auto& [id, session] : g.sessions) {
+        (void)id;
+        if (!session.asr_ready || session.asr == 0) continue;
+        const auto out = asr_block(g, session, payload);
+        if (write_to_hub(g, out)) ++session.mic_seq;
+    }
+}
+
 void on_data_block(Dialog& g, const Event& ev) {
     auto view = std::any_cast<DataBlockView>(ev.payload);
     const std::span<const std::byte> raw(static_cast<const std::byte*>(view.data), view.len);
@@ -456,51 +540,23 @@ void on_data_block(Dialog& g, const Event& ev) {
     const bool tagged = relay::split(role, payload);
     if (!tagged) payload = raw;
 
+    if (tagged && role == relay::kRoleNet) {
+        handle_net_voice_block(g, payload);
+        ipc::release(g.ipc, view);
+        return;
+    }
+
     const bool ai_block = tagged ? role == relay::kRoleAi : looks_like_voice(payload);
     if (ai_block && payload.size() >= sizeof(VoiceBlockHeader)) {
         VoiceBlockHeader header{};
         std::memcpy(&header, payload.data(), sizeof header);
-        const size_t expected = sizeof(header) + header.pcm_len;
-        if (expected == payload.size()) {
-
-            const auto pcm = payload.subspan(sizeof(header));
-            if (doll::trace::enabled()) {
-                for (auto& [id, session] : g.sessions) {
-                    (void)id;
-                    if (!session.timing.has_tts_begin || session.timing.has_tts_pcm) continue;
-                    session.timing.has_tts_pcm = true;
-                    session.timing.tts_pcm = doll::trace::now_ns();
-                    const double asr_to_pcm =
-                        session.timing.asr_final
-                            ? double(session.timing.tts_pcm - session.timing.asr_final) / 1e6
-                            : -1.0;
-                    doll::trace::markf("dlg", "tts_first_pcm", session.timing.tts_pcm,
-                                       session.timing.tts_begin,
-                                       "turn=%u bytes=%zu asr_to_pcm=%.1fms",
-                                       session.timing.turn, pcm.size(), asr_to_pcm);
-                    break;
-                }
-            }
-            const auto out = tag_payload(g, relay::kRoleStio, pcm);
-            write_to_hub(g, out);
-        }
+        if (sizeof(header) + header.pcm_len == payload.size())
+            forward_tts_block(g, header, payload.subspan(sizeof header));
     } else {
-
-        if (g.sessions.empty() && g.kws != 0) {
-            const auto out = wake_block(g, payload);
-            if (write_to_hub(g, out)) ++g.wake_seq;
-        } else {
-            for (auto& [id, session] : g.sessions) {
-                (void)id;
-                if (!session.asr_ready || session.asr == 0) continue;
-                const auto out = asr_block(g, session, payload);
-                if (write_to_hub(g, out)) ++session.mic_seq;
-            }
-        }
+        forward_mic_block(g, payload);
     }
     ipc::release(g.ipc, view);
 }
-
 void on_asr_open_ack(Dialog& g, const Event& ev) {
     const TaskId task = std::any_cast<TaskId>(ev.payload);
     if (task == g.kws) {
@@ -705,10 +761,78 @@ void on_watch(Dialog& g, SessionId id) {
 
 void on_peer_down(Dialog& g);
 
+TerminalId terminal_id_field(const json& parsed, const char* key) {
+    const auto it = parsed.find(key);
+    if (it == parsed.end()) return 0;
+    if (it->is_number_unsigned()) return it->get<TerminalId>();
+    if (it->is_number_integer() && it->get<int64_t>() > 0)
+        return TerminalId(it->get<int64_t>());
+    return 0;
+}
+
+struct TerminalCommand {
+    TerminalId terminal = 0;
+    std::string command;
+};
+
+std::optional<TerminalCommand> parse_terminal_command(const json& parsed) {
+    const auto header_it = parsed.find("header");
+    if (header_it == parsed.end() || !header_it->is_object()) return std::nullopt;
+    const auto type_it = header_it->find("msg_type");
+    if (type_it == header_it->end() || !type_it->is_string() ||
+        type_it->get<std::string>() != "command")
+        return std::nullopt;
+    const auto command_it = parsed.find("command");
+    if (command_it == parsed.end() || !command_it->is_string()) return std::nullopt;
+    return TerminalCommand{terminal_id_field(parsed, "from"),
+                           command_it->get<std::string>()};
+}
+
+void end_terminal_sessions(Dialog& g, TerminalId terminal, DlgErr why) {
+    std::vector<SessionId> ending;
+    for (const auto& [id, session] : g.sessions)
+        if (session.route.kind == kRouteTerminal &&
+            (terminal == 0 || session.route.terminal == terminal))
+            ending.push_back(id);
+    for (SessionId id : ending) end_internal(g, id, int32_t(why));
+}
+
+void handle_terminal_command(Dialog& g, const TerminalCommand& command) {
+    if (command.command == "begin") {
+        if (command.terminal == 0 || !g.sessions.empty()) return;
+        Route route;
+        route.kind = kRouteTerminal;
+        route.terminal = command.terminal;
+        route.mic = command.terminal;
+        route.fmt = AudioFormat{16000, 1, 16, 320};
+        (void)begin_locked(g, route);
+        return;
+    }
+    if (command.command == "end")
+        end_terminal_sessions(g, command.terminal, DlgErr::kOk);
+}
+
+void on_terminal_envelope(Dialog& g, const json& parsed) {
+    const auto ev_it = parsed.find("ev");
+    if (ev_it == parsed.end() || !ev_it->is_number_integer()) return;
+    const int ev = ev_it->get<int>();
+    if (ev == int(EventType(kTypeNetDown))) {
+        end_terminal_sessions(g, terminal_id_field(parsed, "terminal"),
+                              DlgErr::kRouteDown);
+        return;
+    }
+    if (ev != int(EventType(kTypeNetMessage))) return;
+    if (auto command = parse_terminal_command(parsed))
+        handle_terminal_command(g, *command);
+}
 void on_control_notify(Dialog& g, const Event& ev) {
     const auto& view = std::any_cast<const IpcMessageView&>(ev.payload);
     const json parsed = json::parse(view.body, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) return;
+    if (!parsed.contains("op") && parsed.contains("ev")) {
+        on_terminal_envelope(g, parsed);
+        return;
+    }
     const auto op = parsed.find("op");
     if (op == parsed.end() || !op->is_string()) return;
     const std::string name = op->get<std::string>();
@@ -871,7 +995,8 @@ SessionId begin_locked(Dialog& g, const Route& route) {
     g.sessions.emplace(s.id, s);
 
     DialogSession& stored = g.sessions.at(s.id);
-    stored.asr_src = pick_asr_src(g, route.mic, s.id);
+    stored.asr_src = pick_asr_src(g, route.kind == kRouteTerminal ? route.terminal : route.mic,
+                                  s.id);
     const AsrSpec asr_spec{stored.asr_src, route.fmt, kSegVad, "zh"};
     stored.asr_ready = !ai::is_client(*g.ai);
     stored.asr = ai::asr_open(*g.ai, asr_spec, g.inbox);

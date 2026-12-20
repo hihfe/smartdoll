@@ -61,5 +61,6 @@ size_t    pending_count(Ipc&);
 size_t    late_response_count(Ipc&);
 size_t    unknown_type_count(Ipc&);
 void      skip_ring_seq(Ipc&, PeerId, uint64_t);
+void      set_backoff_rows(Ipc&, std::span<const Backoff>);
 
 }

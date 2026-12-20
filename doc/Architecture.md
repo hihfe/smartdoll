@@ -68,7 +68,7 @@ flowchart TD
 - **定时**：时间堆是进程内原语（04 持有时间堆与定时语义），各进程 04 按堆顶 `timerfd_settime` 设时、到期读完成进事件循环，不设独立定时器进程。
 - **事件汇聚**：各子进程的异步完成事件统一经 `事件后端`（01 `Proactor`：io_uring 默认，老内核板回退 epoll，见 [modules/01-dispatcher.md](modules/01-dispatcher.md)），经 `queue` 排队。
 - **分发**：`分发器` 从队列取出事件，写入管道（队列），由 `线程池` 消费执行，避免阻塞事件循环。
-- **业务**：业务层两路分支、**各一独立进程**——**对话分支**（biz-dialog：四步流水线，自带线程池驱动）、**仿生分支**（07 设备服务 + biz-bionic 行为调度，进程内直调 `bio::trigger`）；两分支互不共享进程，任一分支崩溃不波及另一分支，中枢负责拉起与监护（崩溃后自动重启待落地；仿生进程尚未装配，见下表状态列）。
+- **业务**：业务层两路分支、**各一独立进程**——**对话分支**（biz-dialog：四步流水线，自带线程池驱动）、**仿生分支**（07 设备服务 + biz-bionic 行为调度，进程内直调 `bio::trigger`）；两分支互不共享进程，任一分支崩溃不波及另一分支，中枢负责拉起与监护（崩溃后自动重启待落地；仿生进程已装配，一期设备走 mock 宿主）。
 - **联动**：对话分支与仿生分支**只经 02 事件联动**（单向 notify、无 RPC）——入 = `kTypeDlgState`(1000) / `kTypeDlgCue`(1003)，出 = `kTypeBionicSay`(1050) / `kTypeBionicMode`(1051)（1050–1099 为仿生行为预留段，见 [modules/biz-bionic.md](modules/biz-bionic.md)）。
 
 #### 进程间通信
@@ -124,12 +124,12 @@ flowchart TD
 | M0 基础层 | 01 事件分发核心（Dispatcher） | [modules/01-dispatcher.md](modules/01-dispatcher.md) | 各进程内（每进程一套 01+02+04） | ✅ |
 | M0 基础层 | 02 进程间通信（IPC） | [modules/02-ipc.md](modules/02-ipc.md) | 各进程内 | ✅ |
 | M0 基础层 | 04 定时器（Timer，原语级时间堆·语义层） | [modules/04-timer.md](modules/04-timer.md) | 各进程内 | ✅ |
-| M1 子进程 | 03 网络（Network） | [modules/03-network.md](modules/03-network.md) | 网络进程 | 🚧 HTTP 客户端 + 终端线格式/分帧已落地；hub 终端事件接线待接 |
-| M1 子进程 | 05 设备 IO（Device IO·流式 IO + 事务 IO 两进程） | [modules/05-device-io.md](modules/05-device-io.md) | 流式 IO 进程、事务 IO 进程 | 🚧 两库已落地；流式进程已装配，事务侧仍是库（无独立进程，07 进程内 mock 宿主） |
+| M1 子进程 | 03 网络（Network） | [modules/03-network.md](modules/03-network.md) | 网络进程 | ✅ HTTP 客户端 + 终端线格式/分帧 + hub 终端事件接线 |
+| M1 子进程 | 05 设备 IO（Device IO·流式 IO + 事务 IO 两进程） | [modules/05-device-io.md](modules/05-device-io.md) | 流式 IO 进程、事务 IO 进程 | ✅ 两库已落地；流式/事务进程均已装配（事务侧一期 mock 设备宿主；真机壳待 BOM）；`watch_edge` 已落地 |
 | M1 子进程 | 06 AI（ASR/TTS/LLM 对接） | [modules/06-ai.md](modules/06-ai.md) | AI 进程 | ✅ |
 | M2 业务层 | 对话分支（biz-dialog·对话编排与决策） | [modules/biz-dialog.md](modules/biz-dialog.md) | 对话进程 | ✅ |
-| M2 业务层 | 07 设备服务（Bionic·触摸/呼吸/体温/动作/心跳服务） | [modules/07-bionic.md](modules/07-bionic.md) | **仿生进程** | ✅ 契约与五服务（库）；仿生进程未装配 |
-| M2 业务层 | 仿生行为（biz-bionic·行为调度与触发） | [modules/biz-bionic.md](modules/biz-bionic.md) | **仿生进程**（与 07 同属一个进程：两模块、一进程） | 📝 设计稿（未落地） |
+| M2 业务层 | 07 设备服务（Bionic·触摸/呼吸/体温/动作/心跳服务） | [modules/07-bionic.md](modules/07-bionic.md) | **仿生进程** | ✅ 契约与五服务；仿生进程已装配（一期 mock 设备；真机壳待 BOM） |
+| M2 业务层 | 仿生行为（biz-bionic·行为调度与触发） | [modules/biz-bionic.md](modules/biz-bionic.md) | **仿生进程**（与 07 同属一个进程：两模块、一进程） | ✅ 已落库并随仿生进程装配 |
 
 > **部署约定**：表按**模块**拆行（一模块一文档），按**部署列**看进程——**07 与 biz-bionic 两行同属仿生进程**。业务层两路分支、**各一独立进程**（对话分支 = biz-dialog 一个模块一个进程；仿生分支 = 07 + biz-bionic 两个模块一个进程），主进程为**纯中枢**（02 星型转发 + 进程监护，不跑业务）；模块边界与号段不因同进程而合并。跨进程联动一律事件（1000/1003 入、1050–1099 出，经中枢中转，见 [modules/biz-bionic.md](modules/biz-bionic.md)）。
 

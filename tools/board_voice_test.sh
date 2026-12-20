@@ -4,7 +4,7 @@
 # 常用：
 #   tools/board_voice_test.sh --turns 1 --output hp --mic headset
 #   tools/board_voice_test.sh --turns 1 --output spk --mic headset
-#   tools/board_voice_test.sh --turns 1 --pcm 'plughw:CARD=audio,DEV=0'
+#   tools/board_voice_test.sh --turns 1 --pcm 'plughw:CARD=audio,DEV=0' --mic usb
 #   tools/board_voice_test.sh --turns 1 --output both --mic main --gain 2.0
 #
 # 其余参数固定为板端默认：真引擎、真模型、本地 Caddy 反代、/opt/doll/lib。
@@ -26,6 +26,7 @@ OUTPUT=hp
 MIC=headset
 PCM="${DOLL_ALSA_PCM:-}"
 GAIN="${DOLL_ALSA_GAIN:-}"
+CAPTURE_GAIN="${DOLL_ALSA_CAPTURE_GAIN:-}"
 GAP_MS=6000
 TIMEOUT_S=240
 BARGE_IN=0
@@ -39,13 +40,14 @@ usage: board_voice_test.sh [options]
 options:
   --turns N       对话轮次，默认 1
   --output MODE   输出：hp|headphone（默认）、spk|speaker、both、hp-no-mic
-  --mic MODE      麦克风：headset（默认，Hands Free Mic）、main（Main Mic）
+  --mic MODE      麦克风：headset（默认，Hands Free Mic）、main（Main Mic）、usb（BOM AP-0316 声卡 Mic，需配 --pcm）
   --pcm DEV       USB 声卡同一张卡的 capture/playback，如 plughw:CARD=audio,DEV=0
   --gain F        播放软件增益，默认 USB 1.0，板载 4.0
+  --capture-gain F 采集软件增益，默认 USB 12.0（6027 实测），板载 2.0
   --gap-ms N      采集回卷前静音，默认 6000
   --timeout S     hub 超时，默认 240
   --barge-in      开启 barge-in（默认关闭，避免扬声器回声打断）
-  --no-clean      不清理旧的 doll-hub/ai/net/stio/dialog 进程
+  --no-clean      不清理旧的 doll 子进程
   --check         只检查环境，不启动对话
   --help          显示本帮助
 
@@ -95,6 +97,12 @@ while (($#)); do
             GAIN="$2"
             shift 2
             ;;
+        --capture-gain)
+            [[ $# -ge 2 ]] || fail "--capture-gain 缺参数"
+            need_gain "$1" "$2"
+            CAPTURE_GAIN="$2"
+            shift 2
+            ;;
         --gap-ms)
             [[ $# -ge 2 ]] || fail "--gap-ms 缺参数"
             need_uint "$1" "$2"
@@ -138,14 +146,20 @@ case "$OUTPUT" in
     *) fail "--output 只支持 hp|spk|both|hp-no-mic：$OUTPUT" ;;
 esac
 
+MIC_IS_USB=0
 case "$MIC" in
     headset|耳机麦) CAPTURE_PATH='Hands Free Mic' ;;
     main|板载麦) CAPTURE_PATH='Main Mic' ;;
-    *) fail "--mic 只支持 headset|main：$MIC" ;;
+    usb|bom|声卡麦) CAPTURE_PATH=''; MIC_IS_USB=1 ;;
+    *) fail "--mic 只支持 headset|main|usb：$MIC" ;;
 esac
 
+if [[ "$MIC_IS_USB" -eq 1 && -z "$PCM" ]]; then
+    fail "--mic usb 需要 --pcm（如 plughw:CARD=audio,DEV=0）"
+fi
+
 if [[ "$CLEAN" -eq 1 ]]; then
-    for process in doll-hub doll-net doll-ai doll-stio doll-dialog; do
+    for process in doll-hub doll-net doll-ai doll-stio doll-dialog doll-txio doll-bionic; do
         pkill -x "$process" 2>/dev/null || true
     done
     sleep 0.3
@@ -157,6 +171,10 @@ if [[ -z "$GAIN" ]]; then
     else
         GAIN=4.0
     fi
+fi
+
+if [[ -z "$CAPTURE_GAIN" && "$MIC_IS_USB" -eq 1 ]]; then
+    CAPTURE_GAIN=12.0
 fi
 
 if [[ -n "$PCM" && -z "${DOLL_ALSA_CARD:-}" ]]; then
@@ -174,13 +192,16 @@ export DOLL_ALSA_CARD="${DOLL_ALSA_CARD:-hw:0}"
 export DOLL_ALSA_PLAYBACK_PATH="$PLAYBACK_PATH"
 export DOLL_ALSA_CAPTURE_PATH="$CAPTURE_PATH"
 export DOLL_ALSA_GAIN="$GAIN"
+if [[ -n "$CAPTURE_GAIN" ]]; then
+    export DOLL_ALSA_CAPTURE_GAIN="$CAPTURE_GAIN"
+fi
 export DOLL_TRACE="${DOLL_TRACE:-1}"
 export DOLL_LOG_FILE="$LOG_FILE"
 unset DOLL_LLM_API_KEY 2>/dev/null || true
 
 check_env() {
     [[ -x "$HUB" ]] || fail "找不到可执行文件：$HUB"
-    for child in doll-ai doll-net doll-stio doll-dialog; do
+    for child in doll-ai doll-net doll-stio doll-dialog doll-txio doll-bionic; do
         [[ -x "$DOLL_ROOT/bin/$child" ]] || fail "缺少子进程：$DOLL_ROOT/bin/$child"
     done
     [[ -f "$INPUT_WAV" ]] || fail "缺少输入 WAV：$INPUT_WAV"
@@ -195,9 +216,9 @@ check_env() {
 check_env
 
 echo "== board voice test =="
-echo "turns=$TURNS output=$OUTPUT ($PLAYBACK_PATH) mic=$MIC ($CAPTURE_PATH)"
+echo "turns=$TURNS output=$OUTPUT ($PLAYBACK_PATH) mic=$MIC (${CAPTURE_PATH:-usb-card})"
 echo "pcm=${PCM:-default} card=$DOLL_ALSA_CARD"
-echo "gain=$GAIN gap_ms=$GAP_MS timeout_s=$TIMEOUT_S barge_in=$BARGE_IN"
+echo "gain=$GAIN capture_gain=${CAPTURE_GAIN:-2.0} gap_ms=$GAP_MS timeout_s=$TIMEOUT_S barge_in=$BARGE_IN"
 echo "asr=$ASR_DIR"
 echo "tts=$TTS_DIR"
 echo "llm=$LLM_URL model=$LLM_MODEL"

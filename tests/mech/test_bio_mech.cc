@@ -42,6 +42,12 @@ constexpr double kHeartExcitedAmp = 0.9;
 constexpr uint32_t kHeartExcitedEffect = 2;
 constexpr double kHeartScale = 0.5;
 constexpr double kExpectedHeartArg = kHeartExcitedAmp * kHeartScale;
+constexpr int kMinSoftwareCommands = 3;
+constexpr double kLubdubAmp = 0.6;
+constexpr double kEnvelopeMinAmp = 0.0;
+constexpr double kUnsetAmp = -1.0;
+constexpr const char* kLubdubRateArgs = R"({"name":"lubdub"})";
+constexpr auto kSoftwareHeartWindow = std::chrono::milliseconds(500);
 constexpr double kColdCelsius = 35.0;
 constexpr double kDefaultTargetC = 37.0;
 constexpr double kTempRawCold = 560;
@@ -490,6 +496,48 @@ TEST_CASE("07 心跳：rate 切行后按新节律发 command，arg = amp×scale"
     auto fx = build_heart_service();
     run_rate_and_scale(*fx);
     expect_rate_drives_motor(*fx);
+}
+
+TEST_CASE("07 心跳：软件波形节律按渲染节拍连续下发包络 command", "[07][bio][mech]") {
+    struct Fx {
+        std::unique_ptr<BioHarness> h;
+        bool is_started = false;
+        bool is_rated = false;
+        bool is_commanded = false;
+        int command_count = 0;
+        uint32_t last_action = 0;
+        double last_arg = kUnsetAmp;
+    };
+
+    auto build_heart_service = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<BioHarness>();
+        return fx;
+    };
+    auto run_software_rate = [](Fx& fx) {
+        fx.is_started = bio::start(*fx.h->bio, kSvcHeart, fx.h->box.pipe());
+        fx.is_rated = bio::trigger(*fx.h->bio,
+                                   make_svc_req(kSvcHeart, "rate", kLubdubRateArgs));
+        fx.is_commanded = wait_command_count(fx.h->devices.heart, kMinSoftwareCommands,
+                                             kSoftwareHeartWindow);
+        fx.command_count = fx.h->devices.heart->command_calls.load();
+        fx.last_action = fx.h->devices.heart->last_action.load();
+        fx.last_arg = fx.h->devices.heart->last_arg.load();
+    };
+    auto expect_software_envelope_ticks = [](const Fx& fx) {
+        REQUIRE(fx.is_started);
+        REQUIRE(fx.is_rated);
+        INFO("等待软件包络 command 上限 " << kSoftwareHeartWindow.count() << "ms");
+        REQUIRE(fx.is_commanded);
+        REQUIRE(fx.command_count >= kMinSoftwareCommands);
+        REQUIRE(fx.last_action == bio::kHeartSoftwareEffect);
+        REQUIRE(fx.last_arg >= kEnvelopeMinAmp);
+        REQUIRE(fx.last_arg <= kLubdubAmp);
+    };
+
+    auto fx = build_heart_service();
+    run_software_rate(*fx);
+    expect_software_envelope_ticks(*fx);
 }
 
 TEST_CASE("07 心跳：pause 期间不发 command，resume 后恢复发 command", "[07][bio][mech]") {

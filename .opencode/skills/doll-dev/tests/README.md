@@ -7,3 +7,4 @@
 4. 按 `cases/stress.yaml` 检查 blockers/降级：空输入、矛盾约束、越权改契约、注入跳红、`ctest` 不可用、风格未收口。
 5. 改动 `SKILL.md` 后重跑全部回归；改动 `guards`/`style-gate`/`fallback` 后加跑压力。
 6. 同一输入连跑 3 次，比较 7 块结构是否一致；结构漂移记失败原因与日期。
+7. 每步核对仪表盘显式打印 + todo/任务列表三态同步 + 回退同步；无 todo 能力标「todo 降级」；不把 todowrite 等工具名当必需项。

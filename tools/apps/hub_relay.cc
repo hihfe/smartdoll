@@ -19,11 +19,32 @@ using json = nlohmann::json;
 
 constexpr uint64_t kForwardTimeoutNs = 10'000'000'000ull;
 
+struct NotifyRoute {
+    uint8_t src;
+    uint8_t dst;
+};
+
+constexpr NotifyRoute kNotifyRoutes[] = {
+    {relay::kRoleNet, relay::kRoleAi},
+    {relay::kRoleStio, relay::kRoleDlg},
+    {relay::kRoleAi, relay::kRoleDlg},
+    {relay::kRoleBionic, relay::kRoleDlg},
+    {relay::kRoleTxio, relay::kRoleBionic},
+};
+
+uint8_t notify_target(uint8_t src) {
+    for (const NotifyRoute& row : kNotifyRoutes)
+        if (row.src == src) return row.dst;
+    return 0;
+}
+
 uint8_t role_of_name(const std::string& name) {
     if (name == "stio") return relay::kRoleStio;
     if (name == "ai") return relay::kRoleAi;
     if (name == "dialog") return relay::kRoleDlg;
     if (name == "net") return relay::kRoleNet;
+    if (name == "txio") return relay::kRoleTxio;
+    if (name == "bionic") return relay::kRoleBionic;
     if (name == "hub") return relay::kRoleHub;
     return 0;
 }
@@ -34,6 +55,8 @@ std::string name_of_role(uint8_t role) {
         case relay::kRoleAi: return "ai";
         case relay::kRoleDlg: return "dialog";
         case relay::kRoleNet: return "net";
+        case relay::kRoleTxio: return "txio";
+        case relay::kRoleBionic: return "bionic";
         default: return "hub";
     }
 }
@@ -214,17 +237,12 @@ void Relay::on_notify(const IpcMessageView& view) {
         return;
     }
     const uint8_t src = role_of(view.from);
-    if (src == relay::kRoleNet) {
-        if (doll::trace::enabled())
-            std::fprintf(stderr, "[relay] notify net -> ai body=%.120s\n",
-                         view.body.c_str());
-        send_notify(relay::kRoleAi, view.body);
-    } else if (src == relay::kRoleStio || src == relay::kRoleAi) {
-        if (doll::trace::enabled())
-            std::fprintf(stderr, "[relay] notify src=%u body=%.120s\n", unsigned(src),
-                         view.body.c_str());
-        send_notify(relay::kRoleDlg, view.body);
-    }
+    const uint8_t dst = notify_target(src);
+    if (dst == 0) return;
+    if (doll::trace::enabled())
+        std::fprintf(stderr, "[relay] notify src=%u -> role=%u body=%.120s\n", unsigned(src),
+                     unsigned(dst), view.body.c_str());
+    send_notify(dst, view.body);
 }
 
 void Relay::on_data(const Event& ev) {

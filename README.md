@@ -14,7 +14,7 @@ smartdoll 是一个**多进程、事件驱动**的智能玩偶系统，目标是
 - **对话**：麦克风采集 → 语音识别（ASR）→ 大模型（LLM）→ 语音合成（TTS）→ 扬声器播放。
 - **仿生**：触摸反馈、呼吸节律、体温控制、动作输出与心跳节律，并能与对话状态联动。
 
-主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO（流式）、AI、对话等能力各自运行在独立子进程中（仿生进程与事务 IO 进程目前仍是库形态，未装配为独立进程）。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与监护（崩溃后自动重启待落地）。
+主进程是一个**纯中枢**，不执行业务逻辑；网络、设备 IO（流式/事务）、AI、对话、仿生等能力各自运行在独立子进程中（事务与仿生进程一期走 mock 设备宿主）。任一子进程崩溃都不会波及其它业务，由中枢负责拉起与监护（崩溃后自动重启待落地）。
 
 ## 架构
 
@@ -66,12 +66,12 @@ flowchart LR
 | M0 基础层 | 01 事件分发核心 | [doc/modules/01-dispatcher.md](doc/modules/01-dispatcher.md) | ✅ 已落地 |
 | M0 基础层 | 02 进程间通信（IPC） | [doc/modules/02-ipc.md](doc/modules/02-ipc.md) | ✅ 已落地 |
 | M0 基础层 | 04 定时器 | [doc/modules/04-timer.md](doc/modules/04-timer.md) | ✅ 已落地 |
-| M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | 🚧 HTTP 客户端 + 终端线格式/分帧已落地；hub 终端事件接线待接 |
-| M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | ✅ 流式 + 事务 + 事件型 watch；watch_edge / 真机壳待二期 |
+| M1 子进程 | 03 网络 | [doc/modules/03-network.md](doc/modules/03-network.md) | ✅ HTTP 客户端 + 终端线格式/分帧 + hub 终端事件接线 |
+| M1 子进程 | 05 设备 IO | [doc/modules/05-device-io.md](doc/modules/05-device-io.md) | ✅ 流式 + 事务 + 事件型 watch/watch_edge；流式/事务进程均已装配；真机壳待 BOM |
 | M1 子进程 | 06 AI | [doc/modules/06-ai.md](doc/modules/06-ai.md) | ✅ 契约/编排 + 02 RPC 服务端 + sherpa-onnx（可选）+ 唤醒词 KWS |
 | M2 业务层 | 对话分支（biz-dialog） | [doc/modules/biz-dialog.md](doc/modules/biz-dialog.md) | ✅ 四步编排 + 多轮 + 多会话 + barge-in（本地路） |
-| M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | ✅ 五服务（触摸/呼吸/体温/动作/心跳）+ mock 设备；真机壳待 BOM |
-| M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | 📝 设计完成，待落地 |
+| M2 业务层 | 07 设备服务 | [doc/modules/07-bionic.md](doc/modules/07-bionic.md) | ✅ 五服务（触摸/呼吸/体温/动作/心跳）+ mock 设备；仿生进程已装配；真机壳待 BOM |
+| M2 业务层 | 仿生行为（biz-bionic） | [doc/modules/biz-bionic.md](doc/modules/biz-bionic.md) | ✅ 行为层已落库并随仿生进程装配（mock 设备） |
 
 > 当前仓库以 M0 基础层与 M1 部分模块为主；06 的 ASR/TTS 通过引擎注入缝接入，LLM 经 03 客户端桩走 HTTP/SSE。ASR/TTS 已内置 sherpa-onnx 真机适配层（可选依赖，见下），无动态库时自动回退到桩工厂。
 
@@ -144,7 +144,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-当前共 **520 个 CTest 条目**（476 个 `TEST_CASE`，每个目标再整跑一次 epoll；见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
+当前共 **559 个 CTest 条目**（每个目标再整跑一次 epoll；数量以 `ctest --test-dir build -N` 为准；见 `tests/CMakeLists.txt`），覆盖纯函数、契约审查、机制编排、02 RPC/数据面接入、唤醒流、多进程 mock/real e2e、并发与超时收尾，以及板端 Caddy 反代 TLS/SSE 回归。真机与真 LLM 用例打 `integration` 标签，未配置环境时 SKIP，不影响默认构建；环境契约见 [doc/testing.md](doc/testing.md)。
 
 ### 多进程对话链路（T3）
 
@@ -191,14 +191,18 @@ ctest --test-dir build -R e2e_dialog_llm_real --output-on-failure
 ```
 
 `doll-stio` 会从 `--pcm-in/--pcm-out` 的 `CARD=...` 或数字 `hw:N` 推导 mixer 控制卡；
-播放音量按 `Master` → `PCM` → `Speaker` → `Headphone` 依次查找并解除静音，也支持
-`DOLL_ALSA_CARD`（如 `CARD=AP0316` 或 `hw:1`）、`DOLL_ALSA_PLAYBACK_CONTROL` 覆盖。
-RK809 的 `Playback Path`（默认 `HP`）与 `Capture MIC Path`（默认 `Main Mic`）仍按
-`DOLL_ALSA_PLAYBACK_PATH` / `DOLL_ALSA_CAPTURE_PATH` 设置；USB 声卡没有这些 board
-控件时静默跳过。播放默认软件增益改为 1.0（USB 内置功放不削波，`DOLL_ALSA_GAIN` 可调），
-采集默认 2.0（`DOLL_ALSA_CAPTURE_GAIN`）。播放短写按偏移续写完整块，停止时 `drain`
-排空 ALSA 缓冲再关闭。已在 RK3568 实体机（`plughw:CARD=audio,DEV=0`）验证：
-模拟引擎播放 800ms、真 ASR/真 LLM/真 TTS 播放 14473ms，两次 `doll-hub` 均 `exit=0`。
+播放音量按 `Master` → `PCM` → `Speaker` → `Headphone` 依次查找并解除静音，采集音量按
+`Mic` → `Capture` → `Mic Capture` → `Digital Capture` 依次查找并解除静音、拉到最大，也支持
+`DOLL_ALSA_CARD`（如 `CARD=AP0316` 或 `hw:1`）、`DOLL_ALSA_PLAYBACK_CONTROL`、
+`DOLL_ALSA_CAPTURE_CONTROL` 覆盖。RK809 的 `Playback Path`（默认 `HP`）与
+`Capture MIC Path`（默认 `Main Mic`）仍按 `DOLL_ALSA_PLAYBACK_PATH` /
+`DOLL_ALSA_CAPTURE_PATH` 设置（`DOLL_ALSA_CAPTURE_PATH` 显式设为空字符串时跳过采集枚举；
+`DOLL_ALSA_PLAYBACK_PATH` 缺省或为空仍回退 `HP`）；USB 声卡没有这些 board 控件时静默跳过。播放默认软件增益改为 1.0（USB 内置功放不削波，`DOLL_ALSA_GAIN` 可调），
+采集默认 2.0（RK809）；AP-0316 + 6027 实测采集增益需 12.0（板端脚本 `--mic usb` 自动使用，
+可用 `DOLL_ALSA_CAPTURE_GAIN` 覆盖）。播放短写按偏移续写完整块，停止时 `drain` 排空 ALSA 缓冲再关闭。
+已在 RK3568 实体机（`plughw:CARD=audio,DEV=0`）验证：模拟引擎播放 800ms、真 ASR/真 LLM/真 TTS 播放 14473ms，
+以及真实 6027 麦克风 → 真 ASR → 真 LLM（本地 Caddy 反代）→ 真 TTS → USB 扬声器完整链路，
+`doll-hub` 均 `exit=0`；采集 40.5s 零丢块，播放 13.2s 零丢块（1 次 xrun 自愈）。
 
 耳机麦克风/耳机出声：`DOLL_ALSA_PLAYBACK_PATH=HP`，
 `DOLL_ALSA_CAPTURE_PATH='Hands Free Mic'`。RK809 的 `hw:0,0` 采集只接受 2 声道起，
@@ -216,12 +220,15 @@ tools/board_voice_test.sh --turns 1 --output hp --mic headset
 /opt/doll/board_voice_test.sh --check          # 只检查环境，不启动
 ```
 
-`--output` 支持 `hp` / `spk` / `both` / `hp-no-mic`，`--mic` 支持 `headset` / `main`；
-AP-0316 USB 声卡加 `--pcm 'plughw:CARD=audio,DEV=0'`（按实际声卡名，自动推导控制卡，默认增益 1.0）；
-其他参数（模型、反代、真引擎）不用传。
+`--output` 支持 `hp` / `spk` / `both` / `hp-no-mic`，`--mic` 支持 `headset` / `main` / `usb`；
+AP-0316 USB 声卡加 `--pcm 'plughw:CARD=audio,DEV=0'`（按实际声卡名，自动推导控制卡，默认播放增益 1.0）；
+BOM 声卡麦克风显式用 `--mic usb --pcm 'plughw:CARD=audio,DEV=0'`（跳过 RK809 采集路径枚举，
+由 stio 的 USB capture mixer 打开 `Mic Capture` 采集开关/音量；默认采集增益 12.0 按 6027 实测，
+可用 `--capture-gain` 或 `DOLL_ALSA_CAPTURE_GAIN` 覆盖）；其他参数（模型、反代、真引擎）不用传。
 
-`doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-net`（03 HTTP 客户端）、
-`doll-ai`（06 ASR/TTS/LLM 报文语义）、`doll-dialog`（biz-dialog）四个子进程；
+`doll-hub` 拉起 `doll-stio`（05 WAV 采集/播放）、`doll-txio`（05 事务 IO mock 宿主）、
+`doll-net`（03 HTTP 客户端）、`doll-ai`（06 ASR/TTS/LLM 报文语义）、`doll-dialog`（biz-dialog）、
+`doll-bionic`（07 五服务 + biz-bionic，mock 设备）六个子进程；
 控制面走 UDS，音频走 fork 继承的共享内存环。`--engine mock` 时 ASR/TTS 进程内 mock，
 LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 在给定
 `--llm-url` 时经 03 真连本地反代，否则仍走 03 mock。
@@ -229,8 +236,8 @@ LLM 由 `doll-net --mock` 回脚本 SSE；`--engine real` 走 sherpa-onnx，LLM 
 `--capture-gap-ms`（采集回卷前静音，默认 5000 ms）驱动的多轮 demo。
 
 终端接入：`doll-net --listen <port>`（hub 参数 `--terminal-port <port>`）监听终端 TCP；
-201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面。M2 侧的终端业务
-消费（语音并入 ASR、消息路由）仍待接线。
+201/202/203 经 hub 以 `dst=dialog` 转 M2，终端语音块走 02 数据面并并入 ASR，
+TTS 语音按终端路回封 `NetVoiceBlock` 发回终端；`command=begin/end` 建/结终端会话。
 
 加 `DOLL_TRACE=1` 可打印“采集 → ASR → LLM → TTS → 播放”各中间步骤耗时（模型加载、
 句尾→ASR 终稿、首 token、首块 PCM、首响延迟、整链总时长）；`tests/e2e/` 下相关脚本
@@ -444,18 +451,19 @@ DOLL_SHERPA_TTS_DIR=vendor/sherpa/models/vits-icefall-zh-aishell3 \
 - [x] 01 事件分发核心 + 04 定时器 + 02 IPC
 - [x] 05 流式设备 IO（采集 / 播放 / 共享内存环）
 - [x] 06 AI 域契约、任务编排、mock 引擎与 02 RPC 服务端
-- [x] 05 事务 IO（DeviceShell 注入缝、看门狗、事件型 watch；libperiphery 真壳待 BOM）
+- [x] 05 事务 IO（DeviceShell 注入缝、看门狗、事件型 watch/watch_edge + 独立进程；libperiphery 真壳待 BOM）
 - [x] 03 网络 HTTP 客户端（LLM 文本流、重连退避、02 RPC/客户端桩）
 - [x] 03 终端线格式/accept/消息/语音帧（12B 头 + JSON + PCM）
-- [ ] 03 hub 终端事件接线（201/语音块到 M2）
+- [x] 03 hub 终端事件接线（201/语音块到 M2）
 - [x] 07 仿生设备服务（触摸/呼吸/体温/动作/心跳五服务 + mock 设备）
-- [ ] biz-bionic 行为调度（触摸决策 / 模式切换 / 对话联动）
+- [x] biz-bionic 行为调度（触摸决策 / 模式切换 / 对话联动；随仿生进程装配）
 - [x] 对话分支 biz-dialog 四步流水线（WAV 本地路 + 多轮 + barge-in）
 - [x] 唤醒词：sherpa KWS 常驻流 + 515 → 空闲开会话（mock/真机可选）
 - [x] 主进程拉起与等待（hub 星型转发 + 多进程 mock/real e2e）
 - [ ] 主进程崩溃重启 / SCM_RIGHTS 重连
 - [x] ALSA 扬声器播放路径（AP-0316 USB：RK3568 实体机模拟引擎与真 ASR/LLM/TTS 播放均通过）
-- [ ] 真机接入：ALSA 麦克风真机联调、其余硬件 BOM（sherpa-onnx 已可选接入）
+- [x] ALSA 麦克风采集路径（AP-0316 USB + 6027 真实麦克风：真 ASR → 真 LLM → 真 TTS → USB 扬声器完整链路通过）
+- [ ] 真机接入：其余硬件 BOM（sherpa-onnx 已可选接入）
 
 ## 许可证
 

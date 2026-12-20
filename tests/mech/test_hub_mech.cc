@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <unistd.h>
 
 #include <atomic>
@@ -21,9 +23,35 @@ using namespace doll::test;
 
 namespace {
 
-std::atomic<int> g_hub_sock{0};
-
 constexpr auto kWait = std::chrono::milliseconds(3000);
+constexpr const char* kRoleDialog = "dialog";
+constexpr const char* kRoleBionic = "bionic";
+constexpr const char* kRoleTxio = "txio";
+constexpr const char* kRoleUnknown = "unknown";
+constexpr const char* kBionicNotifyBody = R"({"ev":1050,"reason":1})";
+constexpr const char* kDialogBionicNotifyBody = R"({"dst":"bionic","ev":1000,"state":2})";
+constexpr const char* kTxioDeviceNotifyBody = R"({"ev":452,"dev":1,"code":34})";
+constexpr size_t kExpectedNewRoleCount = 2;
+constexpr size_t kExpectedBoundRoles = 1;
+constexpr int kBionicSayEventId = 1050;
+constexpr int kDlgStateEventId = 1000;
+constexpr int kDeviceEventId = 452;
+constexpr uint32_t kDlgSpeakingState = 2;
+constexpr uint32_t kDeviceEventCode = 34;
+constexpr int kMissingEventId = 0;
+constexpr uint32_t kMissingState = 0;
+constexpr uint32_t kMissingCode = 0;
+
+std::string make_hub_socket_path() {
+    std::string pattern = "/tmp/doll-hub-test-XXXXXX";
+    std::vector<char> buffer(pattern.begin(), pattern.end());
+    buffer.push_back('\0');
+    const int fd = ::mkstemp(buffer.data());
+    if (fd < 0) return {};
+    ::close(fd);
+    ::unlink(buffer.data());
+    return std::string(buffer.data());
+}
 
 struct HubHarness {
     LoopFixture f;
@@ -33,17 +61,21 @@ struct HubHarness {
     EventBox    ai_box;
     EventBox    stio_box;
     EventBox    net_box;
+    EventBox    bionic_box;
+    EventBox    txio_box;
     std::unique_ptr<doll::hub::Relay> relay;
     std::string path;
     PeerId      dlg_id = 0;
     PeerId      ai_id = 0;
     PeerId      stio_id = 0;
     PeerId      net_id = 0;
+    PeerId      bionic_id = 0;
+    PeerId      txio_id = 0;
+    PeerId      unknown_id = 0;
     bool        up = false;
 
-    HubHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), dlg_box(*f.d), ai_box(*f.d), stio_box(*f.d), net_box(*f.d) {
-        path = "/tmp/doll-hub-test-" + std::to_string(::getpid()) + "-" +
-               std::to_string(g_hub_sock.fetch_add(1)) + ".sock";
+    HubHarness() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)), dlg_box(*f.d), ai_box(*f.d), stio_box(*f.d), net_box(*f.d), bionic_box(*f.d), txio_box(*f.d) {
+        path = make_hub_socket_path();
         relay = std::make_unique<doll::hub::Relay>(*f.d, *t, *ip);
         ipc::listen(*ip, path, relay->inbox());
     }
@@ -69,6 +101,22 @@ struct HubHarness {
         return std::nullopt;
     }
 };
+
+PeerId connect_role(HubHarness& h, EventBox& box, const char* role) {
+    const PeerId id = ipc::connect(*h.ip, h.path, box.pipe());
+    h.say_hello(id, role);
+    return id;
+}
+
+bool wait_role_count(HubHarness& h, size_t count) {
+    return wait_until([&] { return h.relay->bound_roles() == count; }, kWait);
+}
+
+void connect_dialog_and_bionic(HubHarness& h) {
+    h.dlg_id = connect_role(h, h.dlg_box, kRoleDialog);
+    h.bionic_id = connect_role(h, h.bionic_box, kRoleBionic);
+    wait_role_count(h, kExpectedNewRoleCount);
+}
 
 }
 
@@ -245,6 +293,192 @@ TEST_CASE("hub：net 断连向 ai 发 peer_down=net", "[hub][mech]") {
     auto fx = build_bound_net();
     run_kill_net(*fx);
     expect_peer_down_notice(*fx);
+}
+
+TEST_CASE("hub：txio 与 bionic 角色均可 hello 绑定", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        size_t roles = 0;
+        PeerId bionic_peer = 0;
+        PeerId txio_peer = 0;
+        uint8_t bionic_role = 0;
+        uint8_t txio_role = 0;
+    };
+
+    auto build_new_role_peers = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        fx->h->bionic_id = connect_role(*fx->h, fx->h->bionic_box, kRoleBionic);
+        fx->h->txio_id = connect_role(*fx->h, fx->h->txio_box, kRoleTxio);
+        wait_role_count(*fx->h, kExpectedNewRoleCount);
+        return fx;
+    };
+    auto run_read_roles = [](Fx& fx) {
+        fx.roles = fx.h->relay->bound_roles();
+        fx.bionic_peer = fx.h->relay->peer_of(relay::kRoleBionic);
+        fx.txio_peer = fx.h->relay->peer_of(relay::kRoleTxio);
+        fx.bionic_role = fx.h->relay->role_of(fx.bionic_peer);
+        fx.txio_role = fx.h->relay->role_of(fx.txio_peer);
+    };
+    auto expect_roles_bound = [](const Fx& fx) {
+        INFO("等待角色绑定上限 " << kWait.count() << "ms，实际角色数 " << fx.roles);
+        REQUIRE(fx.roles == kExpectedNewRoleCount);
+        REQUIRE(fx.bionic_peer != 0);
+        REQUIRE(fx.txio_peer != 0);
+        REQUIRE(fx.bionic_role == relay::kRoleBionic);
+        REQUIRE(fx.txio_role == relay::kRoleTxio);
+    };
+
+    auto fx = build_new_role_peers();
+    run_read_roles(*fx);
+    expect_roles_bound(*fx);
+}
+
+TEST_CASE("hub：未知角色 hello 不进入角色表", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        size_t roles = 0;
+        uint8_t unknown_role = 0xff;
+    };
+
+    auto build_unknown_and_known = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        fx->h->unknown_id = connect_role(*fx->h, fx->h->stio_box, kRoleUnknown);
+        fx->h->dlg_id = connect_role(*fx->h, fx->h->dlg_box, kRoleDialog);
+        wait_role_count(*fx->h, kExpectedBoundRoles);
+        return fx;
+    };
+    auto run_read_unknown_role = [](Fx& fx) {
+        fx.roles = fx.h->relay->bound_roles();
+        fx.unknown_role = fx.h->relay->role_of(fx.h->unknown_id);
+    };
+    auto expect_only_known_bound = [](const Fx& fx) {
+        INFO("等待合法角色绑定上限 " << kWait.count() << "ms，实际角色数 " << fx.roles);
+        REQUIRE(fx.roles == kExpectedBoundRoles);
+        REQUIRE(fx.unknown_role == 0);
+    };
+
+    auto fx = build_unknown_and_known();
+    run_read_unknown_role(*fx);
+    expect_only_known_bound(*fx);
+}
+
+TEST_CASE("hub：bionic 无 dst 的 notify 转给 dialog", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        std::optional<IpcMessageView> delivered;
+        int event_id = 0;
+    };
+
+    auto build_dialog_bionic = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        connect_dialog_and_bionic(*fx->h);
+        return fx;
+    };
+    auto run_bionic_notify = [](Fx& fx) {
+        IpcMessage message{};
+        message.body = kBionicNotifyBody;
+        ipc::notify(*fx.h->ip, fx.h->bionic_id, std::move(message));
+        fx.delivered = fx.h->wait_message(fx.h->dlg_box, kTypeIpcNotify, kWait);
+        if (fx.delivered) {
+            const auto parsed = nlohmann::json::parse(fx.delivered->body, nullptr, false);
+            if (!parsed.is_discarded()) fx.event_id = parsed.value("ev", kMissingEventId);
+        }
+    };
+    auto expect_dialog_delivery = [](const Fx& fx) {
+        INFO("等待转给 dialog 上限 " << kWait.count() << "ms，实际 body="
+                                    << (fx.delivered ? fx.delivered->body : "<none>"));
+        REQUIRE(fx.delivered.has_value());
+        REQUIRE(fx.event_id == kBionicSayEventId);
+    };
+
+    auto fx = build_dialog_bionic();
+    run_bionic_notify(*fx);
+    expect_dialog_delivery(*fx);
+}
+
+TEST_CASE("hub：dialog notify 指定 dst=bionic 时转发到 bionic", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        std::optional<IpcMessageView> delivered;
+        int event_id = 0;
+        uint32_t state = 0;
+    };
+
+    auto build_dialog_bionic = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        connect_dialog_and_bionic(*fx->h);
+        return fx;
+    };
+    auto run_dialog_notify = [](Fx& fx) {
+        IpcMessage message{};
+        message.body = kDialogBionicNotifyBody;
+        ipc::notify(*fx.h->ip, fx.h->dlg_id, std::move(message));
+        fx.delivered = fx.h->wait_message(fx.h->bionic_box, kTypeIpcNotify, kWait);
+        if (fx.delivered) {
+            const auto parsed = nlohmann::json::parse(fx.delivered->body, nullptr, false);
+            if (!parsed.is_discarded()) {
+                fx.event_id = parsed.value("ev", kMissingEventId);
+                fx.state = parsed.value("state", kMissingState);
+            }
+        }
+    };
+    auto expect_bionic_delivery = [](const Fx& fx) {
+        INFO("等待转给 bionic 上限 " << kWait.count() << "ms，实际 body="
+                                    << (fx.delivered ? fx.delivered->body : "<none>"));
+        REQUIRE(fx.delivered.has_value());
+        REQUIRE(fx.event_id == kDlgStateEventId);
+        REQUIRE(fx.state == kDlgSpeakingState);
+    };
+
+    auto fx = build_dialog_bionic();
+    run_dialog_notify(*fx);
+    expect_bionic_delivery(*fx);
+}
+
+TEST_CASE("hub：txio 无 dst 的 notify 转给 bionic", "[hub][mech]") {
+    struct Fx {
+        std::unique_ptr<HubHarness> h;
+        std::optional<IpcMessageView> delivered;
+        int event_id = 0;
+        uint32_t code = 0;
+    };
+
+    auto build_txio_bionic = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<HubHarness>();
+        fx->h->bionic_id = connect_role(*fx->h, fx->h->bionic_box, kRoleBionic);
+        fx->h->txio_id = connect_role(*fx->h, fx->h->txio_box, kRoleTxio);
+        wait_role_count(*fx->h, kExpectedNewRoleCount);
+        return fx;
+    };
+    auto run_txio_notify = [](Fx& fx) {
+        IpcMessage message{};
+        message.body = kTxioDeviceNotifyBody;
+        ipc::notify(*fx.h->ip, fx.h->txio_id, std::move(message));
+        fx.delivered = fx.h->wait_message(fx.h->bionic_box, kTypeIpcNotify, kWait);
+        if (fx.delivered) {
+            const auto parsed = nlohmann::json::parse(fx.delivered->body, nullptr, false);
+            if (!parsed.is_discarded()) {
+                fx.event_id = parsed.value("ev", kMissingEventId);
+                fx.code = parsed.value("code", kMissingCode);
+            }
+        }
+    };
+    auto expect_bionic_delivery = [](const Fx& fx) {
+        INFO("等待 txio 转给 bionic 上限 " << kWait.count() << "ms，实际 body="
+                                       << (fx.delivered ? fx.delivered->body : "<none>"));
+        REQUIRE(fx.delivered.has_value());
+        REQUIRE(fx.event_id == kDeviceEventId);
+        REQUIRE(fx.code == kDeviceEventCode);
+    };
+
+    auto fx = build_txio_bionic();
+    run_txio_notify(*fx);
+    expect_bionic_delivery(*fx);
 }
 
 TEST_CASE("hub：角色表读写并发不崩且绑定结果可见", "[hub][mech]") {

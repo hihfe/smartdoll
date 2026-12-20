@@ -1,6 +1,6 @@
 # 07 仿生进程（Bionic）
 
-> **落地状态**：契约与五服务已落库（`src/07-bionic/`，静态库 `bio`），设备经注入的 `DeviceFactory` mock；**仿生进程与 biz-bionic 尚未装配/落地**（见 [Architecture](../Architecture.md) 状态列与 [biz-bionic](./biz-bionic.md) 设计稿标记）。
+> **落地状态**：契约与五服务已落库（`src/07-bionic/`，静态库 `bio`），设备经注入的 `DeviceFactory` mock；仿生进程 `doll-bionic` 已装配（07 五服务 + biz-bionic 行为层 + 05 mock 事务宿主），真机壳待 BOM。
 
 > 自底向上第四层（M2 业务层·仿生分支，与 [biz-dialog](./biz-dialog.md) 同层、**各一独立进程**）：仿生域，一份文档、一个进程——**各仿生设备服务的唯一归属**：触摸服务、呼吸服务、体温服务、动作服务、心跳服务；**独立仿生进程 = 07 壳 + biz-bionic 行为脑（同进程部署）**：07 答"**能做什么、怎么做**"（服务 = 动词表 + 设备绑定），"**什么时候做什么**"归 biz-bionic（M2 行为调度，号段 1050–1099，见 [biz-bionic.md](./biz-bionic.md)）——触摸决策与行为触发都在行为层，**每次反射都经行为层决策**，调度最纯粹；同进程只省跨进程弹射，模块边界（契约、号段）不合并，与对话分支的联动一律经 02 事件（1000/1003 入、1050–1099 出）。统一服务契约（`start`/`stop`/`configure`/`trigger` + 事件上报）与号段 600–699 在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)，设备归 [05](./05-device-io.md)；策略行见 [../policy.md](../policy.md)，机械性切面见 [../with.md](../with.md)。
 

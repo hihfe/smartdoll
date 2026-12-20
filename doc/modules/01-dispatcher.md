@@ -13,7 +13,7 @@
 3. **路由分发**：按事件自带的 `pipe`（收件地址）投到对应管道，01 不持归属表。
 4. **执行回流**：线程池消费 `Task`（BS::thread_pool），结果以 `Event` 回流，闭环。
 5. **薄封装**：开源库各包一层（事件后端 `io_uring`/`epoll`、moodycamel、BS::thread_pool；Boost.Heap 封装归 04），统一错误码与生命周期；库类型不出模块边界、不出各自翻译单元。
-6. **背压与错误拦截**：队列满按类型分策略（`kBlock` 阻塞 / `kDropCount` 丢弃计数 / `kKeepLatest` 留最新——现状：后两者满 `kQueueHighWater`（4096）丢新计数，`kKeepLatest` 尚是丢新退化形、`kBlock` 恒不丢且无阻塞点，阻塞与丢旧留新待落地）；库错误在本层截获（`translate` 就地转 `kTypeError`；SQ 满等库异常例外仍可能上抛，见规则"错误拦截"）。
+6. **背压与错误拦截**：队列满按类型分策略（`kBlock` 满 `kQueueHighWater` 阻塞投递方 / `kDropCount` 丢弃新事件计数 / `kKeepLatest` 逐条丢旧留新并计数）；库错误在本层截获（`translate` 就地转 `kTypeError`；SQ 满等挂单失败合成 `kTypeError`，不上抛，见规则"错误拦截"）。
 
 **不负责**：业务逻辑（M2）、IPC 协议语义（02）、时间堆与定时语义（04；timerfd 与设时归 04，读申请单走本层收货口）、设备与网络（03/05）。
 
@@ -254,9 +254,9 @@ void drain_pipe(std::shared_ptr<Pipe>);   // 同管道消费串行：一批一�
 | `close_pipe(Dispatcher&, PipeId)` | 任意线程 | 注销管道（残留事件丢弃） |
 | `queue_len(Dispatcher&)` | 任意线程 | 入队点观测：队列深度（背压判定用） |
 | `run(Dispatcher&)` | 循环线程 | 进入事件循环，阻塞到 stop |
-| `stop(Dispatcher&)` | 任意线程 | 现状：置位 → 唤醒 → drain 队列（一次 `dispatch_to_pipes` 收尾）；不等在飞结清、不释放（释放归 `~Dispatcher`）。停后 `post`/`submit`/`submit_op` 拒绝（`live`），`open_pipe`/`close_pipe`/`queue_len` 无 `live` 照常可用（设计目标：等在飞结清 → 释放退出、门面一律拒绝，待落地） |
+| `stop(Dispatcher&)` | 任意线程 | 置位 → 唤醒 → drain 队列（一次 `dispatch_to_pipes` 收尾）；停后 `post`/`submit`/`submit_op`/`cancel_fd`/`open_pipe`/`close_pipe`/`queue_len` 一律经 `live` 拒绝；资源释放归 `~Dispatcher` |
 
-现状：仅 `post` / `submit` / `submit_op` 的实现体以 `with(live(d), …)` 起手；`open_pipe` / `close_pipe` / `queue_len` 尚未包 `live`（stop 后照常可用）。「stop 后各门面一律拒绝」为设计目标（待落地）——落地后同样不靠每个函数自查（`live` 切面见 [../with.md](../with.md)）。
+门面停后一律以 `with(live(d), …)` 起手（含 `open_pipe` / `close_pipe` / `cancel_fd` / `queue_len`；见 [../with.md](../with.md)）。
 
 **单提交者**：申请单只由事件循环线程经 `submit_op()` 提交（后端 `arm` 挂单）；其他线程要发起申请单一律 `post()`，由循环代交。并发提交由 moodycamel 队列接住。阻塞型设备调用不经申请单：走 `submit()` 进线程池代跑、完成后 `post()` 回流（05 事务侧，见 [05](./05-device-io.md)）；事件型设备的常驻读申请单照常经 `submit_op`。
 
@@ -425,7 +425,6 @@ void bionic::on_touch(Bionic& bb, 触摸点 t) {
 - **生命周期**：账本条目生死走 `ticket`/`settle`；`OpCtx` 统一由账本持有，禁裸 `new/delete`。
 - **取消**：摘账本条目/取消在飞申请单，条目里存的事件随之作废、永不投出；迟到的完成项走 `settle`（不进翻译、不产生事件），结账照常。定时器取消语义归 04。
 - **定时器**：机制只有一张 timerfd 读申请单（`IoKind::kTimerWait` → `kTypeTimeout`）；时间堆、timerfd 设时、语义句柄、到期交付全在 04。
-- **背压**：不写分支、写行——每事件的满时策略就是它的 `EventDef` 行（`Qos::kBlock` 关键阻塞（现状：恒不丢——队列无界、无阻塞点，"队列满"对 kBlock 永不发生；设计目标：满时阻塞投递方，队列上限落地后生效） / `kDropCount` 丢弃计数（满 `kQueueHighWater` = 4096 丢新并计数） / `kKeepLatest` 留最新（现状：暂同 kDropCount 丢新——代码注释自认"丢旧留新启用前的退化形"，无行使用，待启用），见 [../policy.md](../policy.md)），`should_drop` 查表；新增事件不出行就定义不出来（编译期审查），号段主人在自己契约块出行。
-- **错误拦截**：负错误码在 `translate` 转 `kTypeError` 事件或丢弃（设计目标：不把库错误抛给上层；现状：`submit_now` 取不到 SQE 时 `throw std::runtime_error("disp: SQ 满")`，经 `submit_op` / `rearm` / 代交路可达调用方）。
-- **stop()**：现状——置位 → 唤醒 → `dispatch_to_pipes` drain 队列（循环没跑时这里收尾），不等在飞结清、不释放（释放归 `~Dispatcher` / `DispatcherPtr` 析构）；停后 `post`/`submit`/`submit_op` 拒绝（`live`），`open_pipe`/`close_pipe`/`queue_len` 无 `live` 照常可用。设计目标——等在飞结清 → 释放退出、之后门面调用一律拒绝（`live`），待落地。
+- **背压**：不写分支、写行——每事件的满时策略就是它的 `EventDef` 行（`Qos::kBlock` 关键阻塞：满 `kQueueHighWater` 阻塞投递方、排空后放行 / `kDropCount` 满 `kQueueHighWater` = 4096 丢新并计数 / `kKeepLatest` 满水位丢旧留新并计数，见 [../policy.md](../policy.md)），`should_drop` 查表；新增事件不出行就定义不出来（编译期审查），号段主人在自己契约块出行。
+- **错误拦截**：负错误码在 `translate` 转 `kTypeError` 事件或丢弃；挂单失败（SQ 满/fd 同向占用等）在本层合成错误完成项转 `kTypeError`，不把库错误抛给上层（现状：`submit_now` 统一走完成项收割）。
 - **优化预留**：回流争用高时可换"每生产者 SPSC 邮箱 + 分发器汇总"，`post()` 契约不变。

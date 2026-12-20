@@ -50,6 +50,10 @@ struct IpcHarness {
     }
 };
 
+constexpr size_t   kLargeBlockBytes = 600 * 1024; // 超过 kRingBytes(1MiB) 一半，不释放第二块放不下
+constexpr uint64_t kFastBackoffStep0Ns = 30'000'000ull;
+constexpr uint64_t kFastBackoffStep1Ns = 60'000'000ull;
+
 std::vector<std::byte> bytes_of(const std::string& s) {
     std::vector<std::byte> v(s.size());
     for (size_t i = 0; i < s.size(); ++i) v[i] = std::byte{uint8_t(s[i])};
@@ -652,4 +656,145 @@ TEST_CASE("02：大帧短写——按 offset 续写，整帧送达", "[02]") {
     auto fx = build_loopback_with_tiny_sndbuf();
     run_big_request_roundtrip(*fx);
     expect_whole_frame_delivered_and_reconciled(*fx);
+}
+
+TEST_CASE("02：block 切面 exit 自动 release 块槽位", "[02]") {
+    struct Fx {
+        std::unique_ptr<IpcHarness> h;
+        std::vector<std::byte> payload;
+        bool wrote_first = false;
+        bool ready_first = false;
+        bool body_ran = false;
+        size_t body_len = 0;
+        bool wrote_second = false;
+        bool ready_second = false;
+        DataBlockView first{};
+        DataBlockView second{};
+    };
+
+    auto build_large_block_pair = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<IpcHarness>();
+        fx->payload.assign(kLargeBlockBytes, std::byte{0x5a});
+        return fx;
+    };
+    auto run_scoped_block_then_reuse_ring = [](Fx& fx) {
+        fx.wrote_first = ipc::write_data(*fx.h->ip, fx.h->peer, fx.payload);
+        fx.ready_first = fx.h->box.wait_type(kTypeIpcDataReady, ms(3000));
+        if (fx.ready_first) {
+            fx.first = std::any_cast<DataBlockView>(fx.h->find(kTypeIpcDataReady)->payload);
+            Aspect aspect = ipc::block(*fx.h->ip, fx.first);
+            with(std::move(aspect), [&fx](const DataBlockView& view) {
+                fx.body_ran = true;
+                fx.body_len = view.len;
+            });
+        }
+        fx.wrote_second = ipc::write_data(*fx.h->ip, fx.h->peer, fx.payload);
+        fx.ready_second = wait_until(
+            [&] { return fx.h->box.count(kTypeIpcDataReady) >= 2; }, ms(3000));
+        if (fx.ready_second) {
+            auto ev = fx.h->find(kTypeIpcDataReady, 1);
+            if (ev) fx.second = std::any_cast<DataBlockView>(ev->payload);
+            ipc::release(*fx.h->ip, fx.second);
+        }
+    };
+    auto expect_block_consumed_and_slot_freed = [](const Fx& fx) {
+        REQUIRE(fx.wrote_first);
+        REQUIRE(fx.ready_first);
+        REQUIRE(fx.body_ran);
+        REQUIRE(fx.body_len == fx.payload.size());
+        REQUIRE(fx.wrote_second);
+        REQUIRE(fx.ready_second);
+    };
+
+    auto fx = build_large_block_pair();
+    run_scoped_block_then_reuse_ring(*fx);
+    expect_block_consumed_and_slot_freed(*fx);
+}
+
+TEST_CASE("02：控制面消息 seq 逐对端递增", "[02]") {
+    struct Fx {
+        std::unique_ptr<IpcHarness> h;
+        IpcMessage first{};
+        IpcMessage second{};
+        bool two_seen = false;
+        uint64_t seq1 = 0;
+        uint64_t seq2 = 0;
+    };
+
+    auto build_loopback_pair = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<IpcHarness>();
+        fx->first.body = "one";
+        fx->second.body = "two";
+        return fx;
+    };
+    auto run_two_notifies = [](Fx& fx) {
+        ipc::notify(*fx.h->ip, fx.h->peer, fx.first);
+        ipc::notify(*fx.h->ip, fx.h->peer, fx.second);
+        fx.two_seen = fx.h->box.wait_count(2, ms(3000));
+        auto e1 = fx.h->find(kTypeIpcNotify);
+        auto e2 = fx.h->find(kTypeIpcNotify, 1);
+        if (e1) fx.seq1 = std::any_cast<IpcMessageView>(e1->payload).head.seq;
+        if (e2) fx.seq2 = std::any_cast<IpcMessageView>(e2->payload).head.seq;
+    };
+    auto expect_seq_increments_one_by_one = [](const Fx& fx) {
+        REQUIRE(fx.two_seen);
+        REQUIRE(fx.seq1 == 1u);
+        REQUIRE(fx.seq2 == 2u);
+    };
+
+    auto fx = build_loopback_pair();
+    run_two_notifies(*fx);
+    expect_seq_increments_one_by_one(*fx);
+}
+
+TEST_CASE("02：断线后按退避自动重连，PeerId 复用并可继续通信", "[02]") {
+    struct Fx {
+        std::unique_ptr<IpcHarness> h;
+        std::vector<Backoff> rows{{0, kFastBackoffStep0Ns}, {1, kFastBackoffStep1Ns}};
+        PeerId original = 0;
+        bool broken_seen = false;
+        bool reconnected = false;
+        bool peer_id_stable = false;
+        IpcMessage probe{};
+        bool notify_seen = false;
+    };
+
+    auto build_loopback_with_fast_backoff = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<IpcHarness>();
+        fx->original = fx->h->peer;
+        fx->probe.body = "after-reconnect";
+        ipc::set_backoff_rows(*fx->h->ip, fx->rows);
+        return fx;
+    };
+    auto run_kill_then_wait_reconnect = [](Fx& fx) {
+        ipc::kill_peer(*fx.h->ip, fx.original);
+        fx.broken_seen = fx.h->box.wait_type(kTypeIpcBroken, ms(2000));
+        fx.reconnected = wait_until(
+            [&] {
+                const auto ids = ipc::peer_ids(*fx.h->ip);
+                if (ids.size() != 2) return false;
+                return std::find(ids.begin(), ids.end(), fx.original) != ids.end();
+            },
+            ms(3000));
+        if (fx.reconnected) {
+            const auto ids = ipc::peer_ids(*fx.h->ip);
+            fx.peer_id_stable = std::find(ids.begin(), ids.end(), fx.original) != ids.end();
+            ipc::notify(*fx.h->ip, fx.original, fx.probe);
+            fx.notify_seen = fx.h->box.wait_type(kTypeIpcNotify, ms(2000));
+        }
+    };
+    auto expect_reconnect_reuses_peer_and_delivers = [](const Fx& fx) {
+        REQUIRE(fx.h->peers_up);
+        REQUIRE(fx.broken_seen);
+        REQUIRE(fx.reconnected);
+        REQUIRE(fx.peer_id_stable);
+        REQUIRE(fx.notify_seen);
+    };
+
+    auto fx = build_loopback_with_fast_backoff();
+    run_kill_then_wait_reconnect(*fx);
+    expect_reconnect_reuses_peer_and_delivers(*fx);
 }

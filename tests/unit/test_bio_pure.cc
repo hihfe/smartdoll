@@ -33,6 +33,22 @@ constexpr double kAboveTargetC = kTargetC + 0.8;
 constexpr uint32_t kTouchPart = 7;
 constexpr uint64_t kDebounceNs = 20'000'000;
 constexpr uint64_t kMergeNs = 30'000'000;
+const bio::HeartRateRow kSoftwareRateRow{"lubdub", 60, 0.6, bio::kHeartSoftwareEffect};
+const bio::HeartRateRow kDriverRateRow{"calm", 60, 0.6, 1};
+const bio::HeartRateRow kInvalidRateRow{"zero", 0, 0.6, 1};
+constexpr uint64_t kHeartTestPeriodNs = kSecondNs;
+constexpr uint64_t kFirstPeakNs = kHeartTestPeriodNs * 15 / 100;
+constexpr uint64_t kValleyNs = kHeartTestPeriodNs * 25 / 100;
+constexpr uint64_t kSecondPeakNs = kHeartTestPeriodNs * 35 / 100;
+constexpr uint64_t kZeroPeriodNs = 0;
+constexpr uint64_t kStartElapsedNs = 0;
+constexpr uint64_t kLastTickOffsetNs = 1;
+constexpr double kZeroAmp = 0.0;
+constexpr double kPeakAmp = 1.0;
+constexpr double kEndTolerance = 0.05;
+constexpr double kUnitScale = 1.0;
+constexpr double kEnvelopeAmp = 0.8;
+constexpr double kEnvelopeScale = 0.5;
 
 constexpr std::array kAllEventRows{kTypeSvcState,  kTypeSvcError, kTypeSvcDone,
                                    kTypeTouch,     kTypeBreathTick,
@@ -173,6 +189,116 @@ TEST_CASE("07：heart_period_ns 把 BPM 换算成纳秒周期，0 BPM 无周期"
     auto fx = build_bpm_inputs();
     run_period_conversion(*fx);
     expect_nanosecond_period(*fx);
+}
+
+TEST_CASE("07：heart_envelope 生成 lub-dub 双峰，起点/谷值/终点归零且第二峰较低", "[07][bio][pure]") {
+    struct Fx {
+        double start_amp = 0;
+        double first_peak_amp = 0;
+        double valley_amp = 0;
+        double second_peak_amp = 0;
+        double end_amp = 0;
+    };
+
+    auto build_phases = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_envelope_samples = [](Fx& fx) {
+        fx.start_amp = bio::heart_envelope(kStartElapsedNs, kHeartTestPeriodNs, kPeakAmp,
+                                           kUnitScale);
+        fx.first_peak_amp = bio::heart_envelope(kFirstPeakNs, kHeartTestPeriodNs, kPeakAmp,
+                                                kUnitScale);
+        fx.valley_amp = bio::heart_envelope(kValleyNs, kHeartTestPeriodNs, kPeakAmp,
+                                            kUnitScale);
+        fx.second_peak_amp = bio::heart_envelope(kSecondPeakNs, kHeartTestPeriodNs, kPeakAmp,
+                                                 kUnitScale);
+        fx.end_amp = bio::heart_envelope(kHeartTestPeriodNs - kLastTickOffsetNs,
+                                         kHeartTestPeriodNs, kPeakAmp, kUnitScale);
+    };
+    auto expect_double_pulse = [](const Fx& fx) {
+        REQUIRE(fx.start_amp == Catch::Approx(kZeroAmp));
+        REQUIRE(fx.first_peak_amp == Catch::Approx(kPeakAmp));
+        REQUIRE(fx.valley_amp == Catch::Approx(kZeroAmp));
+        REQUIRE(fx.second_peak_amp < fx.first_peak_amp);
+        REQUIRE(fx.second_peak_amp > kZeroAmp);
+        REQUIRE(fx.end_amp < kEndTolerance);
+    };
+
+    auto fx = build_phases();
+    run_envelope_samples(*fx);
+    expect_double_pulse(*fx);
+}
+
+TEST_CASE("07：heart_envelope 按 scale 线性缩放峰值", "[07][bio][pure]") {
+    struct Fx {
+        double full_amp = 0;
+        double scaled_amp = 0;
+    };
+
+    auto build_inputs = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_envelope = [](Fx& fx) {
+        fx.full_amp = bio::heart_envelope(kFirstPeakNs, kHeartTestPeriodNs, kEnvelopeAmp,
+                                          kUnitScale);
+        fx.scaled_amp = bio::heart_envelope(kFirstPeakNs, kHeartTestPeriodNs, kEnvelopeAmp,
+                                            kEnvelopeScale);
+    };
+    auto expect_linear_scale = [](const Fx& fx) {
+        REQUIRE(fx.full_amp == Catch::Approx(kEnvelopeAmp));
+        REQUIRE(fx.scaled_amp == Catch::Approx(kEnvelopeAmp * kEnvelopeScale));
+    };
+
+    auto fx = build_inputs();
+    run_envelope(*fx);
+    expect_linear_scale(*fx);
+}
+
+TEST_CASE("07：heart_envelope 零周期边界不产包络", "[07][bio][pure]") {
+    struct Fx {
+        double zero_period_amp = kPeakAmp;
+    };
+
+    auto build_inputs = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_envelope = [](Fx& fx) {
+        fx.zero_period_amp = bio::heart_envelope(kFirstPeakNs, kZeroPeriodNs, kEnvelopeAmp,
+                                                 kEnvelopeScale);
+    };
+    auto expect_zero_envelope = [](const Fx& fx) {
+        REQUIRE(fx.zero_period_amp == Catch::Approx(kZeroAmp));
+    };
+
+    auto fx = build_inputs();
+    run_envelope(*fx);
+    expect_zero_envelope(*fx);
+}
+
+TEST_CASE("07：heart_tick_period_ns 软件波形按渲染节拍、驱动波形按 BPM 周期", "[07][bio][pure]") {
+    struct Fx {
+        uint64_t software_period_ns = 0;
+        uint64_t driver_period_ns = 0;
+        uint64_t invalid_period_ns = 0;
+    };
+
+    auto build_rows = [] {
+        return std::make_unique<Fx>();
+    };
+    auto run_period_selection = [](Fx& fx) {
+        fx.software_period_ns = bio::heart_tick_period_ns(kSoftwareRateRow);
+        fx.driver_period_ns = bio::heart_tick_period_ns(kDriverRateRow);
+        fx.invalid_period_ns = bio::heart_tick_period_ns(kInvalidRateRow);
+    };
+    auto expect_tick_periods = [](const Fx& fx) {
+        REQUIRE(fx.software_period_ns == bio::kHeartRenderTickNs);
+        REQUIRE(fx.driver_period_ns == kSecondNs);
+        REQUIRE(fx.invalid_period_ns == kZeroPeriodNs);
+    };
+
+    auto fx = build_rows();
+    run_period_selection(*fx);
+    expect_tick_periods(*fx);
 }
 
 TEST_CASE("07：temp_convert 按 1/16°C 系数把原始读数换成摄氏", "[07][bio][pure]") {

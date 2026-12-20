@@ -52,7 +52,7 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
                                  Aspect defer(Dispatcher& d);                  // 已落地（01 代跑，03/05/06 用；必须最内层）
                                  Aspect intercept(const ErrPolicy& row);        // 待落地（错误拦截）
                                  with_detail::Backpressure backpressure(Dispatcher& d, const Event& ev);   // 行指针随事件（ev.def 的 qos 行）
-                                 Aspect block(Ipc&, DataBlockView&);          // 住 02（ipc.h 声明，定义待数据面接线）
+                                 Aspect block(Ipc&, DataBlockView&);          // 住 02（ipc.h 声明 + ipc.cc 定义）
                                  Aspect heap(Timer&);                         // 住 04（tmr_internal.h 声明）
                                  Aspect rpc(Ipc&, PeerId, std::string_view op, const nlohmann::json& args,   // 待落地（03/06 桩壳）
                                             PipeId ev_pipe, const OpPolicy& row, uint64_t timeout_ns);
@@ -73,7 +73,7 @@ template <Ledger Tab, class Key> with_detail::Settle<Tab, std::remove_reference_
 | `defer(d)` | `Dispatcher` 指针 | 本体提交线程池，`with` 立即返回默认值 | —（收尾归本体/后续 settle） | — | 03 connect、05 ioctl、06 ASR/TTS 代跑 |
 | `intercept（err 行）`（待落地） | `ErrPolicy` 行指针 | — | `expected` 落空 → 查行处置，不抛上层 | — | 01 translate、02/03 decode、05/06 推理 |
 | `backpressure(d, ev)` | `Dispatcher` + `Event`（qos 行随 `ev.def`） | 查 `qos` 行（阻塞/丢弃计数/留最新） | 丢弃即计数（记 `backpressure_drop` 日志） | — | 01 投队列、02/03/05 环写 |
-| `block(ip, view)`（定义待接线） | `Ipc` + 块视图 | — | 语义住 [02](modules/02-ipc.md)（见定义行） | — | 03/05/06 的"用完必须 release" |
+| `block(ip, view)`（定义住 02） | `Ipc` + 块视图 | — | 语义住 [02](modules/02-ipc.md)（见定义行） | — | 03/05/06 的"用完必须 release" |
 | `heap(t)` | `Timer` 指针 | 语义住 [04](modules/04-timer.md)（见定义行） | 语义住 [04](modules/04-timer.md)（见定义行） | — | 04 的"动堆必重设" |
 | `rpc(ip, peer, "op", args, ev_pipe, row, timeout)`（待落地） | 对端 + 报文参数 / `OpPolicy` 行 | 组报文 + 经 02 发请求 | 销账 + 错误码翻译 + 事件翻号段投递 | 发送失败/超时：错误码回填 | 03/06/07 客户端桩壳 |
 

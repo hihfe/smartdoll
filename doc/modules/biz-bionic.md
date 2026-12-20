@@ -1,6 +1,6 @@
 # 仿生行为（biz-bionic）
 
-> **状态：设计稿（未落地）**——`src/biz-bionic/` 与 `include/bionic.h` 尚未创建，1050–1052 事件行目前只在本文定义；落地前按设计文档阅读，不要当作已实现契约。
+> **状态：已落地**——`src/biz-bionic/` 与 `include/bionic.h` 已创建，1050–1052 事件行已落地；行为层已随 `doll-bionic` 仿生进程装配（一期设备走 mock 宿主）。
 
 > 自底向上第四层（M2 业务层，与 [biz-dialog](./biz-dialog.md) 同层、**各一独立进程**）：仿生行为域，一份文档、**部署随独立仿生进程（与 [07](./07-bionic.md) 同进程：07 的壳 + 本模块的行为脑）**——**什么时候做什么**的唯一归属：触摸决策、模式切换、对话联动。07 答"能做什么、怎么做"（服务与库表住彼），本模块答"什么时候做什么"——**每次反射都经行为层决策**，07 不自作主张。与对话分支（[biz-dialog](./biz-dialog.md)，独立进程）**只经 02 事件联动**：入 = `kTypeDlgState`（1000）/`kTypeDlgCue`（1003），出 = `kTypeBionicSay`（1050）/`kTypeBionicMode`（1051）；`kTypeBionicModeTimer`（1052）只是进程内 04 定时模板事件，不经 02。契约与号段 1050–1099（`kBiz`）在本模块定死；事件循环与投递归 [01](./01-dispatcher.md)，IPC 归 [02](./02-ipc.md)，定时语义归 [04](./04-timer.md)（本模块持且仅持模式 TTL 一个句柄），设备服务归 [07](./07-bionic.md)，设备归 [05](./05-device-io.md)；策略行见 [../policy.md](../policy.md)，机械性切面见 [../with.md](../with.md)。
 

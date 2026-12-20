@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <any>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -99,13 +101,7 @@ struct OpTable {
 class Dispatcher {
 public:
 
-    struct EnqueueLane {
-        std::mutex mu;
-        std::unique_ptr<moodycamel::ProducerToken> token;
-    };
-
     std::unique_ptr<disp::detail::Proactor> proactor;
-    MpmcQueue  queue;
     ThreadPool pool;
     OpTable    ops;
     int        wake_fd = -1;
@@ -117,22 +113,46 @@ public:
     std::unordered_map<PipeId, std::shared_ptr<Pipe>> pipes;
     PipeId     next_pipe = 1;
     std::atomic<size_t> dropped{0};
+    std::atomic<size_t> blocked_producers{0};
     std::mutex lanes_mu;
-    std::unordered_map<PipeId, std::unique_ptr<EnqueueLane>> lanes;
+    std::condition_variable space_cv;
+    std::unordered_map<PipeId, std::deque<Event>> lanes;
+    size_t queued = 0;
 
-    void enqueue(Event&& ev) {
-        EnqueueLane* lane = nullptr;
-        {
-            std::lock_guard lk(lanes_mu);
-            auto& slot = lanes[ev.pipe];
-            if (!slot) {
-                slot = std::make_unique<EnqueueLane>();
-                slot->token = queue.make_token();
+    void evict_oldest_keep_latest_locked(PipeId pipe) {
+        auto victim = lanes.end();
+        if (auto it = lanes.find(pipe); it != lanes.end() && !it->second.empty()) {
+            victim = it;
+        } else {
+            for (auto it = lanes.begin(); it != lanes.end(); ++it) {
+                if (!it->second.empty()) { victim = it; break; }
             }
-            lane = slot.get();
         }
-        std::lock_guard lk(lane->mu);
-        (void)queue.enqueue(*lane->token, std::move(ev));
+        if (victim == lanes.end() || victim->second.empty()) return;
+        victim->second.pop_front();
+        --queued;
+        dropped.fetch_add(1);
+    }
+
+    void wait_for_space_locked(std::unique_lock<std::mutex>& lk) {
+        blocked_producers.fetch_add(1);
+        space_cv.wait(lk, [&] {
+            return !running.load() || queued < disp::kQueueHighWater;
+        });
+        blocked_producers.fetch_sub(1);
+    }
+
+    void enqueue(Event&& ev, Qos qos) {
+        std::unique_lock lk(lanes_mu);
+        if (qos == Qos::kKeepLatest && queued >= disp::kQueueHighWater)
+            evict_oldest_keep_latest_locked(ev.pipe);
+        if (qos == Qos::kBlock && queued >= disp::kQueueHighWater &&
+            std::this_thread::get_id() != loop_id) {
+            wait_for_space_locked(lk);
+            if (!running.load()) return;
+        }
+        lanes[ev.pipe].push_back(std::move(ev));
+        ++queued;
     }
 
     bool stopped() const { return !running.load(); }
@@ -182,12 +202,21 @@ bool should_drop(const Event& ev, size_t qlen) {
     switch (qos) {
     case Qos::kBlock:      return false;
     case Qos::kDropCount:  return qlen >= kQueueHighWater;
-    case Qos::kKeepLatest: return qlen >= kQueueHighWater;
+    case Qos::kKeepLatest: return false;
     }
     return false;
 }
 
-size_t queue_len(Dispatcher& d) { return d.queue.size_approx(); }
+size_t blocked_producer_count(Dispatcher& d) {
+    return d.blocked_producers.load();
+}
+
+size_t queue_len(Dispatcher& d) {
+    return with(live(d), [&]() -> size_t {
+        std::lock_guard lk(d.lanes_mu);
+        return d.queued;
+    });
+}
 size_t late_drop_count(Dispatcher& d) {
     std::lock_guard lk(d.ops.mu);
     return d.ops.late_drops;
@@ -200,8 +229,9 @@ static void handle_completions(Dispatcher& d, const std::vector<detail::Completi
                                uint64_t now_ns);
 
 void enqueue_event(Dispatcher& d, Event&& ev) {
+    Qos qos = ev.def ? ev.def->qos : Qos::kBlock;
     bool ok = with(backpressure(d, ev), [&] {
-        d.enqueue(std::move(ev));
+        d.enqueue(std::move(ev), qos);
         return true;
     });
     if (!ok) d.dropped++;
@@ -221,7 +251,9 @@ static void submit_now(Dispatcher& d, OpCtx op) {
             handle_completions(d, completions, clock_ns());
             return;
         }
-        throw std::runtime_error(std::string("disp: 挂单失败（") + d.proactor->name() + "）");
+        std::vector<detail::Completion> completions;
+        completions.push_back(detail::Completion{-EBUSY, &ctx, false});
+        handle_completions(d, completions, clock_ns());
     });
 }
 
@@ -256,56 +288,83 @@ void submit(Dispatcher& d, Task t) {
 }
 
 PipeId open_pipe(Dispatcher& d, Consumer fn) {
-    std::lock_guard lk(d.mu);
-    PipeId id = d.next_pipe++;
-    auto pipe = std::make_shared<Pipe>();
-    pipe->id = id;
-    pipe->fn = std::move(fn);
-    d.pipes.emplace(id, std::move(pipe));
-    return id;
+    return with(live(d), [&]() -> PipeId {
+        std::lock_guard lk(d.mu);
+        PipeId id = d.next_pipe++;
+        auto pipe = std::make_shared<Pipe>();
+        pipe->id = id;
+        pipe->fn = std::move(fn);
+        d.pipes.emplace(id, std::move(pipe));
+        return id;
+    });
 }
 
 void close_pipe(Dispatcher& d, PipeId id) {
-    std::shared_ptr<Pipe> pipe;
-    {
-        std::lock_guard lk(d.mu);
-        auto it = d.pipes.find(id);
-        if (it == d.pipes.end()) return;
-        pipe = it->second;
-        d.pipes.erase(it);
-    }
-    std::unique_lock lk(pipe->mu);
-    pipe->closed = true;
-    pipe->cv.wait(lk, [&] { return !pipe->draining; });
-}
-
-void dispatch_to_pipes(Dispatcher& d) {
-    Event ev;
-    while (d.queue.try_dequeue(ev)) {
-        if (ev.type == EventType(kTypeSubmitOp)) {
-            if (d.running.load()) submit_now(d, std::any_cast<OpCtx>(ev.payload));
-            continue;
-        }
-        if (ev.type == EventType(kTypeCancelFd)) {
-            if (d.running.load()) cancel_now(d, std::any_cast<int>(ev.payload));
-            continue;
-        }
+    with(live(d), [&] {
         std::shared_ptr<Pipe> pipe;
         {
             std::lock_guard lk(d.mu);
-            auto it = d.pipes.find(ev.pipe);
-            if (it != d.pipes.end()) pipe = it->second;
+            auto it = d.pipes.find(id);
+            if (it == d.pipes.end()) return;
+            pipe = it->second;
+            d.pipes.erase(it);
         }
-        if (!pipe) { d.dropped++; continue; }
-        bool schedule = false;
-        {
-            std::lock_guard lk(pipe->mu);
-            if (pipe->closed) { d.dropped++; continue; }
-            pipe->q.push_back(std::move(ev));
-            schedule = !pipe->scheduled;
-            if (schedule) pipe->scheduled = true;
+        std::unique_lock lk(pipe->mu);
+        pipe->closed = true;
+        pipe->cv.wait(lk, [&] { return !pipe->draining; });
+    });
+}
+
+static std::vector<Event> take_queued_events(Dispatcher& d) {
+    std::vector<Event> batch;
+    {
+        std::lock_guard lk(d.lanes_mu);
+        size_t total = 0;
+        for (auto& [_, lane] : d.lanes) total += lane.size();
+        if (total == 0) return batch;
+        batch.reserve(total);
+        for (auto& [_, lane] : d.lanes) {
+            for (auto& ev : lane) batch.push_back(std::move(ev));
+            lane.clear();
         }
-        if (schedule) d.pool.push([pipe] { drain_pipe(pipe); });
+        d.queued = 0;
+    }
+    d.space_cv.notify_all();
+    return batch;
+}
+
+static void route_queued_event(Dispatcher& d, Event& ev) {
+    if (ev.type == EventType(kTypeSubmitOp)) {
+        if (d.running.load()) submit_now(d, std::any_cast<OpCtx>(ev.payload));
+        return;
+    }
+    if (ev.type == EventType(kTypeCancelFd)) {
+        if (d.running.load()) cancel_now(d, std::any_cast<int>(ev.payload));
+        return;
+    }
+    std::shared_ptr<Pipe> pipe;
+    {
+        std::lock_guard lk(d.mu);
+        auto it = d.pipes.find(ev.pipe);
+        if (it != d.pipes.end()) pipe = it->second;
+    }
+    if (!pipe) { d.dropped++; return; }
+    bool schedule = false;
+    {
+        std::lock_guard lk(pipe->mu);
+        if (pipe->closed) { d.dropped++; return; }
+        pipe->q.push_back(std::move(ev));
+        schedule = !pipe->scheduled;
+        if (schedule) pipe->scheduled = true;
+    }
+    if (schedule) d.pool.push([pipe] { drain_pipe(pipe); });
+}
+
+void dispatch_to_pipes(Dispatcher& d) {
+    for (;;) {
+        auto batch = take_queued_events(d);
+        if (batch.empty()) return;
+        for (Event& ev : batch) route_queued_event(d, ev);
     }
 }
 
@@ -402,6 +461,7 @@ void stop(Dispatcher& d) {
     if (!d.running.exchange(false)) return;
     uint64_t one = 1;
     (void)::write(d.wake_fd, &one, sizeof(one));
+    d.space_cv.notify_all();
     dispatch_to_pipes(d);
 }
 

@@ -59,6 +59,30 @@ uint64_t heart_period_ns(uint32_t bpm) {
     return 60'000'000'000ull / bpm;
 }
 
+double heart_envelope(uint64_t elapsed_ns, uint64_t period_ns, double amp, double scale) {
+    constexpr double kFirstCenter = 0.15;
+    constexpr double kSecondCenter = 0.35;
+    constexpr double kPulseWidth = 0.10;
+    constexpr double kSecondPeakWeight = 0.65;
+    if (period_ns == 0) return 0.0;
+    const double phase = double(elapsed_ns % period_ns) / double(period_ns);
+    const auto pulse = [](double phase_value, double center, double width) {
+        const double distance = std::fabs(phase_value - center);
+        if (distance >= width) return 0.0;
+        return 0.5 * (1.0 + std::cos(std::numbers::pi * distance / width));
+    };
+    const double wave = pulse(phase, kFirstCenter, kPulseWidth) +
+                        kSecondPeakWeight * pulse(phase, kSecondCenter, kPulseWidth);
+    return amp * scale * wave;
+}
+
+uint64_t heart_tick_period_ns(const HeartRateRow& rate) {
+    const uint64_t beat = heart_period_ns(rate.bpm);
+    if (beat == 0) return 0;
+    if (rate.effect == kHeartSoftwareEffect) return std::min(beat, kHeartRenderTickNs);
+    return beat;
+}
+
 namespace {
 
 using json = nlohmann::json;
@@ -261,12 +285,19 @@ bool restart_heart(Bio& body, SvcEntry& entry) {
     }
     auto rate = body.rates.find(body.heart.rate_name);
     if (rate == body.rates.end()) return false;
-    const uint64_t period = heart_period_ns(rate->second.bpm);
+    const uint64_t period = heart_tick_period_ns(rate->second);
     if (period == 0) return false;
     const uint64_t now = clock_ns();
+    body.heart.anchor_ns = now;
     const TimerSpec spec{TimerSpec::kEvery, 0, period, kSvcHeart};
     entry.tick = tmr::arm(body.timer, spec, make_tick(kTypeHeartTick, body.inbox, now));
     return entry.tick != 0;
+}
+
+double heart_command_value(const HeartRateRow& rate, const HeartState& heart, uint64_t now_ns) {
+    if (rate.effect != kHeartSoftwareEffect) return rate.amp * heart.scale;
+    const uint64_t elapsed = now_ns > heart.anchor_ns ? now_ns - heart.anchor_ns : 0;
+    return heart_envelope(elapsed, heart_period_ns(rate.bpm), rate.amp, heart.scale);
 }
 
 void on_heart_tick(Bio& body) {
@@ -274,8 +305,8 @@ void on_heart_tick(Bio& body) {
     if (entry == nullptr || entry->state != kSvcUp || body.heart.paused) return;
     auto rate = body.rates.find(body.heart.rate_name);
     if (rate == body.rates.end()) return;
-    (void)send_command(body, body.devices.heart, rate->second.effect,
-                       rate->second.amp * body.heart.scale);
+    const double value = heart_command_value(rate->second, body.heart, clock_ns());
+    (void)send_command(body, body.devices.heart, rate->second.effect, value);
 }
 
 void run_step(Bio& body, size_t step);
@@ -333,6 +364,7 @@ std::map<std::string, HeartRateRow> make_rate_rows() {
         {"sleepy", {"sleepy", 45, 0.4, 1}},
         {"excited", {"excited", 110, 0.9, 2}},
         {"scared", {"scared", 130, 1.0, 3}},
+        {"lubdub", {"lubdub", 60, 0.6, kHeartSoftwareEffect}},
     };
 }
 

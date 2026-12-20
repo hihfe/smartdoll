@@ -1,5 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -7,6 +9,7 @@
 #include "ai.h"
 #include "ai_mock.h"
 #include "ai_options.h"
+#include "async_engines.h"
 #include "child_link.h"
 #include "disp.h"
 #include "ipc.h"
@@ -28,6 +31,28 @@ bool split_llm_url(const std::string& url, std::string& addr, std::string& path)
     addr = std::string(authority);
     if (addr.find(':') == std::string::npos) addr += ":80";
     return true;
+}
+
+std::expected<std::shared_ptr<AsrEngine>, int32_t> load_asr_engine(
+    const SherpaAsrConfig& cfg, uint64_t t_boot) {
+    auto built = ai::make_sherpa_asr(cfg);
+    if (!built) {
+        std::fprintf(stderr, "doll-ai: sherpa ASR unavailable\n");
+        return std::unexpected(built.error());
+    }
+    doll::trace::markf("ai", "asr_ready", doll::trace::now_ns(), t_boot, "engine=real");
+    return *built;
+}
+
+std::expected<std::shared_ptr<TtsEngine>, int32_t> load_tts_engine(
+    const SherpaTtsConfig& cfg, uint64_t t_boot) {
+    auto built = ai::make_sherpa_tts(cfg);
+    if (!built) {
+        std::fprintf(stderr, "doll-ai: sherpa TTS unavailable\n");
+        return std::unexpected(built.error());
+    }
+    doll::trace::markf("ai", "tts_ready", doll::trace::now_ns(), t_boot, "engine=real");
+    return *built;
 }
 
 }
@@ -66,26 +91,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "doll-ai: %s\n", asr_pick.error.c_str());
             return 1;
         }
-        auto built_asr = ai::make_sherpa_asr(asr_pick.cfg);
-        if (!built_asr) {
-            std::fprintf(stderr, "doll-ai: sherpa ASR unavailable\n");
-            return 1;
-        }
-        asr = *built_asr;
-        doll::trace::markf("ai", "asr_ready", doll::trace::now_ns(), t_boot, "engine=real");
-
         const doll::app::TtsPick tts_pick = doll::app::pick_tts(opt.tts_dir);
         if (!tts_pick.error.empty()) {
             std::fprintf(stderr, "doll-ai: %s\n", tts_pick.error.c_str());
             return 1;
         }
-        auto built_tts = ai::make_sherpa_tts(tts_pick.cfg);
-        if (!built_tts) {
-            std::fprintf(stderr, "doll-ai: sherpa TTS unavailable\n");
-            return 1;
-        }
-        tts = *built_tts;
-        doll::trace::markf("ai", "tts_ready", doll::trace::now_ns(), t_boot, "engine=real");
+
+        // 模型加载耗时数十秒，后台并行加载，join_hub 不等加载完成；请求在引擎就绪前由包装层等待。
+        asr = doll::app::start_async_asr([cfg = asr_pick.cfg, t_boot] {
+            return load_asr_engine(cfg, t_boot);
+        });
+        tts = doll::app::start_async_tts([cfg = tts_pick.cfg, t_boot] {
+            return load_tts_engine(cfg, t_boot);
+        });
     } else {
         asr = ai::mock::make_asr("介绍一下自己");
         tts = ai::mock::make_tts(AudioFormat{16000, 1, 16, 0}, 440.0, 100);

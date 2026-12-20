@@ -22,6 +22,18 @@ using namespace doll::test;
 
 namespace {
 
+constexpr TerminalId kTerminalId = 7;
+constexpr uint32_t kTestSampleRate = 16000;
+constexpr uint16_t kTestChannels = 1;
+constexpr uint16_t kTestBitsPerSample = 16;
+constexpr size_t   kVoiceQueueLimit = 2;
+constexpr const char* kTerminalRegisterJson =
+    R"({"source":"7","msg_type":"command","command":"hi","params":"{}","timestamp":1})";
+
+VoiceMeta test_voice_meta(uint32_t sequence) {
+    return VoiceMeta{kTestSampleRate, kTestChannels, kTestBitsPerSample, sequence, 0};
+}
+
 uint16_t reserve_free_port() {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_in addr{};
@@ -351,4 +363,148 @@ TEST_CASE("03：客户端 send_message 同步等回执（有终端 true / 无终
     run_client_message(*fx);
     expect_client_message(*fx);
     if (fx->fd >= 0) ::close(fx->fd);
+}
+
+TEST_CASE("03：终端发送队列满——语音丢旧留新并计数",
+          "[03][net][terminal]") {
+    struct Fx {
+        LoopFixture f;
+        TimerPtr t;
+        IpcPtr ip;
+        NetPtr net;
+        EventBox box;
+        uint16_t port = 0;
+        int fd = -1;
+        bool frame_sent = false;
+        bool up = false;
+        bool registered = false;
+        bool sent1 = false;
+        bool sent2 = false;
+        bool sent3 = false;
+        bool sent4 = false;
+        size_t queue_len = 0;
+        size_t drops = 0;
+        std::vector<uint32_t> queued_seqs;
+
+        Fx() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)),
+               net(net::create(*f.d, *t, *ip)), box(*f.d) {}
+        ~Fx() { if (fd >= 0) ::close(fd); }
+    };
+
+    auto build_terminal_endpoint = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->port = reserve_free_port();
+        REQUIRE(fx->port != 0);
+        net::listen(*fx->net, fx->port, fx->box.pipe());
+        fx->fd = connect_terminal(fx->port);
+        REQUIRE(fx->fd >= 0);
+        return fx;
+    };
+    auto run_voice_flood = [](Fx& fx) {
+        net::Frame frame;
+        frame.json = kTerminalRegisterJson;
+        fx.frame_sent = send_all(fx.fd, net::encode_frame(frame));
+        fx.up = wait_until([&] { return fx.box.count(kTypeNetUp) >= 1; }, ms(3000));
+        fx.registered = wait_until(
+            [&] { return fx.box.count(kTypeNetMessage) >= 1; }, ms(3000));
+        disp::stop(*fx.f.d);
+        if (fx.f.loop.joinable()) fx.f.loop.join();
+
+        net::set_terminal_write_limit(*fx.net, kTerminalId, kVoiceQueueLimit);
+        const std::vector<std::byte> pcm{std::byte{1}, std::byte{2}};
+        fx.sent1 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(1), pcm);
+        fx.sent2 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(2), pcm);
+        fx.sent3 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(3), pcm);
+        fx.sent4 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(4), pcm);
+        fx.queue_len = net::terminal_write_queue(*fx.net, kTerminalId);
+        fx.drops = net::terminal_write_drops(*fx.net, kTerminalId);
+        fx.queued_seqs = net::terminal_queued_voice_sequences(*fx.net, kTerminalId);
+    };
+    auto expect_old_voice_dropped = [](const Fx& fx) {
+        REQUIRE(fx.frame_sent);
+        REQUIRE(fx.up);
+        REQUIRE(fx.registered);
+        REQUIRE(fx.sent1);
+        REQUIRE(fx.sent2);
+        REQUIRE(fx.sent3);
+        REQUIRE(fx.sent4);
+        REQUIRE(fx.queue_len == kVoiceQueueLimit);
+        REQUIRE(fx.drops == 1u);
+        REQUIRE(fx.queued_seqs == std::vector<uint32_t>{3u, 4u});
+    };
+
+    auto fx = build_terminal_endpoint();
+    run_voice_flood(*fx);
+    expect_old_voice_dropped(*fx);
+}
+
+TEST_CASE("03：终端发送队列满——控制消息背压拒绝",
+          "[03][net][terminal]") {
+    struct Fx {
+        LoopFixture f;
+        TimerPtr t;
+        IpcPtr ip;
+        NetPtr net;
+        EventBox box;
+        uint16_t port = 0;
+        int fd = -1;
+        bool frame_sent = false;
+        bool up = false;
+        bool registered = false;
+        bool sent1 = false;
+        bool sent2 = false;
+        bool control_sent = true;
+        size_t queue_len = 0;
+        std::vector<uint32_t> queued_seqs;
+
+        Fx() : t(tmr::create(*f.d)), ip(ipc::create(*f.d, *t)),
+               net(net::create(*f.d, *t, *ip)), box(*f.d) {}
+        ~Fx() { if (fd >= 0) ::close(fd); }
+    };
+
+    auto build_terminal_endpoint = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->port = reserve_free_port();
+        REQUIRE(fx->port != 0);
+        net::listen(*fx->net, fx->port, fx->box.pipe());
+        fx->fd = connect_terminal(fx->port);
+        REQUIRE(fx->fd >= 0);
+        return fx;
+    };
+    auto run_control_while_full = [](Fx& fx) {
+        net::Frame frame;
+        frame.json = kTerminalRegisterJson;
+        fx.frame_sent = send_all(fx.fd, net::encode_frame(frame));
+        fx.up = wait_until([&] { return fx.box.count(kTypeNetUp) >= 1; }, ms(3000));
+        fx.registered = wait_until(
+            [&] { return fx.box.count(kTypeNetMessage) >= 1; }, ms(3000));
+        disp::stop(*fx.f.d);
+        if (fx.f.loop.joinable()) fx.f.loop.join();
+
+        net::set_terminal_write_limit(*fx.net, kTerminalId, 1);
+        const std::vector<std::byte> pcm{std::byte{1}, std::byte{2}};
+        fx.sent1 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(1), pcm);
+        fx.sent2 = net::send_voice(*fx.net, kTerminalId, test_voice_meta(2), pcm);
+        OutgoingMessage msg{};
+        msg.target = kTerminalId;
+        msg.header = MessageHeader{"5", "command", 2};
+        msg.body = CommandPayload{"hello", "{}"};
+        fx.control_sent = net::send_message(*fx.net, msg);
+        fx.queue_len = net::terminal_write_queue(*fx.net, kTerminalId);
+        fx.queued_seqs = net::terminal_queued_voice_sequences(*fx.net, kTerminalId);
+    };
+    auto expect_control_rejected = [](const Fx& fx) {
+        REQUIRE(fx.frame_sent);
+        REQUIRE(fx.up);
+        REQUIRE(fx.registered);
+        REQUIRE(fx.sent1);
+        REQUIRE(fx.sent2);
+        REQUIRE_FALSE(fx.control_sent);
+        REQUIRE(fx.queue_len == 1u);
+        REQUIRE(fx.queued_seqs == std::vector<uint32_t>{2u});
+    };
+
+    auto fx = build_terminal_endpoint();
+    run_control_while_full(*fx);
+    expect_control_rejected(*fx);
 }

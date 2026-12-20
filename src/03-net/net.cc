@@ -268,16 +268,42 @@ void submit_write_locked(Net& net, ConnRecord& conn) {
 
 void start_next_write_locked(Net& net, ConnRecord& conn) {
     if (conn.writing || conn.wq.empty() || conn.fd < 0 || conn.closed || conn.dead) return;
-    conn.write_buf = std::move(conn.wq.front());
+    conn.write_buf = std::move(conn.wq.front().data);
     conn.wq.pop_front();
     conn.write_offset = 0;
     conn.writing = true;
     submit_write_locked(net, conn);
 }
 
-void enqueue_write_locked(Net& net, ConnRecord& conn, std::string data) {
-    conn.wq.push_back(std::move(data));
+enum class WriteAdmission { kPush, kDropNew, kReject };
+
+WriteAdmission admit_write(ConnRecord& conn, Qos qos) {
+    if (conn.wq.size() < conn.wq_limit) return WriteAdmission::kPush;
+    if (qos == Qos::kDropCount) {
+        conn.write_drops++;
+        return WriteAdmission::kDropNew;
+    }
+    if (qos == Qos::kKeepLatest) {
+        auto it = std::find_if(conn.wq.begin(), conn.wq.end(),
+                               [](const QueuedWrite& item) {
+                                   return item.qos == Qos::kKeepLatest;
+                               });
+        if (it == conn.wq.end()) return WriteAdmission::kReject;
+        conn.wq.erase(it);
+        conn.write_drops++;
+        return WriteAdmission::kPush;
+    }
+    return WriteAdmission::kReject;
+}
+
+bool enqueue_write_locked(Net& net, ConnRecord& conn, std::string data, Qos qos) {
+    if (conn.closed || conn.dead || conn.fd < 0) return false;
+    const WriteAdmission admission = admit_write(conn, qos);
+    if (admission == WriteAdmission::kDropNew) return true;
+    if (admission == WriteAdmission::kReject) return false;
+    conn.wq.push_back(QueuedWrite{std::move(data), qos});
     start_next_write_locked(net, conn);
+    return true;
 }
 
 void start_request_locked(Net& net, ConnRecord& conn, std::string encoded) {
@@ -288,7 +314,7 @@ void start_request_locked(Net& net, ConnRecord& conn, std::string encoded) {
     conn.pending.reset();
     conn.state = ConnState::kRequestSent;
     arm_read_timer_locked(net, conn);
-    enqueue_write_locked(net, conn, std::move(encoded));
+    (void)enqueue_write_locked(net, conn, std::move(encoded), Qos::kBlock);
 }
 
 void finish_response_locked(Net& net, ConnRecord& conn, int32_t why) {
@@ -886,8 +912,9 @@ SendOutcome send_text_outcome(Net& net, ConnId conn, std::string_view text) {
         emit_event(net, *record, make_text_event(record->id, std::string(text)));
         return SendOutcome::kOk;
     }
-    enqueue_write_locked(net, *record, std::string(text));
-    return SendOutcome::kOk;
+    return enqueue_write_locked(net, *record, std::string(text), Qos::kBlock)
+               ? SendOutcome::kOk
+               : SendOutcome::kBusy;
 }
 
 bool send_text(Net& net, ConnId conn, std::string_view text) {
@@ -1188,6 +1215,14 @@ bool conn_in_flight(Net& net, ConnId conn) {
     std::lock_guard lk(net.mu);
     const ConnRecord* record = find_locked(net, conn);
     return record && record->in_flight;
+}
+
+bool enqueue_write(Net& net, ConnRecord& conn, std::string data, Qos qos) {
+    return enqueue_write_locked(net, conn, std::move(data), qos);
+}
+
+void start_next_write(Net& net, ConnRecord& conn) {
+    start_next_write_locked(net, conn);
 }
 
 }

@@ -156,64 +156,86 @@ const char* env_or(const char* name, const char* fallback) {
     return value != nullptr && *value != '\0' ? value : fallback;
 }
 
-bool set_mixer_enum(const char* card, const char* control, const char* value) {
+snd_mixer_t* open_mixer(const char* card) {
     snd_mixer_t* mixer = nullptr;
-    if (snd_mixer_open(&mixer, 0) < 0) return false;
-    bool ok = false;
-    if (snd_mixer_attach(mixer, card) == 0 &&
-        snd_mixer_selem_register(mixer, nullptr, nullptr) == 0 &&
-        snd_mixer_load(mixer) == 0) {
-        snd_mixer_selem_id_t* id = nullptr;
-        snd_mixer_selem_id_alloca(&id);
-        snd_mixer_selem_id_set_name(id, control);
-        snd_mixer_selem_id_set_index(id, 0);
-        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id)) {
-            int chosen = -1;
-            const int count = snd_mixer_selem_get_enum_items(elem);
-            for (int i = 0; i < count; ++i) {
-                char item[64] = {};
-                if (snd_mixer_selem_get_enum_item_name(elem, unsigned(i), sizeof(item), item) ==
-                        0 &&
-                    std::strcmp(item, value) == 0) {
-                    chosen = i;
-                    break;
-                }
+    if (snd_mixer_open(&mixer, 0) < 0) return nullptr;
+    if (snd_mixer_attach(mixer, card) != 0 ||
+        snd_mixer_selem_register(mixer, nullptr, nullptr) != 0 ||
+        snd_mixer_load(mixer) != 0) {
+        snd_mixer_close(mixer);
+        return nullptr;
+    }
+    return mixer;
+}
+
+snd_mixer_elem_t* find_mixer_selem(snd_mixer_t* mixer, const char* control) {
+    snd_mixer_selem_id_t* id = nullptr;
+    snd_mixer_selem_id_alloca(&id);
+    snd_mixer_selem_id_set_name(id, control);
+    snd_mixer_selem_id_set_index(id, 0);
+    return snd_mixer_find_selem(mixer, id);
+}
+
+bool maximize_playback(snd_mixer_elem_t* elem) {
+    bool is_applied = false;
+    if (snd_mixer_selem_has_playback_volume(elem)) {
+        long min = 0;
+        long max = 0;
+        if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) == 0)
+            is_applied = snd_mixer_selem_set_playback_volume_all(elem, max) == 0;
+    }
+    if (snd_mixer_selem_has_playback_switch(elem) &&
+        snd_mixer_selem_set_playback_switch_all(elem, 1) == 0)
+        is_applied = true;
+    return is_applied;
+}
+
+bool maximize_capture(snd_mixer_elem_t* elem) {
+    bool is_applied = false;
+    if (snd_mixer_selem_has_capture_volume(elem)) {
+        long min = 0;
+        long max = 0;
+        if (snd_mixer_selem_get_capture_volume_range(elem, &min, &max) == 0)
+            is_applied = snd_mixer_selem_set_capture_volume_all(elem, max) == 0;
+    }
+    if (snd_mixer_selem_has_capture_switch(elem) &&
+        snd_mixer_selem_set_capture_switch_all(elem, 1) == 0)
+        is_applied = true;
+    return is_applied;
+}
+
+bool set_mixer_enum(const char* card, const char* control, const char* value) {
+    snd_mixer_t* mixer = open_mixer(card);
+    if (!mixer) return false;
+    bool is_applied = false;
+    if (snd_mixer_elem_t* elem = find_mixer_selem(mixer, control)) {
+        int chosen = -1;
+        const int count = snd_mixer_selem_get_enum_items(elem);
+        for (int i = 0; i < count; ++i) {
+            char item[64] = {};
+            if (snd_mixer_selem_get_enum_item_name(elem, unsigned(i), sizeof(item), item) == 0 &&
+                std::strcmp(item, value) == 0) {
+                chosen = i;
+                break;
             }
-            if (chosen >= 0) {
-                ok = snd_mixer_selem_set_enum_item(elem, SND_MIXER_SCHN_FRONT_LEFT,
-                                                   unsigned(chosen)) == 0;
-            }
+        }
+        if (chosen >= 0) {
+            is_applied = snd_mixer_selem_set_enum_item(elem, SND_MIXER_SCHN_FRONT_LEFT,
+                                                       unsigned(chosen)) == 0;
         }
     }
     snd_mixer_close(mixer);
-    return ok;
+    return is_applied;
 }
 
 bool set_mixer_playback_max(const char* card, const char* control) {
-    snd_mixer_t* mixer = nullptr;
-    if (snd_mixer_open(&mixer, 0) < 0) return false;
-    bool ok = false;
-    if (snd_mixer_attach(mixer, card) == 0 &&
-        snd_mixer_selem_register(mixer, nullptr, nullptr) == 0 &&
-        snd_mixer_load(mixer) == 0) {
-        snd_mixer_selem_id_t* id = nullptr;
-        snd_mixer_selem_id_alloca(&id);
-        snd_mixer_selem_id_set_name(id, control);
-        snd_mixer_selem_id_set_index(id, 0);
-        if (snd_mixer_elem_t* elem = snd_mixer_find_selem(mixer, id)) {
-            if (snd_mixer_selem_has_playback_volume(elem)) {
-                long min = 0;
-                long max = 0;
-                if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) == 0)
-                    ok = snd_mixer_selem_set_playback_volume_all(elem, max) == 0;
-            }
-            if (snd_mixer_selem_has_playback_switch(elem) &&
-                snd_mixer_selem_set_playback_switch_all(elem, 1) == 0)
-                ok = true;
-        }
-    }
+    snd_mixer_t* mixer = open_mixer(card);
+    if (!mixer) return false;
+    bool is_applied = false;
+    if (snd_mixer_elem_t* elem = find_mixer_selem(mixer, control))
+        is_applied = maximize_playback(elem);
     snd_mixer_close(mixer);
-    return ok;
+    return is_applied;
 }
 
 bool apply_mixer_playback_max(const char* card) {
@@ -222,6 +244,25 @@ bool apply_mixer_playback_max(const char* card) {
         return set_mixer_playback_max(card, configured);
     for (const char* control : {"Master", "PCM", "Speaker", "Headphone"})
         if (set_mixer_playback_max(card, control)) return true;
+    return false;
+}
+
+bool set_mixer_capture_max(const char* card, const char* control) {
+    snd_mixer_t* mixer = open_mixer(card);
+    if (!mixer) return false;
+    bool is_applied = false;
+    if (snd_mixer_elem_t* elem = find_mixer_selem(mixer, control))
+        is_applied = maximize_capture(elem);
+    snd_mixer_close(mixer);
+    return is_applied;
+}
+
+bool apply_mixer_capture_max(const char* card) {
+    const char* configured = std::getenv("DOLL_ALSA_CAPTURE_CONTROL");
+    if (configured != nullptr && *configured != '\0')
+        return set_mixer_capture_max(card, configured);
+    for (const char* control : {"Mic", "Capture", "Mic Capture", "Digital Capture"})
+        if (set_mixer_capture_max(card, control)) return true;
     return false;
 }
 
@@ -257,8 +298,12 @@ void apply_mixer_profile(const std::string& card, const Options& opt) {
         (void)apply_mixer_playback_max(card.c_str());
     }
     if (!opt.pcm_in.empty() && !is_virtual_pcm(opt.pcm_in)) {
-        (void)set_mixer_enum(card.c_str(), "Capture MIC Path",
-                             env_or("DOLL_ALSA_CAPTURE_PATH", "Main Mic"));
+        const char* capture_path = std::getenv("DOLL_ALSA_CAPTURE_PATH");
+        if (capture_path == nullptr || *capture_path != '\0') {
+            const char* path = capture_path != nullptr ? capture_path : "Main Mic";
+            (void)set_mixer_enum(card.c_str(), "Capture MIC Path", path);
+        }
+        (void)apply_mixer_capture_max(card.c_str());
     }
 }
 

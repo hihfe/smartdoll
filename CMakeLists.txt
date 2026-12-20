@@ -209,7 +209,8 @@ target_include_directories(doll_wav PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 
 add_library(doll_apps STATIC tools/apps/child_link.cc tools/apps/hub_relay.cc
                              tools/apps/stio_events.cc tools/apps/sherpa_pick.cc
-                             tools/apps/ai_options.cc tools/apps/alsa_config.cc)
+                             tools/apps/async_engines.cc tools/apps/ai_options.cc
+                             tools/apps/alsa_config.cc tools/apps/mock_devices.cc)
 target_link_libraries(doll_apps PUBLIC doll_contracts disp tmr ipc)
 target_include_directories(doll_apps PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools/apps)
 
@@ -228,6 +229,13 @@ add_executable(doll-dialog tools/apps/dialog_main.cc)
 target_link_libraries(doll-dialog PRIVATE doll_apps dlg ai06 ipc tmr disp)
 target_include_directories(doll-dialog PRIVATE src/biz-dialog)
 
+add_executable(doll-txio tools/apps/txio_main.cc)
+target_link_libraries(doll-txio PRIVATE doll_apps txio ipc tmr disp)
+
+add_executable(doll-bionic tools/apps/bionic_main.cc)
+target_link_libraries(doll-bionic PRIVATE doll_apps bionic bio txio ipc tmr disp)
+target_include_directories(doll-bionic PRIVATE src/07-bionic)
+
 add_executable(doll-hub tools/apps/hub_main.cc)
 target_link_libraries(doll-hub PRIVATE doll_apps ipc tmr disp)
 target_include_directories(doll-hub PRIVATE src/02-ipc)
@@ -240,8 +248,8 @@ target_link_libraries(doll-asr-bench PRIVATE doll_apps ai06 doll_wav)
 add_executable(doll-kws-bench tools/apps/kws_bench.cc)
 target_link_libraries(doll-kws-bench PRIVATE doll_apps ai06 doll_wav)
 
-set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub doll-asr-bench
-    doll-kws-bench PROPERTIES
+set_target_properties(doll-ai doll-net doll-stio doll-dialog doll-hub doll-txio doll-bionic
+    doll-asr-bench doll-kws-bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
 # 交叉构建（aarch64）不登记测试：Catch2 在 sysroot 内不可用，

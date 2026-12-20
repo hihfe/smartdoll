@@ -55,6 +55,27 @@ Route make_route(uint32_t mic = kMic, uint32_t spk = kSpk) {
     return route;
 }
 
+constexpr TerminalId kTerminalId = 7;
+constexpr uint64_t   kTerminalBeginTs = 1;
+constexpr uint64_t   kTerminalEndTs = 2;
+
+std::string terminal_command_envelope(std::string_view command, uint64_t ts) {
+    return std::string(R"({"dst":"dialog","ev":201,"pipe":1,"ts":)") + std::to_string(ts) +
+           R"(,"from":7,"header":{"source":"7","msg_type":"command","timestamp":)" +
+           std::to_string(ts) + R"(},"command":")" + std::string(command) +
+           R"(","params":"{}"})";
+}
+
+Event make_terminal_command_event(dlg::Dialog& dialog, std::string body) {
+    Event ev{};
+    ev.type = kTypeIpcNotify;
+    ev.pipe = dlg::inbox(dialog);
+    ev.ts_ns = clock_ns();
+    ev.payload = IpcMessageView{0, IpcHeader{}, std::move(body)};
+    ev.def = &kTypeIpcNotify;
+    return ev;
+}
+
 std::vector<uint8_t> pcm_block(size_t samples, int16_t value) {
     std::vector<uint8_t> out;
     out.reserve(samples * 2);
@@ -711,4 +732,74 @@ TEST_CASE("dlg：空闲唤醒命中后才开会话，会话内再命中不重复
     auto fx = build_wake_harness();
     run_wake(*fx);
     expect_single_session(*fx);
+}
+
+TEST_CASE("dlg：终端消息信封命令 begin 建终端路会话", "[dlg][mech]") {
+    struct Fx {
+        std::unique_ptr<DlgHarness> h;
+        bool begun = false;
+        std::optional<dlg::DialogInfo> info;
+    };
+
+    auto build_idle_dialog = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<DlgHarness>(false, false, 0, make_spec(), false);
+        return fx;
+    };
+    auto run_begin_command = [](Fx& fx) {
+        disp::post(*fx.h->f.d,
+                   make_terminal_command_event(*fx.h->dialog,
+                                               terminal_command_envelope("begin",
+                                                                          kTerminalBeginTs)));
+        fx.begun = wait_until([&] { return dlg::session_count(*fx.h->dialog) == 1; }, kWait);
+        fx.info = dlg::info(*fx.h->dialog, 1);
+    };
+    auto expect_terminal_session_begun = [](const Fx& fx) {
+        REQUIRE(fx.h->up);
+        REQUIRE(fx.begun);
+        REQUIRE(fx.info.has_value());
+        REQUIRE(fx.info->asr_src == kTerminalId);
+    };
+
+    auto fx = build_idle_dialog();
+    run_begin_command(*fx);
+    expect_terminal_session_begun(*fx);
+}
+
+TEST_CASE("dlg：终端消息信封命令 end 结束终端会话", "[dlg][mech]") {
+    struct Fx {
+        std::unique_ptr<DlgHarness> h;
+        bool begun = false;
+        bool ended = false;
+        size_t remaining = 1;
+    };
+
+    auto build_idle_dialog = [] {
+        auto fx = std::make_unique<Fx>();
+        fx->h = std::make_unique<DlgHarness>(false, false, 0, make_spec(), false);
+        return fx;
+    };
+    auto run_end_command = [](Fx& fx) {
+        disp::post(*fx.h->f.d,
+                   make_terminal_command_event(*fx.h->dialog,
+                                               terminal_command_envelope("begin",
+                                                                          kTerminalBeginTs)));
+        fx.begun = wait_until([&] { return dlg::session_count(*fx.h->dialog) == 1; }, kWait);
+        disp::post(*fx.h->f.d,
+                   make_terminal_command_event(*fx.h->dialog,
+                                               terminal_command_envelope("end",
+                                                                          kTerminalEndTs)));
+        fx.ended = wait_until([&] { return dlg::session_count(*fx.h->dialog) == 0; }, kWait);
+        fx.remaining = dlg::session_count(*fx.h->dialog);
+    };
+    auto expect_terminal_session_ended = [](const Fx& fx) {
+        REQUIRE(fx.h->up);
+        REQUIRE(fx.begun);
+        REQUIRE(fx.ended);
+        REQUIRE(fx.remaining == 0u);
+    };
+
+    auto fx = build_idle_dialog();
+    run_end_command(*fx);
+    expect_terminal_session_ended(*fx);
 }
