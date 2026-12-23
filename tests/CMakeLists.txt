@@ -139,6 +139,20 @@ target_include_directories(test_stio_mech PRIVATE
     ${DOLL_WHITEBOX_INCLUDES})
 doll_discover(test_stio_mech)
 
+add_executable(test_motor_pure unit/test_motor_pure.cc)
+target_link_libraries(test_motor_pure PRIVATE ${DOLL_TEST_LIBS} txio)
+target_include_directories(test_motor_pure PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+doll_discover(test_motor_pure)
+
+add_executable(test_motor_mech mech/test_motor_mech.cc)
+target_link_libraries(test_motor_mech PRIVATE ${DOLL_TEST_LIBS} bio txio ipc tmr disp)
+target_include_directories(test_motor_mech PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${DOLL_WHITEBOX_INCLUDES})
+doll_discover(test_motor_mech)
+
 add_executable(test_txio_pure unit/test_txio_pure.cc)
 target_link_libraries(test_txio_pure PRIVATE ${DOLL_TEST_LIBS} txio)
 target_include_directories(test_txio_pure PRIVATE

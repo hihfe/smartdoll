@@ -84,7 +84,8 @@ target_link_libraries(stio PUBLIC doll_contracts disp ipc PRIVATE doll_vendor ${
 target_include_directories(stio PRIVATE src/05-device-io)
 
 # 事务/事件设备（DeviceShell 注入缝；阻塞 ioctl 经 01 线程池代跑，看门狗挂 04）
-add_library(txio STATIC src/05-device-io/txio.cc)
+add_library(txio STATIC src/05-device-io/txio.cc src/05-device-io/drv2605l.cc
+                   src/05-device-io/linux_i2c.cc)
 target_link_libraries(txio PUBLIC doll_contracts disp tmr ipc PRIVATE doll_vendor)
 target_include_directories(txio PRIVATE src/05-device-io)
 

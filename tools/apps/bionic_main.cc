@@ -10,6 +10,7 @@
 #include "disp.h"
 #include "ipc.h"
 #include "mock_devices.h"
+#include "motor.h"
 #include "tmr.h"
 #include "trace.h"
 #include "txio.h"
@@ -54,11 +55,24 @@ const MockDeviceRow kMockDeviceRows[] = {
     {&BioDevices::heart,  DeviceSpec{kTransaction, kI2c, "mock:heart", 0x5A, 0}},
 };
 
-bool attach_mock_devices(Bio& bio_service, TxnIo& txn, PipeId events, BioDevices& ids) {
-    const DeviceFactory factory = doll::app::make_mock_device_factory();
+const char* configured_heart_i2c() {
+    const char* path = std::getenv("DOLL_HEART_I2C");
+    return path != nullptr && path[0] != '\0' ? path : nullptr;
+}
+
+bool attach_devices(Bio& bio_service, TxnIo& txn, PipeId events, BioDevices& ids) {
+    const DeviceFactory mock_factory = doll::app::make_mock_device_factory();
+    const char* heart_i2c = configured_heart_i2c();
+    const bool use_heart_driver = heart_i2c != nullptr;
+    const DeviceFactory heart_factory =
+        use_heart_driver ? motor::drv2605l_factory() : mock_factory;
     bool all_attached = true;
     for (const MockDeviceRow& row : kMockDeviceRows) {
-        ids.*(row.slot) = txio::attach(txn, row.spec, events, factory);
+        const bool is_heart = row.slot == &BioDevices::heart;
+        const DeviceSpec spec =
+            is_heart && use_heart_driver ? motor::drv2605l_spec(heart_i2c) : row.spec;
+        const DeviceFactory& factory = is_heart ? heart_factory : mock_factory;
+        ids.*(row.slot) = txio::attach(txn, spec, events, factory);
         if (ids.*(row.slot) == 0) all_attached = false;
     }
     bio::bind(bio_service, ids);
@@ -84,8 +98,8 @@ int main(int argc, char** argv) {
     const PipeId behavior_inbox = bionic::inbox(*behavior);
 
     BioDevices ids{};
-    if (!attach_mock_devices(*bio_service, *txn, bio::inbox(*bio_service), ids)) {
-        std::fprintf(stderr, "doll-bionic: attach mock devices failed\n");
+    if (!attach_devices(*bio_service, *txn, bio::inbox(*bio_service), ids)) {
+        std::fprintf(stderr, "doll-bionic: attach devices failed\n");
         return 1;
     }
 

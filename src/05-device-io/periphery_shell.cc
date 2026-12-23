@@ -11,11 +11,46 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
+#include "motor_internal.h"
 #include "txio.h"
 #include "txio_internal.h"
 
 namespace {
+
+class PeripheryI2cBus final : public motor::I2cBus {
+public:
+    explicit PeripheryI2cBus(const DeviceSpec& spec) {
+        i2c_ = i2c_new();
+        if (!i2c_ || i2c_open(i2c_, spec.path.c_str()) < 0) close_bus();
+    }
+    ~PeripheryI2cBus() override { close_bus(); }
+
+    bool opened() const { return i2c_ != nullptr; }
+
+    int write_reg(uint32_t addr, uint8_t reg, uint8_t value) override {
+        if (!i2c_) return -ENODEV;
+        uint8_t payload[2] = {reg, value};
+        struct i2c_msg msg{};
+        msg.addr = uint16_t(addr);
+        msg.flags = 0;
+        msg.len = sizeof(payload);
+        msg.buf = payload;
+        if (i2c_transfer(i2c_, &msg, 1) < 0) return -i2c_errno(i2c_);
+        return 0;
+    }
+
+private:
+    void close_bus() {
+        if (!i2c_) return;
+        i2c_close(i2c_);
+        i2c_free(i2c_);
+        i2c_ = nullptr;
+    }
+
+    i2c_t* i2c_ = nullptr;
+};
 
 class PeripheryShell final : public DeviceShell {
 public:
@@ -114,6 +149,16 @@ private:
     i2c_t* i2c_ = nullptr;
     spi_t* spi_ = nullptr;
 };
+
+}
+
+namespace motor {
+
+I2cBusPtr make_periphery_i2c_bus(const DeviceSpec& spec) {
+    auto bus = std::make_shared<PeripheryI2cBus>(spec);
+    if (!bus->opened()) return nullptr;
+    return bus;
+}
 
 }
 
